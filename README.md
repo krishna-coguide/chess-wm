@@ -1,11 +1,13 @@
 # chess-wm
 
-A Rust 2024 workspace for a chess world model. It is at its start: the
-workspace, its pinned dependencies, the dev shells and the agent workflow are
-in place; `crates/chess-wm` only starts, logs and stops.
+A Rust 2024 workspace for a chess world model. The
+[game library](crates/game/src/lib.rs) replays standard chess from the initial
+position and selects legal moves from supplied scores. There is no trained
+player. The `chess-wm` binary only starts, logs and stops.
 
 ```text
  crates/chess-wm/     the composition root (main.rs -> lib.rs::run)
+ crates/game/         checked replay, decision inputs and legal move selection
  libs/                every direct dependency, a git submodule at a release tag
  nix/                 the dev shells' tools: Prime Agent, the Firecrawl CLI
  skills/              agent skills: planner, orchestrator, orchestration-lead, ...

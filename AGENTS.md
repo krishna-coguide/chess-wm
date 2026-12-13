@@ -214,6 +214,11 @@ Worker and reviewer are roles inside the orchestrator skill.
   [§15.2](docs/conventions.md#152-owned-tasks-and-background-work)).
 - Logs are `env_logger` lines on stderr: time, level, target, message,
   key-values. The level is `info`; `RUST_LOG` overrides it.
+- [crates/game](crates/game/src/lib.rs) owns checked replay, endings, draw
+  claims and legal move selection. Build a `Game` with `initial` and advance
+  it only with `play`. For [one decision](docs/calypso/player.md#one-decision),
+  read `Game::events` and `square_rows` before calling `play` for the target.
+  Callers decide whether to claim a draw and supply any external result.
 - A new crate is a directory under `crates/`; the workspace takes every one.
   Pure computation goes in library crates
   ([conventions §17](docs/conventions.md#17-library-crates)).
@@ -336,8 +341,10 @@ pre-existing debt and identify anything not checked.
 
 ## Known debts and claims you must not overstate
 
-- None yet. `crates/chess-wm` only starts, logs and stops; nothing models
-  chess yet.
+- `game::ending` detects only these dead positions by material: bare kings,
+  one bishop or knight against a bare king, or only bishops besides kings
+  with all bishops on the same square color. Retire this limit once full
+  dead-position detection is verified.
 
 Add an entry when you find a debt the code cannot fix today, with the
 condition that retires it.
