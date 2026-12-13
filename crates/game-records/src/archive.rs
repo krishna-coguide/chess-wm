@@ -73,6 +73,36 @@ fn site(url: &[u8]) -> Option<[u8; 8]> {
     return key.into_iter().all(identifier).then_some(key);
 }
 
+fn tag_name_len(tag: &[u8]) -> usize {
+    return tag
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+        .count();
+}
+
+// Only a complete non-Site field can shelter literal brackets. The next
+// named field's opening quote also stops this lookahead on malformed input.
+fn metadata_end(line: &[u8]) -> Option<usize> {
+    let tag = line.strip_prefix(b"[")?.trim_ascii_start();
+    let name = tag_name_len(tag);
+    if name == 0 || &tag[..name] == b"Site" {
+        return None;
+    }
+    let value = tag[name..].trim_ascii_start().strip_prefix(b"\"")?;
+    let mut escaped = false;
+    let end = value
+        .iter()
+        .take_while(|&&b| {
+            let close = b == b'"' && !escaped;
+            escaped = b == b'\\' && !escaped;
+            !close
+        })
+        .count();
+    let rest = value[end..].strip_prefix(b"\"]")?;
+    return metadata(str::from_utf8(&value[..end]).ok()?)
+        .then_some(line.len().strict_sub(rest.len()));
+}
+
 fn read_frame(
     input: &mut impl BufRead,
     header: &mut Vec<u8>,
@@ -105,10 +135,7 @@ fn read_frame(
         .strip_prefix(b"[")
         .is_some_and(|tag| {
             let tag = tag.trim_ascii_start();
-            let name = tag
-                .iter()
-                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
-                .count();
+            let name = tag_name_len(tag);
             name > 0 && tag[name..].trim_ascii_start().starts_with(b"\"")
         });
     if separator != *b"\n" || header_in_moves {
@@ -118,28 +145,23 @@ fn read_frame(
     if row.is_err() {
         // A bad field (including UTF-8) must not hide a competing Site,
         // including a repeated claim later in the same header block.
-        // LF always starts a new claim, even after a broken quote or a
-        // missing '['. A '[' inside quoted metadata is not a tag boundary.
-        let mut quoted = false;
-        let mut escaped = false;
-        let tags = header.split(|&b| {
-            if b == b'\n' {
-                quoted = false;
-                escaped = false;
-                return true;
-            }
-            if b == b'"' && !escaped {
-                quoted = !quoted;
-            }
-            escaped = b == b'\\' && !escaped;
-            b == b'[' && !quoted
-        });
-        for tag in tags {
-            if let Some(value) = tag.trim_ascii_start().strip_prefix(b"Site")
-                && value
-                    .first()
-                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'"')
-            {
+        // Recover at LF (even without '[') and every unproven '['.
+        for mut rest in header.split(|&b| b == b'\n') {
+            while !rest.is_empty() {
+                if let Some(end) = metadata_end(rest) {
+                    rest = &rest[end..];
+                    continue;
+                }
+                let tag = rest.strip_prefix(b"[").unwrap_or(rest).trim_ascii_start();
+                let end = tag.iter().take_while(|&&b| b != b'[').count();
+                rest = &tag[end..];
+                let Some(value) = tag[..end].strip_prefix(b"Site").filter(|value| {
+                    value
+                        .first()
+                        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'"')
+                }) else {
+                    continue;
+                };
                 for key in value
                     .split(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b']'))
                     .filter_map(site)
@@ -636,10 +658,19 @@ mod tests {
             good.replace("[Site", "Site"),
             other.replace(OPEN, &format!(" {site}")),
             other.replace("[Date", &format!("{site}[Date")),
+            other.replace("[Date", &format!("\"{site}[Date")),
+            other.replace("[Date", &format!("[Other \"bad]{site}[Date")),
+            other.replace("[Date", &format!("[Site \"bad]{site}[Date")),
+            other.replace("[Date", &format!("[Other \"ok\"]{site}[Date")),
+            other.replace(
+                "[Date",
+                r#"[Other "bad][Site https://lichess.org/____0001][Date"#,
+            ),
         ] {
-            let input = format!("{bad}{good}");
-            let error = read_month("2028-02", &mut input.as_bytes()).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidData, "{bad}");
+            for input in [format!("{bad}{good}"), format!("{good}{bad}")] {
+                let error = read_month("2028-02", &mut input.as_bytes()).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::InvalidData, "{bad}");
+            }
         }
         for (bad, category) in [
             (
@@ -653,15 +684,16 @@ mod tests {
             (
                 other.replace(
                     "[Opening \"?",
-                    "[Other \"[Site https://lichess.org/game/____0001]",
+                    r#"[Other "[Site \"https://lichess.org/____0001\"] and [Site https://lichess.org/game/____0001]"][Other "ok"#,
                 ),
                 1,
             ),
         ] {
-            let input = format!("{bad}{good}");
-            let (_, totals) = read_month("2028-02", &mut input.as_bytes()).unwrap();
-            let actual = counts(&totals);
-            assert_eq!((actual[0], actual[category], actual[6]), (2, 1, 1), "{bad}");
+            for input in [format!("{bad}{good}"), format!("{good}{bad}")] {
+                let (_, totals) = read_month("2028-02", &mut input.as_bytes()).unwrap();
+                let actual = counts(&totals);
+                assert_eq!((actual[0], actual[category], actual[6]), (2, 1, 1), "{bad}");
+            }
         }
         for month in [
             "2024-01", "2028-2", "2028-00", "2028-13", "2028-+2", "2028-02 ", "10000-01",
