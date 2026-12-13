@@ -1,0 +1,1155 @@
+# Code conventions
+
+<!-- markdownlint-disable MD013 -->
+
+These are the binding code conventions for this repository. They apply to every
+change, whether a human or an agent writes it. `AGENTS.md` makes them mandatory.
+
+Rule for implementers and reviewers: **if a construct is not shown here or in
+the template it cites, do not write it.** A deviation fails review; it is not a
+style note. References use `path::symbol` rather than line numbers so they stay
+valid as the code moves.
+
+Rule IDs (`C-n`, `L-n`, `US-n`) and section numbers are stable names. They
+are shared with the owner's other Rust projects, which follow the same rule
+book, so gaps in the numbering are deliberate: a section or rule that does not
+apply here is left out, not renumbered. A new rule takes the next unused
+number; a retired rule's number is never reused.
+
+**C-43 One rule source.** A rule lives in one place: this file. `AGENTS.md`
+links its sections and does not restate them.
+
+**Examples.** The code blocks headed `// example: <symbol>` are written in
+the owner's style to show the shape to copy; their names are illustrative,
+not code in this repository. Where an example and a rule disagree, the rule
+wins (US-12). Once this repository has its own example of a concern, §0
+points at it instead.
+
+## The paradigm
+
+```text
+ data (plain structs, closed enums)  +  free fns  +  one owned state root
+        |                                  |                 |
+   no traits of our own              no lifetimes      every task it spawns
+   enum + match for variation        owned values      is a joinable slot
+   injected closures for behaviour   cheap clones      joined by lifecycle.rs
+```
+
+These ten ideas carry the rest of this file. Every rule below is one of them
+made concrete.
+
+1. **Data and free functions, no traits of our own.** The owner's production
+   codebases define no traits. Behaviour that varies is an enum and a
+   `match`, or an injected `impl AsyncFnOnce`. Traits appear only as library
+   impls (`Display`, `Drop`, `Deserialize`, `log::Log`). (C-1, §15.3)
+2. **No named lifetimes.** Structs own their fields; fns return owned data, a
+   clone of a cheap handle, an index or a `bool`. Borrowing is for parameters
+   only. (§15.1, L-6)
+3. **One state root.** All shared runtime state lives in one
+   `Arc<RwLock<InstanceState>>`: one `Option` slot per subsystem, installed
+   once at startup, read through one `clone_<slot>` accessor that clones a
+   cheap handle out under a short guard. No globals of ours (C-48). (§2)
+4. **Every task is owned and joinable.** Whatever the process spawns returns a
+   `JoinHandle<()>` that lives in an `InstanceState` slot. One
+   `CancellationToken` in the state stops the tasks that read from outside the
+   process; every other task stops when its input channels close (§15.6).
+   `lifecycle.rs` takes every handle and joins it inside one shutdown budget.
+   Nothing runs detached. (§15.2)
+5. **Concurrency lives in one place.** A bound is enforced by one dispatcher
+   task whose locals (`VecDeque`, `JoinSet`) decide what runs. No semaphores or
+   atomics of our own scattered through the code. (§15.2)
+6. **Errors are coarse; causes are logged once.** An error enum has the
+   variants callers act on. The cause goes in the log line where it happens;
+   the error carries fixed text. (§15.4, C-14)
+7. **Closed sets are enums with one string table.** (§5, C-13, L-1)
+8. **Validate once, at the boundary; trust what is already guaranteed.**
+   (C-12, C-11)
+9. **The laziest solution that works.** No machinery without a second user, no
+   defensive padding, explicit and boring code. (§16)
+10. **Tests prove our behaviour with the real code.** `#[test]` and
+    `#[tokio::test]`, table tests, no test hooks in production code. (§10)
+
+## Elegant shapes
+
+These small abstractions keep the code simple. Each one removes a whole class
+of code instead of adding a layer. Reach for them first.
+
+- **Install by closure.** `install_shared_state(&instance_state, |state| ..)`
+  (§2) is the only write path into the state at startup: one guard, one
+  closure, any number of slots set together. No setters, no builder.
+- **Count by ownership.** A tracker hands out a guard; `Drop` on the guard
+  decrements and wakes the waiter. Every early return, `?` and panic releases
+  it, so there is no manual decrement path to forget. (Its atomics live in
+  `lifecycle.rs`, §15.2.)
+
+```rust
+// example: InFlight
+impl InFlight {
+    pub(crate) fn enter(&self) -> InFlightGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        return InFlightGuard {
+            in_flight: self.clone(),
+        };
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.in_flight.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.in_flight.idle.notify_one();
+        }
+    }
+}
+```
+
+- **Pull the decision out of the loop.** The async loop only moves data; the
+  rule it follows is a pure fn with a doc comment and one table test (§10).
+
+```rust
+// example: batch_ready
+/// Batch rule: a full batch goes at once; a partial one waits one idle tick
+/// for more positions, then goes as it is.
+fn batch_ready(queued: usize, idle_ticks: u32) -> bool {
+    return queued >= BATCH_POSITIONS || (queued > 0 && idle_ticks >= 1);
+}
+```
+
+- **Classify, then act.** I/O is turned into a small enum by one fn
+  (`read_reply` returns `Reply`); the caller's loop is one `match` with
+  guards (C-1). Policy reads like a table, and the classifier is tested once.
+- **One mapping fn, data per call site.** Instead of a mapper per caller, one
+  fn takes the lists that differ:
+
+```rust
+// example: map_store_error
+pub(crate) fn map_store_error(
+    error: StoreError,
+    missing: &[&str],
+    refused: &[&str],
+) -> ServiceError {
+    match error {
+        StoreError::Failed(message) if missing.contains(&message.as_str()) => {
+            ServiceError::NotFound
+        }
+        StoreError::Failed(message) if refused.contains(&message.as_str()) => {
+            ServiceError::Refused
+        }
+        StoreError::Failed(_) => ServiceError::Store,
+    }
+}
+```
+
+- **Flat failure chains.** A multi-step fn that gives up on any failure logs
+  each step once through one helper and exits with `.ok()?`. No nested
+  `match`, no error enum for steps nobody matches.
+
+```rust
+// example: fetch_snapshot (log line in the C-17 form)
+    let response = client
+        .get(SNAPSHOT_URL)
+        .send()
+        .await
+        .inspect_err(|error| snapshot_failure("request", error))
+        .ok()?;
+// …
+fn snapshot_failure(step: &str, error: impl Display) {
+    log::warn!(event = "snapshot_failed", step, error:% = error; "snapshot step failed");
+}
+```
+
+- **Generic only when one body serves many types.** One line, every response
+  type:
+
+```rust
+// example: get_json
+async fn get_json<T: DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> Result<T, reqwest::Error> {
+    request.send().await?.error_for_status()?.json().await
+}
+```
+
+- **One table for a large closed set.** When a set is long and only its
+  strings vary, one `macro_rules!` table generates the enum, `ALL` and
+  `as_str`. A short set is written by hand (§5).
+
+## 0. Templates (copy, don't invent)
+
+**C-10 Templates obey their rules.** Every template obeys the rules it
+illustrates. A commit that changes a rule fixes, or re-points, every template
+row the change breaks.
+
+When the first example of a concern lands here, the same commit adds or
+re-points its row.
+
+| Concern | Template |
+|---|---|
+| Entry point | `crates/chess-wm/src/main.rs::main` calls `crates/chess-wm/src/lib.rs::run` |
+| Stop signal | `crates/chess-wm/src/lifecycle.rs::wait_for_stop` |
+| The one global we set | `crates/chess-wm/src/logger.rs::install` (C-48) |
+| Library trait impl | `crates/chess-wm/src/logger.rs` (`impl Log`, `impl VisitSource<'_>`) |
+| Dependency entry | root `Cargo.toml` (`[workspace.dependencies]`, `[patch.crates-io]`), `crates/chess-wm/Cargo.toml` (§14) |
+| State root, accessor, startup install | §2 examples |
+| Context struct | §1 example (C-45) |
+| Closed enum | §5 example (`GameResult`) |
+| Variation by enum, injected behaviour | §12 examples (C-1) |
+| Bounded job dispatcher, periodic task, shutdown and join | §15.2 examples |
+| Data flow between tasks | §15.6 |
+| Library crate | §17 |
+| Tests | §10 examples |
+
+## 1. Layer map
+
+```text
+ entry       main.rs --> lib.rs::run --> lifecycle.rs (stop, join)
+                           | makes state and channels, spawns
+                           v
+ tasks       spawn_x_task ... spawn_y_task   (tasks reach each other only
+                |                 |           through run's channels)
+                v                 v
+ adapters    one module per outside service or file format
+
+ shared      pure fns and data types, no I/O; used by every layer
+ state       state.rs: written by run, emptied by lifecycle at stop
+ library     library crates (§17): plain data and free fns, below the stack
+```
+
+- Entry: `main.rs` calls `lib.rs::run`, which installs the logger, loads
+  config, fills the state slots, makes the channels, spawns the tasks and
+  waits for stop. `lifecycle.rs` stops and joins every task.
+- Tasks: the owned tasks (`spawn_x_task`, §15.2). Adapters: one module per
+  outside service or file format; nothing else speaks its protocol.
+- Shared rules and data sit beside the stack: any layer uses them.
+- Each layer owns its concern. A layer never reaches past the one below it, and
+  never does another layer's job (US-6).
+- Add a layer only when a real sequence or reuse needs it. One caller is not a
+  layer (US-2).
+- A unit of work is a free `async fn` that takes
+  `instance_state: Arc<RwLock<InstanceState>>` by value and the plain data it
+  works on.
+- **C-45 Shared context.** When more than three fns or call sites pass the
+  same context arguments, they become fields of one owned struct with methods.
+  The struct holds the state `Arc` and the handles it cloned out once; it is
+  built by an `async fn from_instance_state` that fails if a slot is missing.
+  A lower call takes the built value, not 6-9 loose fields. A predicate or
+  builder used by two modules of one subsystem lives once in its shared module.
+
+```rust
+// example: EvalRun
+pub(crate) struct EvalRun {
+    instance_state: Arc<RwLock<InstanceState>>,
+    dataset: DatasetState,
+}
+
+impl EvalRun {
+    pub(crate) async fn from_instance_state(
+        instance_state: Arc<RwLock<InstanceState>>,
+    ) -> Result<Self, EvalError> {
+        let dataset = clone_dataset_state(&instance_state)
+            .await
+            .ok_or(EvalError::Failed)?;
+        return Ok(Self {
+            instance_state,
+            dataset,
+        });
+    }
+    // …
+}
+```
+
+## 2. InstanceState
+
+`state.rs::InstanceState` is the one root of shared runtime state. It holds:
+
+- one `Option<XState>` slot per subsystem, where `XState` is a
+  `#[derive(Clone)]` struct of cheap handles (clients, config, a job sender);
+- one `shutdown: CancellationToken`;
+- one `Option<JoinHandle<()>>` slot per owned task (§15.2).
+
+Every slot starts empty, so `InstanceState` derives `Default` (L-2) unless a
+field truly needs setup. It lands with its first slot.
+
+```rust
+// example: InstanceState
+#[derive(Default)]
+pub(crate) struct InstanceState {
+    pub(crate) dataset_state: Option<DatasetState>,
+    pub(crate) jobs_state: Option<JobsState>,
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) ingest_task: Option<JoinHandle<()>>,
+    pub(crate) jobs_task: Option<JoinHandle<()>>,
+}
+```
+
+- Add one field per shared thing, next to its peers.
+- Startup installs each slot once, in `lib.rs::run`: load
+  (`load_config_file`), build, and install the slots the tasks read; then spawn
+  the tasks and install their handles; `run` logs one `tasks_started` line.
+
+```rust
+// example: run
+let dataset_config = load_config_file(
+    DatasetConfig::pull_from_file(&config_path).await,
+    "failed to read the dataset config",
+)?;
+let dataset_state = DatasetState::new_from_config(dataset_config);
+install_shared_state(&instance_state, |state| {
+    state.dataset_state = Some(dataset_state);
+})
+.await;
+let ingest_task = spawn_ingest_task(Arc::clone(&instance_state));
+install_shared_state(&instance_state, |state| {
+    state.ingest_task = Some(ingest_task);
+})
+.await;
+log::info!(event = "tasks_started"; "every task started");
+```
+
+```rust
+// example: load_config_file, install_shared_state
+fn load_config_file<T, E>(
+    loaded: Result<T, E>,
+    error_message: &str,
+) -> Result<T, ApplicationError> {
+    // The loader logged the cause (C-44).
+    return loaded.map_err(|_| ApplicationError {
+        error_message: String::from(error_message),
+    });
+}
+
+async fn install_shared_state(
+    instance_state: &Arc<RwLock<InstanceState>>,
+    insert: impl FnOnce(&mut InstanceState),
+) {
+    let mut state = instance_state.write().await;
+    insert(&mut state);
+}
+```
+
+- **C-23 Config holds what code reads.** A field that validation forces to
+  equal a constant is the constant; a field no code reads is deleted. Config
+  structs derive only `Deserialize` (+`Clone`); no `Serialize` or `Debug` over
+  secrets. A config loader (`XConfig::pull_from_file`, §15.4) logs its own
+  failure once; `run` maps it to `ApplicationError` without logging again.
+- **C-24 Accessors for every slot.** Every slot has one `clone_<field>`
+  accessor next to its type. Every read of a slot goes through it; no inline
+  guard blocks. Clone the whole `*State` once (§15.1). The one exception is the
+  shutdown token: a task, and `lifecycle.rs`, clone it inline under a short
+  guard (§15.2).
+
+```rust
+// example: clone_dataset_state
+pub(crate) async fn clone_dataset_state(
+    instance_state: &Arc<RwLock<InstanceState>>,
+) -> Option<DatasetState> {
+    let state = instance_state.read().await;
+    state.dataset_state.clone()
+}
+```
+
+- The guard is dropped at the end of the accessor. Never hold a read guard
+  across an `.await`.
+- Don't wrap state reads in timeouts. Don't fetch semaphores or other admission
+  handles from state, except the job sender in a `*State` slot (§15.2).
+- The parameter is always named `instance_state`, typed
+  `Arc<RwLock<InstanceState>>` (`tokio::sync::RwLock`).
+
+## 4. Inputs and boundaries
+
+- **C-21 Validated twins.** `fn validate(mut self) -> Result<Self, String>`
+  trims and checks. Declare a `ValidatedX` only when a field changes type or
+  shape.
+- **C-12 Validate once.** An input is validated once, at the boundary that owns
+  it (a CLI argument, a config file, a data file, a provider response).
+  Lower layers do not re-check or re-normalise it; startup-validated config is
+  not re-checked per call; a property a parsed type guarantees is not
+  re-checked.
+- **C-31 Limits are constants.** Limits and other budgets are single named
+  constants, defined once and read where used; a value production passes with
+  one value is not a parameter, field or `*_with_budget` twin. Tests use data
+  sized to the real limit. Don't add a new limit without a real reason.
+
+## 5. Data types
+
+- **C-20 One type per shape.** A fn whose output maps 1:1 to an existing type
+  returns that type; no mirror struct or enum plus converter, no field-subset
+  copy plus `impl From`. Otherwise the raw record is a private `struct XRaw`
+  (derives: §12) with `into_x(self)`. Two sources that return the same fields
+  share one raw struct.
+- **C-11 Trust the source of truth.** Do not re-check in Rust what a parsed
+  type, a constraint, or an earlier step already guarantees. Check only what
+  nothing else constrained.
+- Closed value sets:
+  - **C-13 Closed value sets.** A closed value set is one Rust enum from the
+    parser or provider normaliser to the stored or wire string; one field has
+    one enum, decoded at the boundary so the rest of the code never compares
+    strings; no `String` field, `[&str; N]` array or `TryFrom<&str>` re-parse
+    for it. Mechanics: the next bullet.
+  - **L-1 Enum strings: one table.** A closed enum has
+    `pub const fn as_str(self) -> &'static str`; `as_str` is the only string
+    table. It has `pub const ALL: [Self; N]` only when production iterates the
+    set or a decoder is built on it. Derived views are built on them:
+    `fn from_str_value(v: &str) -> Option<Self> { Self::ALL.into_iter().find(|x| x.as_str() == v) }`
+    only when a read path decodes it; `impl Display`
+    (`f.write_str(self.as_str())`), `AsRef<str>` or `FromStr` (on `ALL.find`)
+    only when a caller formats, borrows or `.parse()`s it.
+    `#[serde(rename_all = …)]` must produce the same strings, proven by one test
+    that loops over `ALL` (or a test-local list of every variant when the enum
+    has no `ALL`), guarded by an exhaustive `match` with no `_`, asserting
+    `serde_json::to_value(v)? == json!(v.as_str())` (§10). Never write a
+    second `"x" => Self::X` match, never compare `x.as_str()` with a literal
+    (match the variant, SDK enums included), and write a boolean view as
+    `const fn is_x(self) -> bool` on the enum. An enum whose variants carry
+    payloads has no `ALL`; it decodes with one plain `match` on the strings.
+
+```rust
+// example: GameResult
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameResult {
+    WhiteWins,
+    BlackWins,
+    Draw,
+}
+
+impl GameResult {
+    pub const ALL: [Self; 3] = [Self::WhiteWins, Self::BlackWins, Self::Draw];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WhiteWins => "white_wins",
+            Self::BlackWins => "black_wins",
+            Self::Draw => "draw",
+        }
+    }
+
+    pub fn from_str_value(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|result| result.as_str() == value)
+    }
+}
+```
+
+- A `None` from the decoder maps to the subsystem's error at the boundary.
+- **C-33 No write-only data.** Do not write a field, column or file that no
+  code reads; add the reader with the writer.
+- **C-38 Aggregate where the data lives.** When a store can group and sum, the
+  aggregate runs there in one statement; Rust only derives what the store
+  cannot.
+
+### 5.1 Logging ids
+
+- **C-17 Log ids once.** A log line is `log::<level>!(event = "<name>",
+  field = value, ..; "<plain words>")`: the event name and the fields are `log`
+  key-values (`name:% = value` for Display), and the message does not repeat
+  them. The part of the program is the log target, the module path. A flow
+  that logs a fixed id set builds it once and passes it as key-values. No
+  field arrays copied per branch; no filters on ids that cannot be empty.
+- §15.4 fixes what goes where: the cause in the log, fixed text in the error.
+
+### 5.2 Telemetry
+
+- Logs are the `log` macros. The sink is installed once, first thing in
+  `run` (`logger.rs::install`, C-48); no wrapper or facade over `log`.
+- A log line is an event (start, stop, reconnect, failure, a checkpoint),
+  never one line per data item (a position, a move, a batch); counts and rates
+  are metrics.
+- Metrics, once the project exports them, are OpenTelemetry instruments: a
+  task takes its meter once, builds its instruments once, and calls
+  `add`/`record` where the value is produced. Names are
+  `chess_wm.<part>.<name>`; attribute values come from a closed enum's
+  `as_str` or are a small index. No counts in our own structs, no metric
+  facade.
+
+## 9. Outbound calls
+
+- One HTTP client per remote service lives in an `InstanceState` slot.
+- Endpoint, user agent, timeout, redirect limit, and body cap are named
+  constants. No config file, env var, or kill switch for them.
+- A small request body may be a `serde_json::json!` literal; responses decode
+  as §9.1 says.
+
+### 9.1 Provider payloads
+
+- **C-18 Provider payloads.** Provider JSON is decoded into
+  `#[derive(Deserialize)]` structs (`#[serde(untagged)]` for expandable ids),
+  not walked as `serde_json::Value`. A trusted provider is trusted for shape: a
+  missing field maps to `Malformed`; no caps, deny-lists or cross-field
+  agreement checks on provider output. Bounds live once, on client input.
+
+### 9.2 AWS SDK calls
+
+- **C-19 AWS SDK calls.** Call AWS SDK operations inline
+  (`state.client.op().field(..).send()`); no one-caller
+  `fn x_input() -> XInputBuilder` and no tests of builder getters.
+  Single-operation sites use the generated error predicate; a classifier shared
+  by several operations is one shared fn. A fn whose `bool` picks one of two
+  provider calls is two fns.
+
+## 10. Tests
+
+- Tests are `#[test]` and `#[tokio::test]`, run by `cargo test` (the gate) or
+  `cargo nextest`. No other test framework or test-helper crate.
+- Write only tests that would catch a real regression.
+  - No tests of constants.
+  - No wire-shape "locking" beyond public enums whose shape is the contract.
+- **C-26 Test our code.** Tests exercise this workspace's code, not a
+  dependency's (SDK parsing/retry, serde attributes, tokio `select!`, toml
+  parsing). A shared helper is tested once, in its own module. A provider
+  mapping is tested once, next to the fn that calls the provider.
+- A pure decision is a plain fn with one table test: one row per case, and the
+  row printed on failure.
+
+```rust
+// example: a_partial_batch_waits_one_idle_tick
+#[test]
+fn a_partial_batch_waits_one_idle_tick() {
+    for (queued, idle_ticks, expected) in [
+        (0, 0, false),
+        (0, 5, false),
+        (1, 0, false),
+        (1, 1, true),
+        (BATCH_POSITIONS, 0, true),
+    ] {
+        assert_eq!(
+            batch_ready(queued, idle_ticks),
+            expected,
+            "queued {queued}, idle ticks {idle_ticks}"
+        );
+    }
+}
+```
+
+- Async ordering is proven with tokio alone: spawn, `tokio::task::yield_now`,
+  `JoinHandle::is_finished`, and `oneshot` channels to hold and release a step.
+
+```rust
+// example: idle_waits_for_the_last_guard
+#[tokio::test]
+async fn idle_waits_for_the_last_guard() {
+    let in_flight = InFlight::default();
+    let guard = in_flight.enter();
+    let waiter = tokio::spawn({
+        let in_flight = in_flight.clone();
+        async move { in_flight.wait_until_idle().await }
+    });
+
+    tokio::task::yield_now().await;
+    assert!(!waiter.is_finished());
+    drop(guard);
+    waiter.await.unwrap();
+}
+```
+
+- Use `#[tokio::test(start_paused = true)]` for tests that only wait on Tokio
+  timers (deadlines, intervals, budgets), not for tests that do real I/O.
+- **C-28 No source-text tests.** No test reads `.rs` or other source text
+  (`include_str`, `std::fs`) or asserts on source substrings.
+- **C-29 Closed-list test shape.** A closed-list test has one row per variant
+  (variant, wire value) and one exhaustive `match`. No product copy, subset
+  tables, word counts, lengths or set sizes.
+
+```rust
+// example: game_result_strings_match_serde
+#[test]
+fn game_result_strings_match_serde() {
+    for result in GameResult::ALL {
+        // A new variant breaks this match: the reminder to add it to ALL.
+        match result {
+            GameResult::WhiteWins | GameResult::BlackWins | GameResult::Draw => {}
+        }
+        assert_eq!(serde_json::to_value(result).unwrap(), json!(result.as_str()));
+    }
+}
+```
+
+- **C-3 Test hooks.** Production items carry no `#[cfg(test)]` fields,
+  branches, constructors or re-export blocks; no observer closures, generics or
+  `_with_*` twins used only by tests; no catalog, count const, row type or field
+  that only tests read. Never widen visibility or split a fn so another
+  module's tests can reach it. Shared test code lives in `#[cfg(test)]` modules
+  (`test_support.rs`, or a `#[cfg(test)] pub(crate) mod test_support` inside
+  the module whose private fields it must set). A library crate's shared test
+  helpers live in a crate-level `#[cfg(test)] mod test_support;`. Such a
+  module is test support, not a production item; it widens no field
+  visibility.
+- Tests live in the same file under `#[cfg(test)] mod tests`, except ignored
+  tests that need a live resource.
+- A test that needs a live resource (a provider, real data, a GPU, a
+  database) is `#[ignore = "requires <resource>"]`, lives in a `#[cfg(test)]`
+  module named `live_tests`, and calls the production fn.
+  `cargo test -p <package> --lib <module>::live_tests -- --ignored` runs them,
+  only with authority for that resource. A crate-level live-test module whose
+  topic is not a module of the crate is named `<topic>_live_tests`: cargo's
+  test filter is a substring match, so a second top-level `live_tests` would
+  also run with `--lib live_tests`.
+- A live test exists only when it proves our code in a way a unit test cannot
+  (the protocol against the real service, exactness on real stored data);
+  grants, config and a dependency's own behaviour are checked once by hand,
+  never kept as tests.
+- A test that checks a variant uses `assert_matches!`, not
+  `assert!(matches!(..))`; a test that checks equality uses `assert_eq!`.
+- Numeric code is tested against known values: a small hand-checked input and
+  its exact expected output, compared with the tolerance the computation
+  actually needs, never a tolerance widened until the test passes. A
+  reference value with more than 15 significant digits is written in its
+  shortest round-trip form (what Rust's `{}` prints for the `f64`): clippy's
+  `excessive_precision` rejects a longer one.
+
+## 11. Size
+
+- Split modules by responsibility, lifecycle and ownership, not by line count.
+- Keep diffs small: no machinery a requirement doesn't need. Estimate the change
+  against the nearest existing feature before starting. Past the estimate, cut
+  machinery and noise; renames and restructuring that keep names and structure
+  true to the code stay.
+
+## 12. What not to write
+
+| Construct | Allowed |
+|---|---|
+| `trait X` (a trait of our own) | no; see C-1 |
+| `map_err(\|_\| …)` | **C-44** only on `validate()` or parse results that map to one fixed outcome, and on an error whose cause the callee already logged (`load_config_file`). Everywhere else, log the cause or pass it on. |
+| `tokio::time::timeout(`, `timeout_at(` | the shutdown budget in `lifecycle.rs`, and a bound a requirement names; use a client's own timeout for HTTP |
+| `Semaphore`, `AtomicU*` | no, except inside `lifecycle.rs` (§15.2) |
+| `Instant::now` | only `tokio::time::Instant`: the stop deadline in `lifecycle.rs`, and a duration that is only logged or recorded |
+| New `MAX_` constants | only real bounds that protect the process or a contract |
+| `impl From<…>` for error enums | no |
+| `Box<dyn …>`, `Pin<Box<…>>` | only where a library trait requires it |
+| Hand-rolled futures: `fn …(&'a self) -> …Future<'a, …>`, `-> impl Future` with an `async move` body, `Box::pin(async …)`, `impl Future for`, `poll_fn` | no; write `async fn`. Argument-position `impl Future` (`future: impl Future<Output = T>`) is fine. `Box::pin` only under the row above's allowance |
+| `static`, `LazyLock`, `OnceCell`, `OnceLock` | no; state lives in `InstanceState` (§2); library-owned globals: C-48 |
+| `tokio::spawn(` | only in a `spawn_x_task` whose handle goes in an `InstanceState` slot (§15.2), or in a `JoinSet` owned by such a task |
+| New `Arc<Mutex<_>>` | no |
+| `#[allow(…)]`, `#[expect(…)]` | no; delete the dead code instead. Only the `#[expect]` list in "Write these forms" |
+| `unsafe` | only with a local, reviewable safety argument (`// SAFETY:`) and a focused test |
+| `tokio::task::spawn_blocking(` | no; CPU-bound work: §15.2 and §17 |
+
+Also banned:
+
+- **C-1 Seams.** A trait needs two production impls; a test fake does not
+  count. Code calls its data sources and provider adapters directly. Do not
+  add `*Store`/`*Gateway`/`*Provider` traits, `Live*` forwarding structs, or
+  `impl<T> Trait for Arc<T>` to swap in fakes. Prove behaviour against the
+  real thing in `live_tests` (§10); unit-test pure decisions as plain fns.
+  Variation is an enum the caller matches, and behaviour a caller supplies is
+  an `impl AsyncFnOnce` / `AsyncFnMut` argument:
+
+```rust
+// example: Reply (enum + match, not a trait)
+enum Reply {
+    Ready(Snapshot),
+    Retry,
+    Busy,
+    Fail,
+}
+// …
+        match reply {
+            Reply::Ready(snapshot) => return Ok(snapshot),
+            // The peer is busy with other work: wait instead of counting a retry.
+            Reply::Busy => tokio::time::sleep(BUSY_RETRY_DELAY).await,
+            Reply::Retry if retries < MAX_RETRIES => retries += 1,
+            Reply::Retry | Reply::Fail => {
+                // … log, return the fixed error
+            }
+        }
+```
+
+```rust
+// example: run_step (behaviour injected, not a trait)
+pub(crate) async fn run_step(
+    run: &EvalRun,
+    step: impl AsyncFnOnce() -> Result<StepOutput, StepError>,
+) -> Result<StepOutput, EvalError> {
+```
+
+- **C-14 Error types.** An error enum has only variants a caller matches or that
+  map to different outcomes; the rest are one variant, and the cause is
+  logged once where it is created (§15.4). No `Display`/`Error`/`From` impls
+  that erase the cause. An infallible call gets `.expect("<why>")`, not a
+  variant; an infallible fn does not return `Result`.
+- Leases, CAS revisions, snapshot or generation counters, continuation tokens,
+  and admission control outside a §15.2 dispatcher task.
+- Operator gates, env-driven feature flags, and config structs for constants.
+- Helper modules with one caller, builder types and newtype ids.
+- **C-32 No machinery that cannot vary.** No single-variant enums, fields that
+  always hold one constant, skip-reason enums the caller ignores, or step-flag
+  gate structs set in straight-line code. A wire field always sent with one
+  value is a `&'static str` set from a named const, not a one-variant enum.
+  Use `Option`, early `return` and plain calls.
+- **C-37 Crate surface.** A binary crate's `lib.rs` keeps every module private
+  (`mod x;`) and exports `run` (and `ApplicationError` once `run` can fail).
+  A library crate's `pub` items are its contract (§17). Every other item is
+  `pub(crate)` or narrower, and a facade re-exports only names used outside its
+  module. Then rustc reports dead code.
+- Comments that restate the code or narrate the coding process, and doc
+  comments on private one-liners. Comments explain trust boundaries,
+  persistence order, cancellation, lifecycle, safety, numerical reasoning
+  (units, precision, why a tolerance) and non-obvious invariants.
+
+Write these forms:
+
+- **L-2 Derives.** Derive only traits something uses; value types derive
+  `Clone` (§15.3), and `Debug`/`Clone` only when used. Write
+  `#[derive(Default)]` + `#[default]` instead of a hand `impl Default` that
+  zeroes, a `new()` with no arguments, or a `*_default()` twin. An ordered
+  state enum (a linear phase machine) derives `PartialOrd, Ord` in phase order;
+  gates are ranges `(A..=B).contains(&phase)`, and no `bool` field restates the
+  phase.
+- **L-3 Iterators.** Build collections with iterator adapters:
+  `.map(..).collect::<Result<Vec<_>, _>>()?` instead of a push loop with `?`;
+  `try_for_each`; `filter_map`/`find_map`; `slice.contains(&x)` instead of
+  `.iter().any(|y| y == x)`; `min_by`/`max_by_key` instead of sort + `.next()`;
+  `(start..).zip(items)` for ordinals; `extend` instead of push-one-at-a-time;
+  slice patterns (`let [.., prev, cur] = rows else { .. }`) instead of
+  `[len-1]`; `array_windows` with a `[a, b]` pattern instead of `windows(n)`
+  plus indexing; `as_chunks::<N>()` instead of `chunks_exact(N)` plus
+  `try_into`; `extract_if` to split a collection in one pass instead of
+  `filter` + `retain`; `Peekable::next_if` instead of index `while` loops. No
+  `collect` that is only iterated or counted.
+- **L-4 Combinators.** A `map_err` whose closure only logs and returns its
+  argument is `.inspect_err(|e| log::error!(..))`. Use
+  `is_some_and`/`is_none_or`, `then_some(x).ok_or(..)` (a value),
+  `cond.ok_or(XError::Y)?` (a precondition, no value), `Option::transpose`,
+  `Result::flatten`, `map_or_else`, `map_or_default`, `as_deref`,
+  `get_or_insert_with` instead of the hand `match` or `if`; a `match` whose
+  `Ok(x) => Ok(x)` arm only re-wraps is a combinator. Take `Option<&T>`, not
+  `&Option<T>`. A fn returns `Result` only if it can fail and `Ok` only if it
+  can succeed.
+- **L-5 Control flow.** `let Some(x) = .. else { return ..; };` instead of a
+  `match` with a returning arm; let chains (`if let Some(a) = x && cond { .. }`,
+  edition 2024) instead of nested `if let { if }`; a `match` arm that needs a
+  second pattern uses an `if let` guard, not a nested `if let` or `match` in
+  the arm body; `std::ops::ControlFlow` instead of a local
+  `enum { Continue, Break }`; no trailing `=> continue` arm; `!=` on
+  `PartialEq` types instead of `!matches!(..)`. Integer casts: no `as` between
+  integer types; use `From`/`TryFrom` or type the field as the type it holds;
+  a deliberate same-width bit reinterpretation is
+  `cast_signed()`/`cast_unsigned()`.
+- **L-7 Async.** Inject behaviour with `impl AsyncFnOnce(..) -> T` /
+  `AsyncFnMut`, never an `F: Fn(..) -> Fut, Fut: Future<Output = T>` pair;
+  write closures as `async move |x| ..`, not `|x| async move { .. }`. A
+  constructor that does not await is not `async`. A spawned task returns `()`
+  and logs each failure where it happens; spawn the future directly. Never
+  `let _ =` a `Result` or future; never hold a `std::sync` guard across
+  `.await`. Call `CancellationToken::run_until_cancelled` directly.
+- **L-8 Misc idioms.** Inline format arguments (`{name}`); `write!`/`writeln!`
+  into a `String` instead of `push_str(&format!(..))`; fixed text is a
+  `const`, not `fn x() -> &'static str`. `Duration::from_mins`/`from_hours`
+  instead of `from_secs(n * 60)`. `strip_prefix`/`strip_suffix` when an affix
+  is required; `Path::file_prefix`/`with_added_extension` for data file names,
+  not string splitting on `.`. Use an existing dependency instead of
+  hand-rolling it. `#[expect(lint, reason = "..")]` only where a macro forces
+  the suppression, listed here by file (none yet); everything else deletes the
+  code. The root `Cargo.toml` `[workspace.package]` `rust-version` (every
+  member inherits it) equals the `nix develop .#stable` toolchain and moves
+  with it in the same commit; clippy's `incompatible_msrv` then rejects newer
+  std APIs. It does not check language features, trait impls, std macros or
+  test code; do not use anything newer there either.
+- **L-9 Numerics.** Use the std helper, not the hand form: `a.midpoint(b)`,
+  `x.is_multiple_of(n)`, `a.abs_diff(b)`, `n.div_ceil(d)`, `n.isqrt()`,
+  `x.next_up()`/`next_down()`, `f64::total_cmp` to sort floats,
+  `std::f64::consts` instead of literals. Integer arithmetic that must not
+  overflow uses `strict_*`, not `checked_*(..).expect(..)` or plain operators
+  that wrap in release; `checked_*` only where overflow maps to an outcome. No
+  `algebraic_*` float methods. No `f16`/`f128` (unstable).
+
+## 13. Review greps
+
+Run these on the branch diff against its base revision (`<base>`), added lines
+only. A non-zero result outside the allowances in section 12 fails review.
+
+```sh
+D='git diff <base>...HEAD -- *.rs'
+L=':!crates/*/src/lifecycle.rs'
+$D | grep '^+' | grep -cE '^\+\s*(pub(\([a-z]+\))? )?trait '   # 0 (C-1)
+$D | grep '^+' | grep -c 'map_err(|_|'          # each hit is under the C-44 allowance (§12)
+git diff <base>...HEAD -- '*.rs' "$L" | grep '^+' | grep -cE 'timeout_at\(|Semaphore|Atomic|Box<dyn|Pin<Box'   # 0 (§15.2)
+$D | grep '^+' | grep -cE 'std::time::Instant|Instant::now'   # each hit is tokio::time::Instant under the §12 allowance
+$D | grep '^+' | grep -cE 'Box::pin|impl (std::future::)?Future|poll_fn|Poll::'   # 0 outside the §12 allowance
+$D | grep '^+' | grep -c 'tokio::time::timeout(' # 0 outside lifecycle.rs unless a requirement names the bound
+$D | grep '^+' | grep -cE '\bstatic |LazyLock|OnceCell|OnceLock'   # 0 except &'static str and const items (§12)
+$D | grep '^+' | grep -c 'tokio::spawn('         # each hit is a spawn_x_task whose handle lands in InstanceState (§15.2)
+$D | grep '^+' | grep -cE 'broadcast::|watch::'   # each hit follows §15.6
+$D | grep '^+' | grep -c 'impl From<'            # 0
+$D | grep '^+' | grep -cE '#\[(allow|expect)\('  # 0 outside the L-8 list
+$D | grep '^+' | grep -c 'spawn_blocking('       # 0 (§12)
+$D | grep '^+' | grep -c 'include_str!'          # 0 (C-28)
+$D | grep '^+' | grep -vE "Formatter<'_>|Deserialize<'de>|Deserializer<'de>|Visitor<'de>|'static" | grep -cE "<'[a-z]+[,>]|&'[a-z]+ "   # 0 (§15.1)
+$D | grep '^+' | grep -c 'Option<Option<'        # 0 (one tri-state type, not nested Options)
+$D | grep '^+' | grep -cE 'Fut(ure)?: (std::future::)?Future<Output'   # 0 (§12 async)
+$D | grep '^+' | grep -cE '#\[cfg\(not\(test\)\)\]'  # 0 (§10 test hooks)
+$D | grep '^+' | grep -cE "as_str\(\)\s*(==|!=)\s*(Some\()?\""   # 0 (§5 closed value sets)
+git diff --stat <base>...HEAD -- '*.rs'           # within the estimate, or renames and restructuring only
+```
+
+Lints: `cargo clippy --locked --workspace --all-targets -- -D warnings`
+(`just check`). Clippy's default set plus the lints in the root `Cargo.toml`
+`[workspace.lints]` is a hard rule. Tune lints only there, one lint per
+commit; enable a lint there only when clippy is clean for it. Every member's
+`Cargo.toml` has `[lints] workspace = true`; without it cargo only warns
+`missing_lints_inheritance`, so review checks it. A lint must be known to the
+`.#stable` clippy: an unknown lint only warns `unknown lint`, which
+`-D warnings` does not fail, so check the clippy output for it when adding
+one. The table allows `too_many_arguments`; that does not license new
+loose-argument fns (C-45 still applies). The table sets
+`needless_return = "allow"` (§15.5 `return Ok(x);`) and never enables
+`implicit_return`, `needless_pass_by_value` (§15.1 passes the `Arc` by value),
+`explicit_iter_loop`, `must_use_candidate`, `option_if_let_else`,
+`module_name_repetitions`, `redundant_pub_crate` or `question_mark_used`.
+Baseline:
+`cargo clippy --locked --all-targets -- -W clippy::pedantic -W clippy::nursery`.
+
+## 14. Dependencies
+
+- A direct dependency is a git submodule under `libs/<lowercase-upstream-repo>`,
+  prefixed when the repo name is generic (`libs/serde-json`,
+  `libs/rustcrypto-hashes`). It is pinned to an upstream release tag
+  (`git -C libs/<x> checkout --detach <sha>`, never `--remote`) and declared
+  once as `{ path = "libs/…" }` in the root `Cargo.toml`
+  `[workspace.dependencies]`. A member uses it only as `x.workspace = true`
+  (adding `features` when it needs more), never with a path or version. A
+  workspace member another member depends on is listed in
+  `[workspace.dependencies]` as `{ path = "crates/<name>" }`.
+- `[workspace.dependencies]` also holds the starter crates pinned before any
+  member uses them (serde, serde_json, futures, tokio-util, toml); cargo's
+  `unused_workspace_dependencies` lint is allowed for them. A crate outside
+  that list is added only when a member uses it.
+- Transitive dependencies come from crates.io through `Cargo.lock`. The root
+  `Cargo.toml::[patch.crates-io]` is only for crates that other dependencies
+  also pull in and that a submodule already holds (`tokio-macros`, from the
+  tokio submodule), so only one copy builds; `cargo tree -d` shows no
+  submoduled crate twice. Cargo warns about an unused patch; delete it.
+- A release tag that does not build clean as a path dependency (Cargo does not
+  cap a path dependency's lints) may be pinned at the upstream commit that
+  fixes it, with the reason in the `deps:` commit body; move to the next
+  release tag when one exists.
+- Local changes to a dependency are commits on a fork branch inside its
+  submodule, never edits in this repository.
+- `.gitmodules` entries are appended, with no `branch =` line.
+- The gitlink, `.gitmodules`, the root `Cargo.toml` (and the member `Cargo.toml`
+  that uses it) and the Cargo-generated `Cargo.lock` land in one `deps: …`
+  commit. Bumping one is one commit that moves the submodule and fixes whatever
+  breaks.
+- Add a dependency only when the ladder fails: std, then an existing
+  dependency, then a few lines of our own (US-3).
+- Commit-message format: see
+  [AGENTS.md "Commit and review protocol"](../AGENTS.md#commit-and-review-protocol).
+
+## 15. Owner preferences
+
+These come from the repository owner and outrank the rest of this file and
+nearby code.
+
+### 15.1 Ownership
+
+- Never write a named lifetime. No `<'a>` on fns, structs, enums, or impls, and
+  no `&'a T` fields. Elided borrows in parameters (`&str`, `&Config`, `&[f64]`)
+  are fine. If a fn would need `'a` to return a borrow, return owned data
+  (`String`, a clone, an `Arc`), an index, or a `bool`. The only exceptions are
+  library trait signatures (`fmt::Formatter<'_>`, `Deserialize<'de>`; write
+  `'_` where the trait allows it, as `impl VisitSource<'_>` does). Prefer
+  `serde::de::DeserializeOwned` over a `'de` bound.
+- Structs own their fields. A context or input struct holds clones (`String`,
+  an id, `Arc<RwLock<InstanceState>>`), not references.
+- Generic parameters that cross a task boundary are bound `Send + 'static`.
+- Shared runtime state lives only in `Arc<RwLock<InstanceState>>`, one
+  `Option<T>` slot per subsystem. No `static`, `OnceCell`, or global of ours;
+  library-owned globals: C-48.
+- Read state by cloning a cheap handle out under a short guard, then drop the
+  guard and do I/O. Clone the whole `*State` once, rather than re-reading the
+  lock for each field.
+- Async fns and spawned tasks take `Arc<RwLock<InstanceState>>` by value
+  (`Arc::clone(&instance_state)`). A `move` closure clones what it needs on
+  each call.
+- Cleanup is tied to ownership: `Drop` for flush and RAII guards, and owned
+  permits held in scope. A guard that other code holds is a named struct with
+  `impl Drop` (Count by ownership).
+- **L-6 Ownership without lifetimes.** A fn that reads a list of borrowed items
+  takes `&[T]`/`&[&T]`, never `impl IntoIterator<Item = &'a T>`; a selector
+  returns indices, not `Vec<&'a T>`; a lookup returns owned data or a `bool`,
+  not `Option<&'a str>`. Parameters: `&str`/`&[T]`/`&T` when the value is not
+  stored; the `Arc` moves into its last consumer; no `.clone()` on `Copy`
+  values.
+
+### 15.2 Owned tasks and background work
+
+Every task the process runs is owned by `InstanceState` and joined at shutdown:
+
+```text
+ run    spawn_x_task(..) -------------------------------> JoinHandle<()>
+          |                                                   |
+          +--> install_shared_state: state.x_task = Some(handle)
+                                                              |
+ task:  source: run_until_cancelled; reader: until its inputs close (§15.6)
+                                                              |
+ lifecycle: take every handle --> shutdown.cancel() --> join in order
+            under one deadline --> log what did not finish
+```
+
+- `spawn_x_task(..) -> JoinHandle<()>` is the only place that calls
+  `tokio::spawn`; it takes `instance_state` only when the task reads the state.
+  The handle goes in an `Option<JoinHandle<()>>` slot on `InstanceState`,
+  installed by `lib.rs::run`. A spawned task returns `()` and logs its own
+  failures.
+- A task that takes input from outside the process (a socket, a provider, a
+  file watcher, a timer with no input channel) clones `state.shutdown` once,
+  under a short guard, and runs its work under
+  `shutdown.run_until_cancelled(..)`. A task that reads a §15.6 channel does
+  not read the token: it runs until its inputs close, finishes what it holds,
+  and returns, which closes its readers' inputs in turn.
+- A CPU-bound task calls `tokio::task::yield_now` after each unit of work (one
+  position evaluated, one batch scored), and sends results only right before a
+  yield or its next wait: a task a send wakes runs next on the same worker, so
+  a send followed by more computing would hold it back. Work too heavy for
+  that runs in a library crate (§17).
+- `lifecycle.rs` owns shutdown: it takes every task handle out of the state,
+  cancels the token, and joins them one by one in data-flow order, each under
+  `timeout_at` of one deadline set by one named budget. Past the budget it
+  logs that in-flight effects are not proven complete; never claim graceful
+  shutdown from `Drop` alone.
+
+```rust
+// example: shutdown_tasks, join_task
+pub(crate) async fn shutdown_tasks(instance_state: &Arc<RwLock<InstanceState>>) {
+    let (shutdown, ingest_task, jobs_task) = {
+        let mut state = instance_state.write().await;
+        (
+            state.shutdown.clone(),
+            state.ingest_task.take(),
+            state.jobs_task.take(),
+        )
+    };
+    shutdown.cancel();
+    let deadline = Instant::now() + TASK_STOP_BUDGET;
+    for (task, name) in [(ingest_task, "ingest"), (jobs_task, "jobs")] {
+        if tokio::time::timeout_at(deadline, join_task(task, name)).await.is_err() {
+            log::error!(event = "stop_budget_spent", task = name; "task did not stop in time; its in-flight work is not proven complete");
+        }
+    }
+}
+
+async fn join_task(task: Option<JoinHandle<()>>, name: &str) {
+    if let Some(task) = task
+        && let Err(error) = task.await
+    {
+        log::error!(event = "task_join_failed", task = name, error:% = error; "task join failed during shutdown");
+    }
+}
+```
+
+Use a dispatcher task only when the work needs a bound. Otherwise a periodic
+pass is one owned task.
+
+- **Bounded jobs: one dispatcher task.** Work that needs a concurrency limit is
+  queued to one owned task: a `#[derive(Clone)] struct XJob { … }` of owned
+  fields, an `XError` enum and an `XState { config, jobs }` slot in
+  `InstanceState`; `jobs` is the `mpsc::UnboundedSender` of the job and a
+  `oneshot` reply. Callers clone the `XState` out of state and await one method
+  on it. The dispatcher's loop owns the queue (`VecDeque`) and the running jobs
+  (`JoinSet`) as locals and alone decides how many run. Cancellation drops
+  both; waiting callers get an error.
+
+```rust
+// example: spawn_jobs_task, dispatch_jobs
+pub(crate) fn spawn_jobs_task(
+    instance_state: Arc<RwLock<InstanceState>>,
+    receiver: mpsc::UnboundedReceiver<QueuedJob>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let shutdown = {
+            let state = instance_state.read().await;
+            state.shutdown.clone()
+        };
+        // Cancellation drops the queue and aborts the running jobs, so every
+        // waiting caller gets an error.
+        shutdown
+            .run_until_cancelled(dispatch_jobs(instance_state, receiver))
+            .await;
+    })
+}
+
+async fn dispatch_jobs(
+    instance_state: Arc<RwLock<InstanceState>>,
+    mut receiver: mpsc::UnboundedReceiver<QueuedJob>,
+) {
+    let mut queued = VecDeque::new();
+    let mut running = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(job) = receiver.recv() => queued.push_back(job),
+            Some(finished) = running.join_next() => {
+                if let Err(error) = finished {
+                    log::error!(event = "job_join_failed", error:% = error; "job join failed");
+                }
+            }
+            else => return,
+        }
+        while running.len() < MAX_RUNNING_JOBS
+            && let Some((job, reply)) = queued.pop_front()
+        {
+            running.spawn(run_job(Arc::clone(&instance_state), job, reply));
+        }
+    }
+}
+```
+
+- **Periodic pass: owned ticker.** A serial pass on a timer, with nothing to
+  bound or queue, is one task that loops on `tokio::time::interval` with
+  `MissedTickBehavior::Skip`; both `interval.tick()` and the pass run under
+  `shutdown.run_until_cancelled`. Every step is idempotent and logs its own
+  failure; the next tick picks up what a step left.
+
+```rust
+// example: spawn_checkpoint_task
+pub(crate) fn spawn_checkpoint_task(instance_state: Arc<RwLock<InstanceState>>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let shutdown = {
+            let state = instance_state.read().await;
+            state.shutdown.clone()
+        };
+        let mut interval = tokio::time::interval(CHECKPOINT_INTERVAL);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        while shutdown
+            .run_until_cancelled(interval.tick())
+            .await
+            .is_some()
+        {
+            // Every step is idempotent, so a pass cut short by shutdown is
+            // finished by a later one.
+            shutdown
+                .run_until_cancelled(write_checkpoint(Arc::clone(&instance_state)))
+                .await;
+        }
+    })
+}
+```
+
+- No dispatcher for work with nothing to bound. No other queue, semaphore,
+  counter, or ad-hoc `tokio::spawn` loop for job execution. The data channels of
+  §15.6 carry values, not jobs, and are not queues in this sense.
+- Concurrency primitives (`Semaphore`, `Atomic*`, `std::sync::Mutex`) appear
+  only in `lifecycle.rs`; `oneshot` also in a dispatcher and in tests. Data
+  moves between tasks only through the channels of §15.6.
+- **C-46 `select!` branches are cancel-safe.** A `select!` loop puts only
+  cancel-safe futures in its branches (`recv`, `recv_many`, `changed`, `tick`,
+  `join_next`, a stream's `next`, `cancelled`); work that must finish (a socket
+  send, a write, a channel `send().await`) runs in the arm body. `biased;`
+  only when the branch order is a correctness rule, which a comment states.
+- **C-48 Library-owned threads and globals.** Threads, pools and globals a
+  dependency creates for itself are the library's (the tokio runtime's
+  workers, a client's connection tasks, rustls' process-default crypto
+  provider). We own them through the handle that stops them, kept in an
+  `InstanceState` slot and shut down by `lifecycle.rs` after every task is
+  joined. The one global we set is the logger (`log::set_boxed_logger`), once,
+  first thing in `run` (`logger.rs::install`); an exporter's global, when
+  one lands, is set the same way, next to it.
+
+### 15.3 Types
+
+- Plain structs with `pub` fields, built with literals. Closed sets are enums
+  (including internal state machines: no magic integers for states in new code).
+- No traits for substitution or tests (see §12). A generic type is written only
+  when one implementation serves several item types.
+- No trait objects except library traits that require one.
+- Value types derive `Clone`. Do not derive `Serialize`/`Deserialize`/`Debug`
+  without a real use, and never derive `Debug` over a secret.
+
+### 15.4 Errors and logs
+
+- One error enum per subsystem with unit or `String` payloads, mapped at the
+  edge to `ApplicationError`
+  (`pub struct ApplicationError { pub error_message: String }`).
+- `map_err(|e| { log::error!(event = "…", error:% = e; "…"); XError::Variant })?`
+  The log line gets the cause; the error gets fixed text.
+
+```rust
+// example: DatasetConfig::pull_from_file
+impl DatasetConfig {
+    pub(crate) async fn pull_from_file(path: &Path) -> Result<Self, DatasetError> {
+        let content = tokio::fs::read_to_string(path).await.map_err(|error| {
+            log::error!(event = "config_read_failed", path:? = path, error:% = error; "could not read the dataset config");
+            DatasetError::Config
+        })?;
+        let config: DatasetConfig = toml::from_str(&content).map_err(|error| {
+            log::error!(event = "config_parse_failed", path:? = path, error:% = error; "could not parse the dataset config");
+            DatasetError::Config
+        })?;
+        return Ok(config);
+    }
+}
+```
+
+### 15.5 Style in owner-written code
+
+- Explicit `return` (fns end with `return Ok(x);`), explicit type ascriptions
+  on SDK values, and `*_guard` / `*_clone` local names are the owner's style.
+  Don't rewrite them in passing.
+
+### 15.6 Data flow
+
+- A value is computed once, by one owned task, and shared as an `Arc`
+  (`Arc<[T]>` for a decoded batch, `Arc<X>` for a derived value). Readers take
+  that `Arc`; they never recompute it or read it back from storage. Shared
+  values are never serialized.
+- `lib.rs::run` creates every channel and moves each end into its
+  `spawn_x_task`. A producer holds its senders in one `XOutputs` struct, one
+  field per reader, and sends an `Arc` clone to each. A §15.6 `Sender` never
+  sits in `InstanceState`.
+- A reader that must see every value gets its own `mpsc` channel: unbounded,
+  or bounded with `try_send` where a requirement names the memory limit; `Full`
+  is counted and logged, never awaited. The data path never awaits a send.
+- A latest value is a `watch` channel written with `send_replace`; readers
+  copy the `Arc` out of `borrow()` at once and never hold the guard. Build it
+  with its first reader (C-33).
+- `broadcast` only for a reader that may lose values; it logs `Lagged(n)` once
+  per gap.
+- Shutdown: §15.2.
+
+## 16. Standards
+
+These are the owner's standards. They outrank nearby code; code that breaks them
+is debt, not a pattern.
+
+- **US-1 Minimal diff.** Write the laziest solution that works, without leaving
+  names or structure that no longer fit the code. Delete dead code, unused
+  flexibility and speculative features.
+- **US-2 No indirection without a second user.** No single-implementation
+  traits, factories with one product, wrappers that only delegate, or layers
+  with one caller.
+- **US-3 Standard first.** Use std, tokio, serde or an established crate rather
+  than hand-rolling what it does; dependency weight is not a reason to
+  hand-roll. No config nobody sets.
+- **US-4 One copy.** Copy-pasted blocks become one fn. One source of truth; no
+  sync machinery between copies.
+- **US-5 No defensive padding.** No checks for fictitious edge cases, no
+  timeouts on everything, no fallbacks, legacy shims or compat layers nobody
+  needs.
+- **US-6 Right layer.** Solve a problem in the layer that owns it. No
+  overlapping subsystem responsibilities. No premature generalisation of one-off
+  flows.
+- **US-7 Tests that catch regressions.** No production code that exists only for
+  tests. No excessive or duplicated tests. No tests of magic strings. A test
+  that proves a closed list covers every value.
+- **US-8 Comments.** §12 (comments).
+- **US-10 Closed value sets.** §5 closed value sets.
+- **US-11 Docs.** Doc types match the real types. Doc claims match the code.
+- **US-12 Written rules win.** `docs/conventions.md` and `AGENTS.md` beat the
+  code around them.
+
+## 17. Library crates
+
+**C-49 Library crates.** A library crate is plain data and free functions,
+written as §15.3 says; its `pub` items are its contract. I/O only in fns
+whose names say what they read or write; still no state, logging, tasks,
+threads or globals. So every call is safe from many threads, and a pure
+computation is deterministic for its inputs (a random source is a parameter,
+seeded by the caller). A program may run pure work on `std::thread::scope`
+threads it joins before it returns. An outcome a caller must act on is an
+`Option` or a small error enum, never a NaN, sentinel or silent clamp.
+Internal modules are `mod` with `pub(crate)` items. A numerical resolution
+(a grid size, an iteration count) may be a parameter of a `pub(crate)` fn so
+tests can check the method at a finer resolution than production passes. Each
+pub item's doc line names its units, and the `docs/` note when it implements
+one. Benchmarks use `criterion` in `benches/`, a dev-dependency only (§10
+still holds for tests).
