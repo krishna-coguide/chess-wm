@@ -9,6 +9,7 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
+env_logger = { path = "libs/env_logger", default-features = false, features = ["humantime", "kv"] }
 futures = { path = "libs/futures-rs/futures" }
 log = { path = "libs/log", features = ["std", "kv"] }
 serde = { path = "libs/serde/serde", features = ["derive"] }
@@ -66,4 +67,5 @@ todo = "warn"
 unimplemented = "warn"
 
 [patch.crates-io]
+log = { path = "libs/log" }
 tokio-macros = { path = "libs/tokio/tokio-macros" }

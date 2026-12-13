@@ -199,7 +199,7 @@ Worker and reviewer are roles inside the orchestrator skill.
 ```text
  crates/chess-wm   main.rs --> lib.rs::run --> lifecycle.rs::wait_for_stop
                                   |
-                                  +--> logger.rs::install (stderr, once)
+                                  +--> env_logger (stderr, once)
 ```
 
 - `crates/chess-wm/src/lib.rs::run` installs the logger, then runs until
@@ -207,7 +207,8 @@ Worker and reviewer are roles inside the orchestrator skill.
   tasks here ([conventions §1](docs/conventions.md#1-layer-map),
   [§2](docs/conventions.md#2-instancestate),
   [§15.2](docs/conventions.md#152-owned-tasks-and-background-work)).
-- Logs are one line per event on stderr: level, target, message, key-values.
+- Logs are `env_logger` lines on stderr: time, level, target, message,
+  key-values. The level is `info`; `RUST_LOG` overrides it.
 - A new crate is a directory under `crates/`; the workspace takes every one.
   Pure computation goes in library crates
   ([conventions §17](docs/conventions.md#17-library-crates)).

@@ -16,3 +16,6 @@
 [submodule "libs/toml"]
 	path = libs/toml
 	url = https://github.com/toml-rs/toml.git
+[submodule "libs/env_logger"]
+	path = libs/env_logger
+	url = https://github.com/rust-cli/env_logger.git

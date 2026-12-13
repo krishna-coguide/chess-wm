@@ -41,7 +41,7 @@ made concrete.
 1. **Data and free functions, no traits of our own.** The owner's production
    codebases define no traits. Behaviour that varies is an enum and a
    `match`, or an injected `impl AsyncFnOnce`. Traits appear only as library
-   impls (`Display`, `Drop`, `Deserialize`, `log::Log`). (C-1, §15.3)
+   impls (`Display`, `Drop`, `Deserialize`, an iterator). (C-1, §15.3)
 2. **No named lifetimes.** Structs own their fields; fns return owned data, a
    clone of a cheap handle, an index or a `bool`. Borrowing is for parameters
    only. (§15.1, L-6)
@@ -186,8 +186,7 @@ re-points its row.
 |---|---|
 | Entry point | `crates/chess-wm/src/main.rs::main` calls `crates/chess-wm/src/lib.rs::run` |
 | Stop signal | `crates/chess-wm/src/lifecycle.rs::wait_for_stop` |
-| The one global we set | `crates/chess-wm/src/logger.rs::install` (C-48) |
-| Library trait impl | `crates/chess-wm/src/logger.rs` (`impl Log`, `impl VisitSource<'_>`) |
+| The one global we set | `crates/chess-wm/src/lib.rs::run` (`env_logger`, C-48) |
 | Dependency entry | root `Cargo.toml` (`[workspace.dependencies]`, `[patch.crates-io]`), `crates/chess-wm/Cargo.toml` (§14) |
 | State root, accessor, startup install | §2 examples |
 | Context struct | §1 example (C-45) |
@@ -451,7 +450,8 @@ impl GameResult {
 ### 5.2 Telemetry
 
 - Logs are the `log` macros. The sink is installed once, first thing in
-  `run` (`logger.rs::install`, C-48); no wrapper or facade over `log`.
+  `run` (`env_logger`, C-48); no wrapper or facade over `log`. Its level
+  is `info`; `RUST_LOG` overrides it.
 - A log line is an event (start, stop, reconnect, failure, a checkpoint),
   never one line per data item (a position, a move, a batch); counts and rates
   are metrics.
@@ -848,7 +848,7 @@ nearby code.
   are fine. If a fn would need `'a` to return a borrow, return owned data
   (`String`, a clone, an `Arc`), an index, or a `bool`. The only exceptions are
   library trait signatures (`fmt::Formatter<'_>`, `Deserialize<'de>`; write
-  `'_` where the trait allows it, as `impl VisitSource<'_>` does). Prefer
+  `'_` where the trait allows it). Prefer
   `serde::de::DeserializeOwned` over a `'de` bound.
 - Structs own their fields. A context or input struct holds clones (`String`,
   an id, `Arc<RwLock<InstanceState>>`), not references.
@@ -1041,9 +1041,9 @@ pub(crate) fn spawn_checkpoint_task(instance_state: Arc<RwLock<InstanceState>>) 
   workers, a client's connection tasks, rustls' process-default crypto
   provider). We own them through the handle that stops them, kept in an
   `InstanceState` slot and shut down by `lifecycle.rs` after every task is
-  joined. The one global we set is the logger (`log::set_boxed_logger`), once,
-  first thing in `run` (`logger.rs::install`); an exporter's global, when
-  one lands, is set the same way, next to it.
+  joined. The one global we set is the logger (`env_logger`'s `init`), once,
+  first thing in `run`; an exporter's global, when one lands, is set the
+  same way, next to it.
 
 ### 15.3 Types
 
