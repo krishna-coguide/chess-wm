@@ -8,6 +8,7 @@ player. The `chess-wm` binary only starts, logs and stops.
 ```text
  crates/chess-wm/     the composition root (main.rs -> lib.rs::run)
  crates/game/         checked replay, decision inputs and legal move selection
+ crates/game-records/ private monthly selection and whole-game replay
  crates/calypso-compute/
                       centers board scores and their gradients over keys
  libs/                every direct dependency, a git submodule at a release tag
@@ -40,6 +41,118 @@ just                   # the gate: fmt, clippy -D warnings, tests, nixfmt, git d
 cargo run -p chess-wm  # runs until SIGINT or SIGTERM
 nix build              # the package, built with stable Rust
 ```
+
+## Private game records
+
+Get separate lead approval before obtaining or processing real data. Use one
+intact recent Lichess rated standard monthly export (2025 onward). Keep
+source, work, reports and records private outside Git. Moves can identify
+players. Match accounts only in memory for this run. No unprotected swap,
+tracing, raw diagnostic capture or competing writers.
+
+- Ordinary `Rated Blitz game`, standard start, `180+2`, `Normal` finish.
+  Both pregame ratings 2400–4000, distinct named seats (case ignored),
+  no unknowns, BOT title, tournament or setup. Titles and rating changes cannot qualify
+  a seat. Only the [ordered export subset](crates/game-records/src/archive.rs):
+  headers, blank line, one movetext line, blank line, all LF terminated.
+- Require matching UTC dates and valid time, 2–599 plies (possible
+  source cutoff at 600), exact legal SAN throughout and matching results
+  consistent with `game::ending`. Resignation or agreement can end live play.
+  Each seat's first displayed clock must be 180 seconds, then 2 through its
+  previous reading plus 2, even on a live last ply. Only a forced final ply
+  uses 0 through previous instead. Compression and rounding can show +3;
+  we reject it. A low final clock on a source draw at 100 reversible plies
+  can also fail: local automatic draw at 150, not 100 (mate first).
+- Count and skip whole bad games, never salvage prefixes. Count matching
+  copies once by case-sensitive Site key. Broken framing or a candidate key
+  conflicting with another candidate or a recognized rejected claim aborts.
+- Each seat needs ≥20 distinct such games across ≥7 UTC start days in days
+  1–14, either color. Freeze that evidence regardless of archive order. Only
+  later games passing both seats supply targets: days 15–24 train, 25–26
+  validation, 27–end test. For identical complete moves regardless of result,
+  keep all distinct games in the earliest eligible set only. Sort by move line.
+
+Yield is unknown. Active players and normal finishes are favored. No proof of
+official non-provisional status or unaided human play. Don't pool months or assume unseen
+players, positions or families. See [source limits](docs/calypso/learning.md#sources-and-limits).
+
+**Prepare one month (rules v1).** Build from the worktree with
+`nix develop -c cargo build --locked --release -p game-records --example records`.
+Record the exact code revision privately. Check for Bash, GNU grep, cmp and
+coreutils supporting the `mv` options below, and zstd with `--no-pass-through`;
+don't assume the dev shell supplies them all. Budget 24 GiB available RAM
+including decoder (not a guarantee) and ≥5 GiB extra disk above safety margins
+after input. Limits: 64 KiB each for headers with separator and movetext line
+including LF, 134,217,728 rejected keys, 1,048,576 candidates before deduplication.
+
+In a private directory on one filesystem with immutable `source.zst` and no
+`ready`, supply trusted variables: `tool` absolute path to `target/release/examples/records`,
+`month` as YYYY-MM and `digest` the published lowercase SHA-256 for that month.
+Use standalone noninteractive Bash with no inherited traps, never sourced or
+conditional (`if`, `&&`, `||` can disable error handling). Check exit status.
+
+```bash
+exec 3>&2 2>/dev/null
+trap 'echo "Private record preparation failed" >&3' ERR
+set -euo pipefail
+umask 077
+ulimit -c 0
+[[ $digest =~ ^[0-9a-f]{64}$ ]]
+printf '%s  source.zst\n' "$digest" | sha256sum --check --strict --status
+stage=$(mktemp -d ./pending.XXXXXXXX)
+(
+  cd "$stage"
+  zstd -dc --no-pass-through < ../source.zst | "$tool" prepare "$month" > report
+  head -n 3 report > expected
+  "$tool" check | cmp -s expected -
+  cat report
+  printf 'v1 %s %s\n' "$month" "$digest" > source
+  sha256sum source report train.uci validation.uci test.uci > hashes
+  sha256sum source report train.uci validation.uci test.uci | cmp -s hashes -
+  ok=$(grep -c ' ok$' expected)
+  test "$ok" = 3
+  rm -- expected
+)
+mv -T --no-copy --update=none-fail "$stage" ready
+```
+
+`prepare` streams decompressed input into `read_write_month`; `check` calls
+`read_sets` to replay; `cmp` compares counts. Each set reports
+filename, games, decisions and status. Check the arithmetic: frames equal
+all first rejections plus duplicates, early and the three later counts;
+`later_both` equals omitted plus all saved games. Empty sets report `shortfall`
+even with successful tool exit. Never relax selection. On any failure (including
+producer, limits, storage, interruption or shortfall), reject the run. Never
+use pending files; retry from verified input in fresh space. No crash durability
+or protection against hostile filesystem changes.
+
+**Check before reuse.** At publication, keep a trusted private copy of
+`ready/hashes` separately. Before use, even without the archive, run inside
+`ready` under the same shell rules with the approved variables and `trusted`
+set to its absolute path. Replay alone can't prove provenance or completeness.
+
+```bash
+exec 3>&2 2>/dev/null
+trap 'echo "Private record preparation failed" >&3' ERR
+set -euo pipefail
+umask 077
+ulimit -c 0
+cmp -s hashes "$trusted"
+printf 'v1 %s %s\n' "$month" "$digest" | cmp -s source -
+sha256sum source report train.uci validation.uci test.uci | cmp -s hashes -
+expected=$(mktemp ../expected.XXXXXXXX)
+head -n 3 report > "$expected"
+"$tool" check | cmp -s "$expected" -
+rm -- "$expected"
+```
+
+Read one game per LF line (absolute UCI, single spaces) with
+[`game_records::read_game`](crates/game-records/src/lib.rs). Discard on error.
+For every ply `t` from zero, including forced and last moves, use only
+`&record.events[..t]` (absolute history after implicit start) and
+`record.decisions[t].rows` (current and up to three previous boards in mover
+frame, actual side). The mover-frame `target` is for loss only. No future
+length, other games, metadata or legal hints. See [one decision](docs/calypso/player.md#one-decision).
 
 ## Skills
 
