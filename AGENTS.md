@@ -219,6 +219,9 @@ Worker and reviewer are roles inside the orchestrator skill.
   it only with `play`. For [one decision](docs/calypso/player.md#one-decision),
   read `Game::events` and `square_rows` before calling `play` for the target.
   Callers decide whether to claim a draw and supply any external result.
+- [crates/game-records](crates/game-records/src/lib.rs) selects and replays
+  private games. The [operator](README.md#private-game-records) owns source
+  verification, decompression, publication and integrity checks before reuse.
 - [crates/calypso-compute](crates/calypso-compute/src/lib.rs) owns the CubeCL
   score row calculation, not device selection or task lifetime. `nix build`
   packages only `chess-wm` without tests. To check all members on stable,
@@ -345,6 +348,10 @@ pre-existing debt and identify anything not checked.
 
 ## Known debts and claims you must not overstate
 
+- Real export compatibility, strength calibration, clock losses, yield and
+  cost remain unverified. Before training, the lead needs a separately approved
+  private month to validate coverage, bias, both-seat eligibility, set sizes,
+  peak memory, bytes, elapsed time and replay rate. Stop on shortfall or bias.
 - `game::ending` detects only these dead positions by material: bare kings,
   one bishop or knight against a bare king, or only bishops besides kings
   with all bishops on the same square color. Retire this limit once full
