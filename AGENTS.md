@@ -110,6 +110,8 @@ mkdir -p ~/chess-wm.git/.prime/agent && ln -s ../../main/skills ~/chess-wm.git/.
   GitHub settings), anything that starts or resizes paid resources (instances,
   GPUs, quota), pushes, releases, destructive Git operations, and irreversible
   actions require clear authority every time.
+- Bound disk use on development and GPU hosts. Keep checkpoints and compact
+  CSV samples of loss and Elo on persistent storage outside Git. Avoid huge logs.
 - Keep diffs coherent and scoped.
 
 ## Durable knowledge and memory
@@ -135,6 +137,9 @@ Every nontrivial agent maintains a useful todo list from intake through
 handoff. Todos name observable outcomes, dependencies, validation, and honest
 confidence. A todo list tracks execution; it does not replace requirements, a
 plan, or a task graph.
+
+Calypso planners and orchestrators read the
+[research library](docs/calypso/README.md) and link it in every handoff.
 
 There are two primary workflows: planning and orchestration. Small, obvious,
 low-risk changes may be executed directly, but still require inspection,

@@ -9,6 +9,7 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
+cubecl = { path = "libs/cubecl/crates/cubecl", features = ["tile"] }
 env_logger = { path = "libs/env_logger", default-features = false, features = ["humantime", "kv"] }
 futures = { path = "libs/futures-rs/futures" }
 log = { path = "libs/log", features = ["std", "kv"] }

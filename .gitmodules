@@ -19,3 +19,6 @@
 [submodule "libs/env_logger"]
 	path = libs/env_logger
 	url = https://github.com/rust-cli/env_logger.git
+[submodule "libs/cubecl"]
+	path = libs/cubecl
+	url = https://github.com/tracel-ai/cubecl.git
