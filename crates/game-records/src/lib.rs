@@ -1,0 +1,180 @@
+//! Replay private whole-game records (docs/calypso/learning.md, What a game teaches).
+
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::ops::RangeInclusive;
+use std::path::Path;
+
+const PLIES: RangeInclusive<usize> = 2..=599;
+// Up to five UCI bytes plus a space or the final LF per ply.
+const RECORD_BYTES: usize = PLIES.end().strict_mul(6);
+
+/// One replayed game (docs/calypso/player.md, One decision). At zero-based ply
+/// `t` the only inputs are `&events[..t]` and `decisions[t].rows`. Slot zero
+/// is the implicit start. The last event is never input to its own prediction.
+pub struct Record {
+    /// Absolute moves, one per completed ply.
+    pub events: Vec<game::Event>,
+    /// One pre-move view and target per ply, in play order.
+    pub decisions: Vec<Decision>,
+}
+
+/// One next-move example (docs/calypso/player.md, One decision).
+pub struct Decision {
+    /// 64 mover-frame square rows before play, including the actual side to move.
+    pub rows: Vec<game::SquareRow>,
+    /// Mover-frame score cell, zero-based. Only for the loss.
+    pub target: usize,
+}
+
+// The byte limit includes LF. Read one more so the limit cannot look like EOF.
+fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
+    line.clear();
+    let probe = u64::try_from(RECORD_BYTES.strict_add(1)).expect("record limit fits in u64");
+    let bytes = input.take(probe).read_until(b'\n', line)?;
+    if bytes == 0 {
+        return Ok(false);
+    }
+    if bytes > RECORD_BYTES {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    if line.pop() != Some(b'\n') {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    return Ok(true);
+}
+
+/// Read one LF-terminated game of 2–599 absolute UCI plies separated by single
+/// spaces. None means EOF between games. On error discard the set. Replay checks
+/// moves, not the provenance or completeness of the source game.
+pub fn read_game(input: &mut impl BufRead) -> io::Result<Option<Record>> {
+    let mut line = Vec::new();
+    if !read_line(input, &mut line)? {
+        return Ok(None);
+    }
+    let text = str::from_utf8(&line).map_err(|_| ErrorKind::InvalidData)?;
+    let moves = text.split(' ');
+    if !PLIES.contains(&moves.clone().count()) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut game = game::initial();
+    let decisions = moves
+        .map(|token| {
+            let mv = game::parse_uci(&game, token).ok_or(ErrorKind::InvalidData)?;
+            let rows = game::square_rows(&game);
+            let target = game::play(&mut game, mv).ok_or(ErrorKind::InvalidData)?;
+            Ok(Decision { rows, target })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    return Ok(Some(Record {
+        events: game.events,
+        decisions,
+    }));
+}
+
+#[derive(Clone, Copy)]
+enum Set {
+    Train,
+    Validation,
+    Test,
+}
+
+impl Set {
+    pub const ALL: [Self; 3] = [Self::Train, Self::Validation, Self::Test];
+
+    pub const fn as_str(self) -> &'static str {
+        return match self {
+            Self::Train => "train.uci",
+            Self::Validation => "validation.uci",
+            Self::Test => "test.uci",
+        };
+    }
+}
+
+fn write_totals(
+    report: &mut impl Write,
+    set: Set,
+    games: usize,
+    decisions: usize,
+) -> io::Result<()> {
+    let name = set.as_str();
+    let status = if games == 0 { "shortfall" } else { "ok" };
+    return writeln!(report, "{name} {games} {decisions} {status}");
+}
+
+/// Replay train, validation and test in order. Report filename, game count,
+/// decision count and status per set. Empty sets are shortfalls. Discard the
+/// whole report on error.
+pub fn read_sets(directory: &Path, report: &mut impl Write) -> io::Result<()> {
+    for set in Set::ALL {
+        let mut input = BufReader::new(File::open(directory.join(set.as_str()))?);
+        let mut games = 0usize;
+        let mut decisions = 0usize;
+        while let Some(record) = read_game(&mut input)? {
+            games = games.strict_add(1);
+            decisions = decisions.strict_add(record.decisions.len());
+        }
+        write_totals(report, set, games, decisions)?;
+    }
+    return report.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_game() {
+        let [knight, bishop, forced] = [
+            "e2e4 e7e5 g1f3 b8c6\n",
+            "e2e4 e7e5 f1c4 g8f6\n",
+            "e2e4 f7f5 d1h5 g7g6\n",
+        ]
+        .map(|line| {
+            let mut input = line.as_bytes();
+            let record = read_game(&mut input).unwrap().unwrap();
+            assert_eq!(record.events.len(), 4, "{line}");
+            assert_eq!(record.decisions.len(), 4, "{line}");
+            assert!(read_game(&mut input).unwrap().is_none(), "{line}");
+            record
+        });
+        let a = &knight.decisions;
+        let b = &bishop.decisions;
+        assert_eq!((a[0].target, a[1].target), (3980, 3980));
+        assert_eq!(knight.events[..2], bishop.events[..2]);
+        assert_eq!(a[2].rows, b[2].rows);
+        assert_eq!((a[2].target, b[2].target), (2025, 1730));
+        assert_ne!(knight.events[..3], bishop.events[..3]);
+        assert_ne!(a[3].rows, b[3].rows);
+        assert_eq!(forced.decisions[3].target, 4590);
+        assert_eq!(forced.events[3].origin, 54);
+        // Before the forced reply the pawn is still on g7 (Black's g2).
+        let pawn = &forced.decisions[3].rows[14];
+        assert_eq!(pawn.absolute, 54);
+        assert_eq!(pawn.features[0].to_bits(), 1.0f32.to_bits());
+
+        for line in [
+            "\n",
+            "e2e4\n",
+            " e2e4 e7e5\n",
+            "e2e4 e7e5 \n",
+            "e2e4  e7e5\n",
+            "e2e4\te7e5\n",
+            "e2e4 e7e5\r\n",
+            "E2e4 e7e5\n",
+            "e2e4 0000\n",
+            "e2e4 e7e5 g1f3 a8a5\n",
+            "f2f3 e7e5 g2g4 d8h4 a2a3\n",
+        ] {
+            let error = read_game(&mut line.as_bytes()).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{line:?}");
+        }
+        let partial = read_game(&mut &b"e2e4 e7e5"[..]).err().unwrap();
+        assert_eq!(partial.kind(), ErrorKind::UnexpectedEof);
+        let long = "x".repeat(RECORD_BYTES.strict_add(2));
+        let mut input = long.as_bytes();
+        let error = read_game(&mut input).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(input, b"x");
+    }
+}
