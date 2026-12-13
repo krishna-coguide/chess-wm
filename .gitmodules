@@ -4,3 +4,15 @@
 [submodule "libs/log"]
 	path = libs/log
 	url = https://github.com/rust-lang/log.git
+[submodule "libs/serde"]
+	path = libs/serde
+	url = https://github.com/serde-rs/serde.git
+[submodule "libs/serde-json"]
+	path = libs/serde-json
+	url = https://github.com/serde-rs/json.git
+[submodule "libs/futures-rs"]
+	path = libs/futures-rs
+	url = https://github.com/rust-lang/futures-rs.git
+[submodule "libs/toml"]
+	path = libs/toml
+	url = https://github.com/toml-rs/toml.git

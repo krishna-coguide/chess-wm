@@ -9,11 +9,18 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
+futures = { path = "libs/futures-rs/futures" }
 log = { path = "libs/log", features = ["std", "kv"] }
+serde = { path = "libs/serde/serde", features = ["derive"] }
+serde_json = { path = "libs/serde-json" }
 tokio = { path = "libs/tokio/tokio" }
+tokio-util = { path = "libs/tokio/tokio-util" }
+toml = { path = "libs/toml/crates/toml" }
 
 [workspace.lints.cargo]
 unused_dependencies = "deny"
+# The starter crates are pinned in libs/ before a member uses them.
+unused_workspace_dependencies = "allow"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
