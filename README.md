@@ -8,6 +8,8 @@ player. The `chess-wm` binary only starts, logs and stops.
 ```text
  crates/chess-wm/     the composition root (main.rs -> lib.rs::run)
  crates/game/         checked replay, decision inputs and legal move selection
+ crates/calypso-compute/
+                      centers board scores and their gradients over keys
  libs/                every direct dependency, a git submodule at a release tag
  nix/                 the dev shells' tools: Prime Agent, the Firecrawl CLI
  skills/              agent skills: planner, orchestrator, orchestration-lead, ...
