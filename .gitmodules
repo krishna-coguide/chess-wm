@@ -1,0 +1,6 @@
+[submodule "libs/tokio"]
+	path = libs/tokio
+	url = https://github.com/tokio-rs/tokio.git
+[submodule "libs/log"]
+	path = libs/log
+	url = https://github.com/rust-lang/log.git

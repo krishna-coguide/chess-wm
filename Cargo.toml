@@ -1,0 +1,62 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["libs"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+log = { path = "libs/log", features = ["std", "kv"] }
+tokio = { path = "libs/tokio/tokio" }
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+needless_return = "allow"
+too_many_arguments = "allow"
+await_holding_lock = "deny"
+needless_collect = "warn"
+manual_is_variant_and = "warn"
+unnecessary_wraps = "warn"
+elidable_lifetime_names = "warn"
+cloned_instead_of_copied = "warn"
+flat_map_option = "warn"
+filter_map_next = "warn"
+unnecessary_join = "warn"
+non_std_lazy_statics = "warn"
+duration_suboptimal_units = "warn"
+future_not_send = "warn"
+uninlined_format_args = "warn"
+format_push_string = "warn"
+manual_let_else = "warn"
+needless_continue = "warn"
+ref_option = "warn"
+map_unwrap_or = "warn"
+unused_async = "warn"
+let_underscore_must_use = "warn"
+cast_lossless = "warn"
+checked_conversions = "warn"
+manual_midpoint = "warn"
+imprecise_flops = "warn"
+float_cmp = "warn"
+unreadable_literal = "warn"
+clone_on_ref_ptr = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+ignore_without_reason = "warn"
+manual_assert_eq = "warn"
+tests_outside_test_module = "warn"
+unnecessary_debug_formatting = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[patch.crates-io]
+tokio-macros = { path = "libs/tokio/tokio-macros" }
