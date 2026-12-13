@@ -1,10 +1,13 @@
 //! Checked standard chess replay. See docs/calypso/player.md, One decision,
 //! and docs/calypso/learning.md, Rules and exceptions.
 
-use owlchess::{Board, Color, Coord, MoveKind, RawBoard, movegen, types::OutcomeFilter};
+use owlchess::{Board, Color, Coord, MoveKind, Piece, RawBoard, movegen, types::OutcomeFilter};
 pub use owlchess::{DrawReason, Move, MoveList, Outcome};
 
 const SQUARES: usize = 64;
+const PRIOR_BOARDS: usize = 3;
+const SNAPSHOT: usize = 13;
+const FEATURES: usize = 55;
 const SUFFIXES: usize = 5;
 const FIVEFOLD: usize = 5;
 const THREEFOLD: usize = 3;
@@ -217,6 +220,65 @@ pub fn choose(game: &Game, scores: &[f32]) -> Option<Move> {
                 .then_with(|| b.cmp(a))
         })
         .map(|(mv, _)| mv);
+}
+
+/// One mover-frame square (docs/calypso/player.md, One decision).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SquareRow {
+    /// Absolute square index, a1=0 through h8=63.
+    pub absolute: usize,
+    /// Four 13-bit snapshots, current then one, two and three plies earlier.
+    /// Each has 0/1 flags: our P,N,B,R,Q,K, theirs in the same order, then presence.
+    /// A present empty square has only presence; missing snapshots are zero.
+    /// Slots 52..55: zero-based mover rank/7, file/7, then 1 for Black to move or 0 for White.
+    pub features: [f32; FEATURES],
+}
+
+fn axis(index: usize) -> f32 {
+    return f32::from(u8::try_from(index).expect("rank and file indices are below eight")) / 7.0;
+}
+
+/// Snapshot of 64 squares in a1-to-h8 order (docs/calypso/player.md, One decision).
+/// Reflect only ranks for Black. All snapshots use the current mover as us.
+/// Check `ending` separately before play.
+///
+/// At `t = game.events.len()` completed plies, borrow `&game.events` (or later
+/// `&game.events[..t]`) without copying. Slot zero is start, not an event;
+/// slot `j > 0` is absolute `events[j-1]`. For T targets use slots 0 through
+/// T-1 only: retain the last event for later play, never for its own prediction.
+pub fn square_rows(game: &Game) -> Vec<SquareRow> {
+    let side = game.board.side();
+    return (0..SQUARES)
+        .map(|square| {
+            let absolute = frame(side, square);
+            let coord = Coord::from_index(absolute).flipped_rank();
+            let past = game.past.iter().rev().take(PRIOR_BOARDS);
+            let boards = std::iter::once(game.board.raw()).chain(past);
+            let mut features = [0.0; FEATURES];
+            let (snapshots, tail) = features.as_chunks_mut::<SNAPSHOT>();
+            for (bits, board) in snapshots.iter_mut().zip(boards) {
+                bits[12] = 1.0;
+                let cell = board.get(coord);
+                if let Some(piece) = cell.piece() {
+                    let offset: usize = if cell.color() == Some(side) { 0 } else { 6 };
+                    let channel = match piece {
+                        Piece::Pawn => 0,
+                        Piece::Knight => 1,
+                        Piece::Bishop => 2,
+                        Piece::Rook => 3,
+                        Piece::Queen => 4,
+                        Piece::King => 5,
+                    };
+                    bits[offset.strict_add(channel)] = 1.0;
+                }
+            }
+            let relative = Coord::from_index(square);
+            tail[0] = axis(relative.rank().index());
+            tail[1] = axis(relative.file().index());
+            tail[2] = f32::from(side == Color::Black);
+            SquareRow { absolute, features }
+        })
+        .collect();
 }
 
 #[cfg(test)]
@@ -439,5 +501,82 @@ mod tests {
         let mut pairs = scores.iter().zip(before);
         assert!(pairs.all(|(a, b)| a.to_bits() == b.to_bits()));
         assert_eq!(game, initial());
+    }
+
+    #[test]
+    fn view_causal() {
+        let [(knight, a), (bishop, b)] = [("g1f3", "b8c6"), ("f1c4", "g8f6")].map(|(w, b)| {
+            let mut game = initial();
+            let decisions = ["e2e4", "e7e5", w, b].map(|text| {
+                let t = game.events.len();
+                let rows = square_rows(&game);
+                let mv = parse_uci(&game, text).unwrap();
+                (t, rows, play(&mut game, mv).unwrap())
+            });
+            assert_eq!(game.events.len(), decisions.len());
+            (game, decisions)
+        });
+        assert_eq!((a[0].0, b[0].0), (0, 0));
+        assert_eq!((a[2].0, b[2].0), (2, 2));
+        assert_eq!(knight.events[..a[2].0], bishop.events[..b[2].0]);
+        assert_eq!(a[2].1, b[2].1);
+        assert_eq!((a[2].2, b[2].2), (2025, 1730));
+        assert_ne!(a[3].1, b[3].1);
+        assert_ne!(knight.events[..3], bishop.events[..3]);
+
+        let start = &a[0].1;
+        assert_eq!(start.len(), 64);
+        let home = [3usize, 1, 2, 4, 5, 2, 1, 3];
+        for (square, row) in (0usize..).zip(start) {
+            let mut bits = [0.0; 52];
+            bits[12] = 1.0;
+            match square {
+                0..=7 => bits[home[square]] = 1.0,
+                8..=15 => bits[0] = 1.0,
+                48..=55 => bits[6] = 1.0,
+                56..=63 => bits[home[square.strict_sub(56)].strict_add(6)] = 1.0,
+                _ => {}
+            }
+            assert_eq!(row.absolute, square, "{square}");
+            assert_eq!(row.features[54].to_bits(), 0, "{square}");
+            assert_eq!(row.features[..52], bits, "{square}");
+        }
+        for (ply, square, absolute, rank, ones) in [
+            (1, 36, 28, 4.0f32, &[6, 12, 25][..]),
+            (1, 12, 52, 1.0, &[0, 12, 13, 25]),
+            (3, 36, 28, 4.0, &[6, 12, 19, 25, 32, 38, 51]),
+            (3, 52, 12, 6.0, &[12, 25, 38, 45, 51]),
+            (3, 28, 36, 3.0, &[0, 12, 13, 25, 38, 51]),
+        ] {
+            let row = &a[ply].1[square];
+            assert_eq!(row.absolute, absolute, "{ply} {square}");
+            let mut expected = [0.0; 55];
+            for &bit in ones {
+                expected[bit] = 1.0;
+            }
+            expected[52] = rank / 7.0;
+            expected[53] = 4.0 / 7.0;
+            expected[54] = 1.0;
+            let actual = row.features.map(f32::to_bits);
+            assert_eq!(actual, expected.map(f32::to_bits), "{ply} {square}");
+        }
+    }
+
+    #[test]
+    fn view_returned_rook() {
+        let prefix = "b1c3 g8f6 d2d4 d7d5 c1f4 e7e6 d1d2 f8e7 g1f3 e8g8 e2e3 c7c6 f1d3 a7a6";
+        let [long, short] = [("h1g1", "g1h1"), ("a1b1", "b1a1")].map(|(out, back)| {
+            let line = format!("{prefix} {out} b8d7 {back} b7b5 h2h3 h7h6 a2a3 a6a5");
+            replay(&line)
+        });
+        assert_eq!(square_rows(&long), square_rows(&short));
+        assert_ne!(long.events, short.events);
+        assert_ne!(long.past[21].castling, short.past[21].castling);
+        let cases = [(&long, 1290, 1310, "e1c1"), (&short, 1310, 1290, "e1g1")];
+        for (game, cell, other, text) in cases {
+            let mv = parse_uci(game, text).unwrap();
+            assert_eq!(resolve(game, cell), Some(mv), "{text}");
+            assert_eq!(resolve(game, other), None, "{text}");
+        }
     }
 }
