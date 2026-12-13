@@ -12,6 +12,7 @@ could revise it before one move is chosen. This is a design, not a working
 model. Counts and gradients are derived, not measurements.
 Primary sources checked 13 December 2026.
 
+[Calypso research library](README.md) ·
 [One decision](#one-decision) · [Two sizes](#two-sizes) ·
 [Revising relationships](#revising-relationships) ·
 [Where feedback goes](#where-feedback-goes) ·
@@ -141,7 +142,7 @@ tags at H. Readout uses `6 × 64` outputs plus one gain per input channel.
 
 Proposed training mix: one random exit per batch, ⅓ fast, ⅔ main,
 independent of positions and game lengths. One loss per target, through all
-executed calls; no intermediate supervision. At inference pick a trained
+[executed calls](performance.md#counting-useful-work); no intermediate supervision. At inference pick a trained
 depth in advance. No board gets extra visits. Both answers cost a second
 finish and readout. Weights stay fixed in play; frozen history can grow by
 one slot per played ply. Undo invalidates the changed suffix; changed weights
@@ -242,13 +243,13 @@ the whole derivative.
 how the loss changes with a quantity. Write `dX` for that gradient, `⊙` for
 elementwise multiplication. Where a quantity served several purposes, **add**
 the contributions. These are real arithmetic identities. Native four-bit
-NVFP4 approximates eligible products from step one: forward, input gradients
+[NVFP4](performance.md#native-precision) approximates eligible products from step one: forward, input gradients
 and weight gradients. We don't differentiate through rounding. Gradient sums
 and sensitive reductions use 32-bit floating point (FP32).
 
-**From the move to a block.** For the played-move objective the loss is mean
+**From the move to a block.** For the [played-move objective](learning.md#what-a-game-teaches) the loss is mean
 cross entropy: minus the log probability of the actual choice, averaged over
-N real targets in the update. For one target let P be the raw probabilities
+N [real targets in the update](performance.md#physical-batches). For one target let P be the raw probabilities
 tabulated like Z and L₀ the indicator of the chosen cell. With
 `G = (P − L₀)/(8N)`, the readout gives `dU = GW`, `dW = GᵀU`. Join these
 before reversing the projection and final norm. If a long game spans groups

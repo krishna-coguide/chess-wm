@@ -16,9 +16,10 @@ processor (GPU), subject to correctness, capacity and service limits.
 Not peak arithmetic, minimum time for one move or time to playing quality;
 those are distinct questions. Calypso is untested. Batch sizes, schedules
 and acceptance margins here are proposals, not measurements.
-Sources checked 2026-12-13. Paired figures give **Pilot / XL** unless
+Sources checked 2026-12-13. Paired figures give **[Pilot / XL](player.md#two-sizes)** unless
 labeled otherwise.
 
+[Calypso research library](README.md) ·
 [Work](#counting-useful-work) · [Memory](#physical-batches) ·
 [Precision](#native-precision) · [CubeCL](#what-cubecl-supplies) ·
 [Threads](#mixed-execution) · [Fusion](#fusion-boundaries) ·
@@ -232,7 +233,7 @@ gradient and weight gradient. That covers 3 of 5 / 13 of 15 fast calls,
 Feature input, temporal and cross paths, policy output, attention itself
 and map products stay wider: BF16 operands, FP32 accumulators. Scores,
 reductions, normalization statistics, nonlinear evaluation and gradient
-merges use FP32. The backward products approximate the smooth derivatives,
+merges use FP32. The backward products approximate the [smooth derivatives](player.md#where-feedback-goes),
 not derivatives of discrete rounding. Wide references are checks, not a
 wide training start. Frozen inference has no backward or update; a claim
 about deployed moves must name and check its actual forward precision.
@@ -668,7 +669,7 @@ to cold. Changing suffixes, padding or batch companions at fixed shape and
 seed must not leak into earlier codes or scores; zero future gradients
 alone can't detect a discrete leak. Check terminal handling and raw versus
 legal choices. Neither faster kernels nor close loss excuses worse rare
-defenses, rule reversals, strategic exceptions or opponent responses.
+defenses, rule reversals, [strategic exceptions](learning.md#rules-and-exceptions) or [opponent responses](learning.md#knowing-the-opponent).
 XL time to held-out quality at both exits, over matched seeds including
 failures to reach it, is distinct from throughput.
 
