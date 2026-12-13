@@ -196,6 +196,10 @@ re-points its row.
 | Data flow between tasks | §15.6 |
 | Library crate | `crates/game/src/lib.rs::Game` and `play` (§17) |
 | Tests | `crates/game/src/lib.rs::tests::replay_endings`, `crates/game/src/test_support.rs::replay` (§10) |
+| CubeCL function without launch | `crates/calypso-compute/src/lib.rs::center`. Under `libs/cubecl/crates/`: `cubecl-macros/src/lib.rs::cube` (`my_addition`), prelude and slice sum/update only from `cubecl-core/src/runtime_tests/iter.rs::{iter_subslice,iter_mut_subslice}`. |
+| Direct host call | `crates/calypso-compute/src/lib.rs::center_score_row` calls `center` like `libs/cubecl/crates/cubecl-tile/src/space/partition/cube_order.rs::tests::an_index_past_the_grid_lands_off_it` calls `swizzle_ragged`. |
+| Nested CubeCL call | `crates/calypso-compute/src/lib.rs::tests::score_row`. Under `libs/cubecl/crates/`: `cubecl-core/src/frontend/debug.rs::tests::quadruple`, local array from `cubecl-core/src/runtime_tests/control_flow.rs::kernel_short_circuit_or`, `cubecl-core/src/frontend/container/slice/operator.rs::Array::as_mut_slice` as argument in `cubecl-cpu/src/frontend/unaligned_vector.rs::impl_unaligned_vector` (Array arm only). |
+| CubeCL expansion test | `crates/calypso-compute/src/lib.rs::tests::expands_score_row`. Under `libs/cubecl/crates/`: checked scope from `cubecl-core/src/frontend/debug.rs::tests::locations`, module root from `cubecl-opt/tests/visibility.rs::finish`, typed presence visitor from `cubecl-llvm/src/cpu/synchronization.rs::uses_cube_barrier`. |
 
 ## 1. Layer map
 

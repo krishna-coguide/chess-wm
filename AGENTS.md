@@ -219,6 +219,10 @@ Worker and reviewer are roles inside the orchestrator skill.
   it only with `play`. For [one decision](docs/calypso/player.md#one-decision),
   read `Game::events` and `square_rows` before calling `play` for the target.
   Callers decide whether to claim a draw and supply any external result.
+- [crates/calypso-compute](crates/calypso-compute/src/lib.rs) owns the CubeCL
+  score row calculation, not device selection or task lifetime. `nix build`
+  packages only `chess-wm` without tests. To check all members on stable,
+  run `nix develop .#stable -c cargo test --locked --workspace`.
 - A new crate is a directory under `crates/`; the workspace takes every one.
   Pure computation goes in library crates
   ([conventions §17](docs/conventions.md#17-library-crates)).

@@ -329,8 +329,20 @@ a language and runtime for parallel kernels (GPU functions).
 No CubeK, other math framework or handwritten GPU code. NVIDIA CUDA driver and
 compiler internals of CubeCL are not another model stack.
 
-The workspace pins **v0.12.0-pre.3** with `tile`. No member uses it yet.
-Its [features](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl/Cargo.toml#L20-L73) include `cuda`,
+The workspace pins **v0.12.0-pre.3**. [Calypso compute](../../crates/calypso-compute/src/lib.rs)
+enables `std` and `tile` without default features. `center_score_row`
+subtracts the mean over 64 keys for one board query and head. It handles
+[fresh scores before map bias](player.md#revising-relationships) and the
+[direct gradient contribution](player.md#where-feedback-goes) with the same
+FP32 operation. One row is 256 bytes: two passes, then a finite-result check.
+
+Run `nix develop -c cargo test --locked -p calypso-compute --lib`.
+The tests run the Rust body of the CubeCL function on the host and separately
+check that a nested call expands to include floating-point subtraction.
+They do not run the expanded code or a tile. CUDA dispatch, correctness on
+SM120, native NVFP4 products and speed remain unverified.
+
+CubeCL’s [features](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl/Cargo.toml#L20-L73) include `cuda`,
 `tile` (includes the standard library) and `persistence`. The
 [exports](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl/src/lib.rs#L79-L95) include `cubecl::tile`. [Tile::mm and mma](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl-tile/src/ops/matmul/base.rs)
 start and accumulate products **inside** a kernel, not a ready-made host
