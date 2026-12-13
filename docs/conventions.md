@@ -194,8 +194,8 @@ re-points its row.
 | Variation by enum, injected behaviour | §12 examples (C-1) |
 | Bounded job dispatcher, periodic task, shutdown and join | §15.2 examples |
 | Data flow between tasks | §15.6 |
-| Library crate | §17 |
-| Tests | §10 examples |
+| Library crate | `crates/game/src/lib.rs::Game` and `play` (§17) |
+| Tests | `crates/game/src/lib.rs::tests::replay_endings`, `crates/game/src/test_support.rs::replay` (§10) |
 
 ## 1. Layer map
 

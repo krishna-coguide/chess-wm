@@ -22,3 +22,6 @@
 [submodule "libs/cubecl"]
 	path = libs/cubecl
 	url = https://github.com/tracel-ai/cubecl.git
+[submodule "libs/owlchess"]
+	path = libs/owlchess
+	url = https://github.com/alex65536/owlchess.git
