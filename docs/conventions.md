@@ -195,6 +195,8 @@ re-points its row.
 | Bounded job dispatcher, periodic task, shutdown and join | §15.2 examples |
 | Data flow between tasks | §15.6 |
 | Library crate | `crates/game/src/lib.rs::Game` and `play` (§17) |
+| Bounded byte lines and checked set report | `crates/game-records/src/lib.rs::{read_line,read_game,read_sets,write_totals}` (§17). `std::io::{Read::take,BufRead::read_until,BufReader,Write::flush}`, `std::fs::File::open`, `std::path::Path::join`. |
+| Finite Cargo example | `crates/game-records/examples/records.rs::main` (thin dispatch, `std::env::args_os`, locked stdout, `ErrorKind` only on failure, `std::process::ExitCode`). Cargo example and stream locking only from `libs/owlchess/chess/examples/game.rs::main`. |
 | Tests | `crates/game/src/lib.rs::tests::replay_endings`, `crates/game/src/test_support.rs::replay` (§10) |
 | CubeCL function without launch | `crates/calypso-compute/src/lib.rs::center`. Under `libs/cubecl/crates/`: `cubecl-macros/src/lib.rs::cube` (`my_addition`), prelude and slice sum/update only from `cubecl-core/src/runtime_tests/iter.rs::{iter_subslice,iter_mut_subslice}`. |
 | Direct host call | `crates/calypso-compute/src/lib.rs::center_score_row` calls `center` like `libs/cubecl/crates/cubecl-tile/src/space/partition/cube_order.rs::tests::an_index_past_the_grid_lands_off_it` calls `swizzle_ragged`. |
