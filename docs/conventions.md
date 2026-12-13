@@ -812,9 +812,9 @@ Baseline:
   workspace member another member depends on is listed in
   `[workspace.dependencies]` as `{ path = "crates/<name>" }`.
 - `[workspace.dependencies]` also holds the starter crates pinned before any
-  member uses them (serde, serde_json, futures, tokio-util, toml); cargo's
-  `unused_workspace_dependencies` lint is allowed for them. A crate outside
-  that list is added only when a member uses it.
+  member uses them (serde, serde_json, futures, tokio-util, toml, cubecl);
+  Cargo's `unused_workspace_dependencies` lint is allowed for them. A crate
+  outside that list is added only when a member uses it.
 - Transitive dependencies come from crates.io through `Cargo.lock`. The root
   `Cargo.toml::[patch.crates-io]` is only for crates that other dependencies
   also pull in and that a submodule already holds (`tokio-macros`, from the

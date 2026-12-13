@@ -329,8 +329,8 @@ a language and runtime for parallel kernels (GPU functions).
 No CubeK, other math framework or handwritten GPU code. NVIDIA CUDA driver and
 compiler internals of CubeCL are not another model stack.
 
-The source candidate here and throughout is **v0.12.0-pre.3**, not a
-workspace dependency. Its [features](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl/Cargo.toml#L20-L73) include `cuda`,
+The workspace pins **v0.12.0-pre.3** with `tile`. No member uses it yet.
+Its [features](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl/Cargo.toml#L20-L73) include `cuda`,
 `tile` (includes the standard library) and `persistence`. The
 [exports](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl/src/lib.rs#L79-L95) include `cubecl::tile`. [Tile::mm and mma](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl-tile/src/ops/matmul/base.rs)
 start and accumulate products **inside** a kernel, not a ready-made host
