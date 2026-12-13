@@ -13,6 +13,7 @@ cubecl = { path = "libs/cubecl/crates/cubecl", features = ["tile"] }
 env_logger = { path = "libs/env_logger", default-features = false, features = ["humantime", "kv"] }
 futures = { path = "libs/futures-rs/futures" }
 log = { path = "libs/log", features = ["std", "kv"] }
+owlchess = { path = "libs/owlchess/chess" }
 serde = { path = "libs/serde/serde", features = ["derive"] }
 serde_json = { path = "libs/serde-json" }
 tokio = { path = "libs/tokio/tokio" }
