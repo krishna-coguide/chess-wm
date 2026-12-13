@@ -13,6 +13,8 @@ in place; `crates/chess-wm` only starts, logs and stops.
  AGENTS.md            how agents (and people) work in this repository
 ```
 
+[Calypso research library](docs/calypso/README.md): a proposed chess player.
+
 ## Setup
 
 The repository is used as a bare clone with one worktree per piece of work

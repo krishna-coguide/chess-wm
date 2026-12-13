@@ -11,6 +11,7 @@ It might predict a risky capture perfectly and do better to decline it.
 Calypso is a proposal. None of these tests is a Calypso result.
 Public sources checked 13 December 2026.
 
+[Calypso research library](README.md) ·
 [What a game teaches](#what-a-game-teaches) · [Sources and limits](#sources-and-limits) ·
 [Rules and exceptions](#rules-and-exceptions) · [Knowing the opponent](#knowing-the-opponent)
 
@@ -33,10 +34,10 @@ After `1.e4 e5`, White's target is `Nf3`. Only after that knight move does it
 enter Black's view, with `Nc6` now the target. Replace the continuation with
 `2.Bc4 Nf6` (B means bishop). White's target changes, but with the same
 model and calculation its scores must not change. Black now sees a different
-board. Even choosing a numerical scale using later boards could leak the future.
+board. Even choosing a [numerical scale](performance.md#three-directions) using later boards could leak the future.
 
 **Training** minimizes the average negative log probability of the played
-move: low probability costs more. Each prediction sees every prior move
+move: low probability costs more. [Each prediction](player.md#one-decision) sees every prior move
 from the standard start, piece snapshots and the side to move. No identity,
 rating, style, clocks, result, check flag, rights or legal list.
 **Raw** scores include impossible moves in the probability total.
