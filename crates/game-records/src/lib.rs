@@ -1,7 +1,9 @@
-//! Replay private whole-game records (docs/calypso/learning.md, What a game teaches).
+//! Select and replay private whole-game records (docs/calypso/learning.md, What a game teaches).
+
+mod archive;
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::ops::RangeInclusive;
 use std::path::Path;
 
@@ -28,14 +30,14 @@ pub struct Decision {
 }
 
 // The byte limit includes LF. Read one more so the limit cannot look like EOF.
-fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
+fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
     line.clear();
-    let probe = u64::try_from(RECORD_BYTES.strict_add(1)).expect("record limit fits in u64");
+    let probe = u64::try_from(limit.strict_add(1)).expect("line limit fits in u64");
     let bytes = input.take(probe).read_until(b'\n', line)?;
     if bytes == 0 {
         return Ok(false);
     }
-    if bytes > RECORD_BYTES {
+    if bytes > limit {
         return Err(ErrorKind::InvalidData.into());
     }
     if line.pop() != Some(b'\n') {
@@ -49,7 +51,7 @@ fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
 /// moves, not the provenance or completeness of the source game.
 pub fn read_game(input: &mut impl BufRead) -> io::Result<Option<Record>> {
     let mut line = Vec::new();
-    if !read_line(input, &mut line)? {
+    if !read_line(input, &mut line, RECORD_BYTES)? {
         return Ok(None);
     }
     let text = str::from_utf8(&line).map_err(|_| ErrorKind::InvalidData)?;
@@ -72,7 +74,7 @@ pub fn read_game(input: &mut impl BufRead) -> io::Result<Option<Record>> {
     }));
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Set {
     Train,
     Validation,
@@ -116,6 +118,33 @@ pub fn read_sets(directory: &Path, report: &mut impl Write) -> io::Result<()> {
         }
         write_totals(report, set, games, decisions)?;
     }
+    return report.flush();
+}
+
+/// Read one verified monthly Blitz export (YYYY-MM, 2025 onward) and write
+/// private LF-terminated UCI games to a fresh staging directory. Report
+/// games and plies per set plus frame counts. Discard staging on any error,
+/// producer failure or shortfall; replay with `read_sets` before publication.
+pub fn read_write_month(
+    month: &str,
+    input: &mut impl BufRead,
+    directory: &Path,
+    report: &mut impl Write,
+) -> io::Result<()> {
+    let (sets, funnel) = archive::read_month(month, input)?;
+    for (set, games) in Set::ALL.into_iter().zip(sets) {
+        let file = File::create_new(directory.join(set.as_str()))?;
+        let mut output = BufWriter::new(file);
+        let mut decisions = 0usize;
+        for line in &games {
+            writeln!(output, "{line}")?;
+            decisions = decisions.strict_add(line.split(' ').count());
+        }
+        output.flush()?;
+        output.get_ref().sync_all()?;
+        write_totals(report, set, games.len(), decisions)?;
+    }
+    writeln!(report, "{funnel}")?;
     return report.flush();
 }
 
