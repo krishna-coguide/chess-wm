@@ -1,0 +1,16 @@
+# Build output
+/target
+result
+result-*
+.direnv/
+
+# Local credentials and runtime config
+.env
+.env.*
+*.pem
+credentials.json
+
+# Agent state
+.prime/**
+.pi/**
+.pi-subagents/**
