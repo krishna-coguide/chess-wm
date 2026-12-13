@@ -284,6 +284,15 @@ An agent keeps the dev shell it started in, so a bare `cargo` in another
 worktree uses the wrong toolchain after a `flake.lock` change. Run a lane's
 checks through its own flake: `nix develop -c just` from the lane root.
 
+On x86_64-linux with pinned submodules and a local Nix sandbox, prepare
+[Calypso](docs/calypso/performance.md#what-cubecl-supplies) without a GPU, driver or toolkit:
+`nix build --no-write-lock-file --no-link --print-out-paths -L --cores 4 .#calypso-sm120`.
+This stable package opts into `calypso-compute/cuda`; `just` and default builds don't.
+It verifies pinned Tracel LLVM and runs linked tests. Require `tests::lowers_scores_to_sm120`
+to pass and inspect `share/center_scores.ptx` under the printed path. With all inputs
+resident, repeat with `--offline --rebuild`; require identical output and no fetches.
+A cache hit alone cannot prove a local build. Review licenses before redistribution.
+
 ## Testing and validation
 
 Test rules: [conventions §10](docs/conventions.md#10-tests). The gate, from

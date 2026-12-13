@@ -1,0 +1,81 @@
+{
+  rustPlatform,
+  src,
+  cargoLock,
+  fetchurl,
+  autoPatchelfHook,
+  stdenv,
+  lib,
+}:
+
+let
+  inherit (lib.importTOML ../crates/calypso-compute/Cargo.toml) package;
+  release = "23.1.0-4";
+  url = "https://github.com/tracel-ai/tracel-llvm/releases/download/v${release}";
+  archive = fetchurl {
+    url = "${url}/linux-x64.tar.xz";
+    hash = "sha256-w5S7GxCseF8W09ktaIqTQ7qGn3IOnPnKPxq/L0AfFl8=";
+  };
+  checksums = fetchurl {
+    url = "${url}/linux-x64.checksums.json";
+    hash = "sha256-V3gLlscC0qxZXFLaYZYVSUUGSLjRj1uBt6HQavqDaC0=";
+  };
+  cargoBuildFlags = [
+    "--locked"
+    "-p"
+    package.name
+    "--lib"
+  ];
+in
+rustPlatform.buildRustPackage {
+  pname = "calypso-sm120";
+  inherit (package) version;
+  inherit src cargoLock cargoBuildFlags;
+  buildFeatures = [ "cuda" ];
+  cargoTestFlags = cargoBuildFlags;
+  nativeBuildInputs = [ autoPatchelfHook ];
+  buildInputs = [ stdenv.cc.cc.lib ];
+  env = {
+    CUDARC_CUDA_VERSION = "12080";
+    TRACEL_LLVM_BUNDLER_SKIP_CHECKSUM_DOWNLOAD = "1";
+  };
+  preBuild = ''
+    export HOME="$TMPDIR/home" XDG_DATA_HOME="$TMPDIR/data" CARGO_HOME="$TMPDIR/cargo"
+    mkdir -p "$HOME/.cache/tracel"
+    cache="$HOME/.cache/tracel/tracel-llvm-${release}"
+    ln -s ${archive} "$cache-linux-x64.tar.xz"
+    ln -s ${checksums} "$cache-linux-x64.checksums.json"
+
+    # Let the bundler verify and install LLVM before fixing its ELF loader for Nix.
+    installer="$NIX_BUILD_TOP/installer"
+    cp -RL "$cargoDeps/tracel-llvm-bundler-${release}" "$installer"
+    chmod -R u+w "$installer"
+    cp Cargo.lock "$installer/Cargo.lock"
+    cargo check --offline -j "$NIX_BUILD_CORES" --manifest-path "$installer/Cargo.toml" \
+      --config "patch.crates-io.log.path='$PWD/libs/log'"
+    llvm="$XDG_DATA_HOME/tracel/tracel-llvm-${release}"
+    test -f "$llvm/.tracel-llvm-installed"
+    autoPatchelf "$llvm/bin/llvm-config"
+    "$llvm/bin/llvm-config" --link-static --version --targets-built --cxxflags --system-libs
+  '';
+
+  preCheck = ''
+    cargo clippy --frozen --release --target x86_64-unknown-linux-gnu -j "$NIX_BUILD_CORES" \
+      -p ${package.name} --features cuda --all-targets -- -D warnings
+    CUBECL_DEBUG_PLIRON=$(mktemp -d)
+    export CUBECL_DEBUG_PLIRON
+  '';
+  postCheck = ''
+    testbin=$(find target/x86_64-unknown-linux-gnu/release -type f -name 'calypso_compute-*' -executable)
+    echo "$testbin"
+    patchelf --print-interpreter "$testbin"
+    patchelf --print-needed "$testbin"
+    patchelf --print-rpath "$testbin"
+  '';
+  installPhase = ''
+    runHook preInstall
+    install -Dm644 "$CUBECL_DEBUG_PLIRON"/center_scores_*/nvptx.ptx "$out/share/center_scores.ptx"
+    test -s "$out/share/center_scores.ptx"
+    runHook postInstall
+  '';
+}

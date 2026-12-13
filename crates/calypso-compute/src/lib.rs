@@ -19,13 +19,25 @@ fn center(row: &mut [f32]) {
     row.iter_mut().for_each(|x| *x -= mean);
 }
 
+// Each unit owns one complete query row in [root, head, query, key] scratch.
+#[cube(launch, no_contraction)]
+fn center_scores(scores: &mut [f32]) {
+    if ABSOLUTE_POS < scores.len() / KEYS {
+        let start = ABSOLUTE_POS * KEYS;
+        center(&mut scores[start..start + KEYS]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{KEYS, center, center_score_row};
+    use super::{KEYS, center_score_row, center_scores};
     use cubecl::ir::dialect::math::FSubOp;
     use cubecl::ir::prelude::Op;
     use cubecl::ir::rewrite::visit_all_ops_of_type;
+    use cubecl::ir::{DeviceIdentity, HardwareProperties, MemoryDeviceProperties};
     use cubecl::prelude::*;
+    use cubecl::profile::TimingMethod;
+    use std::sync::Arc;
 
     #[test]
     fn centers_scores_and_feedback() {
@@ -76,25 +88,80 @@ mod tests {
         assert!(center_score_row(row).is_none());
     }
 
-    #[cube]
-    fn score_row() {
-        let mut row = Array::<f32>::new(KEYS);
-        center(row.as_mut_slice());
+    fn score_kernel() -> KernelDefinition {
+        // Offline expansion inputs, not measured limits. No optional capabilities needed.
+        let hardware = HardwareProperties {
+            load_width: 128,
+            vector_register_count: None,
+            plane_size_min: 32,
+            plane_size_max: 32,
+            max_bindings: 32,
+            max_shared_memory_size: 65_536,
+            max_cube_count: (u32::MAX, u32::from(u16::MAX), u32::from(u16::MAX)),
+            max_units_per_cube: 1024,
+            max_cube_dim: (1024, 1024, 1024),
+            num_streaming_multiprocessors: None,
+            num_tensor_cores: None,
+            min_tensor_cores_dim: None,
+            num_cpu_cores: None,
+            num_cpu_physical_cores: None,
+            last_level_cache_size: None,
+            max_vector_size: VectorSize::MAX,
+            cube_mma_reserved_shared_memory: 0,
+        };
+        let properties = DeviceProperties::new(
+            Default::default(),
+            MemoryDeviceProperties::new(u64::MAX, 256),
+            hardware,
+            TimingMethod::Device,
+            DeviceIdentity::default(),
+        );
+        let settings = KernelSettings::new(
+            *CubeDim::new_1d(64),
+            ExecutionMode::Checked,
+            AddressType::U32,
+        );
+        let kernel = center_scores::CenterScores::new(
+            settings,
+            Arc::new(properties),
+            Arc::new(TargetProperties::default()),
+            BufferCompilationArg { inplace: None },
+        );
+        return define_kernel(&kernel).unwrap();
     }
 
     #[test]
     fn expands_score_row() {
-        let scope = Scope::root(KernelSettings::new(
-            cubecl::ir::settings::Dim3::new_single(),
-            ExecutionMode::Checked,
-            AddressType::U32,
-        ));
-        score_row::expand(&scope);
+        let scope = score_kernel().body;
         let errors = scope.pop_errors();
         assert!(errors.is_empty(), "{errors:?}");
         let mut found = false;
         let module = scope.state().module.get_operation();
         visit_all_ops_of_type::<FSubOp, _>(scope.ctx(), &mut found, module, |_, f, _| *f = true);
         assert!(found);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn lowers_scores_to_sm120() {
+        use cubecl::Compiler;
+        use cubecl::cuda::{CudaCompilationOptions, CudaCompiler, CudaRepresentation};
+        use cubecl::ir::nvidia::SmArch;
+
+        let definition = score_kernel();
+        let mut options = CudaCompilationOptions {
+            arch: Some(SmArch::new(120, true)),
+            ..Default::default()
+        };
+        // SM120 passes the buffer length by value, including on the LLVM path.
+        options.cpp.supports_features.grid_constants = true;
+        let compiled = CudaCompiler::default()
+            .compile(definition, &options)
+            .unwrap();
+        let CudaRepresentation::Llvm(module) = compiled else {
+            panic!("expected LLVM to compile the score kernel");
+        };
+        assert_eq!(module.io, [BufferIOAttr::ReadWrite]);
+        assert!(module.ptx.len() > 1, "empty PTX before the terminating NUL");
     }
 }

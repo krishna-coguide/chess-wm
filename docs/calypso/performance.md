@@ -342,6 +342,27 @@ check that a nested call expands to include floating-point subtraction.
 They do not run the expanded code or a tile. CUDA dispatch, correctness on
 SM120, native NVFP4 products and speed remain unverified.
 
+[Driverless preparation](../../AGENTS.md#development-environment) compiled the private
+`center_scores` with stable Rust and CubeCL's CUDA backend. One local build took 267 s
+with four cores requested and other inputs warm (45 MB LLVM download, about 3.3 GiB
+extra disk sampled). An offline rebuild matched byte for byte. In PTX 8.7 for `sm_120a`,
+each thread guards a complete row, sums 64 keys in order, scales by 1/64 and subtracts
+in FP32. Adjacent threads start 256 bytes apart. PTX isn't execution evidence.
+
+Before launch the application must validate exclusive contiguous FP32 scratch
+`[B,h,64,64]`: B > 0 roots, h = 4 / 16 heads initially or four on a route.
+Copy S (with displacement, no map bias) for SC or map feedback G for GC; keep both originals.
+Check device limits, exact U32 scalar count and wide byte and grid products:
+`B·h × 1 × 1` cubes of 64 threads. Serving with all heads can reach 2³⁰ scalars, 2³² bytes.
+The app must own the client and order work across threads. Before acceptance or reuse,
+read or `sync_buffers` outputs and mutated state; reject failed or nonfinite batches.
+Stop input, drain, join under one deadline, release and verify runners stopped even on failure.
+
+Model and hardware owners must verify driver JIT (API ≥12080), both paths on exact
+cases including tails and boundary impulses, and batch rejection. Trace dispatch and
+executed instructions for FP32 centering and eligible NVFP4 forward, dX and dW separately.
+Measure memory and unprofiled time at scale. Pilot is a sanity check only.
+
 CubeCL’s [features](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl/Cargo.toml#L20-L73) include `cuda`,
 `tile` (includes the standard library) and `persistence`. The
 [exports](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl/src/lib.rs#L79-L95) include `cubecl::tile`. [Tile::mm and mma](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl-tile/src/ops/matmul/base.rs)

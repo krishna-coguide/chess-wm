@@ -135,22 +135,23 @@
             cargo = rust;
             rustc = rust;
           };
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./crates
+              ./libs
+            ];
+          };
+          cargoLock.lockFile = ./Cargo.lock;
           inherit (pkgs.lib.importTOML ./crates/chess-wm/Cargo.toml) package;
         in
         {
           default = rustPlatform.buildRustPackage {
             pname = package.name;
             inherit (package) version;
-            src = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.unions [
-                ./Cargo.toml
-                ./Cargo.lock
-                ./crates
-                ./libs
-              ];
-            };
-            cargoLock.lockFile = ./Cargo.lock;
+            inherit src cargoLock;
             cargoBuildFlags = [
               "-p"
               package.name
@@ -159,6 +160,9 @@
             doCheck = false;
             meta.mainProgram = package.name;
           };
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
+          calypso-sm120 = pkgs.callPackage ./nix/calypso.nix { inherit rustPlatform src cargoLock; };
         }
       );
 
