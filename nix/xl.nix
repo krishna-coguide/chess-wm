@@ -18,17 +18,23 @@ let
 
   # Only a sealed cursor can advance the window. Check paths before using
   # run.list as root, including on a tick before the trainer has started.
+  # Keep the current and next file of every pool weighted in POOLS (every
+  # listed pool without POOLS).
   window = ''
     install -d -m 0700 ${data} ${data}/heldout
     cd ${data}
-    cursor=
+    cursor=/dev/null
     saves=(${root}/run/${attempts})
     if [[ -d ''${saves[0]} ]]; then
-      cursor=$(cat "''${saves[-1]}/cursor")
-      [[ -n $cursor ]] || exit 65
+      cursor=''${saves[-1]}/cursor
+      [[ -s $cursor ]] || exit 65
     fi
-    files=$(awk -v cursor="$cursor" '
-      BEGIN { split(cursor, c); past = cursor == "" }
+    files=$(awk -v pools="''${POOLS-}" '
+      BEGIN {
+        n = split(pools, p, ",")
+        for (i = 1; i <= n; i++) { split(p[i], w, ":"); weight[w[1]] = w[2] }
+      }
+      FILENAME == ARGV[1] { at[$1] = $2; line[$1] = $3; next }
       $1 == "end" { next }
       $1 == "heldout" && $2 ~ /^S[1-9][0-9]*$/ && $3 ~ /^[a-z0-9]+$/ {
         print "keep", "heldout/" $2 "-" $3 ".uci", $2 "/validation-" $3 ".uci.zst"
@@ -36,16 +42,17 @@ let
       }
       $1 !~ /^S[1-9][0-9]*$/ || $2 !~ /^train-[0-9]{4}\.uci$/ { exit 65 }
       {
-        path = $1 "/" $2
-        if ($1 == c[1] && $2 == c[2]) {
-          past = 1
-          if (c[3] == $3) { print "drop", path; next }
+        s = $1
+        path = s "/" $2
+        if ((s in at) && !(s in past)) {
+          if ($2 != at[s]) { print "drop", path; next }
+          past[s] = 1
+          if (line[s] == $3) { print "drop", path; next }
         }
-        if (!past) print "drop", path
-        else if (++needed <= 2) print "keep", path, path ".zst"
+        if ((pools == "" || weight[s] > 0) && ++needed[s] <= 2) print "keep", path, path ".zst"
       }
-      END { if (!past) exit 65 }
-    ' ${root}/run.list)
+      END { for (s in at) if (!(s in past)) exit 65 }
+    ' "$cursor" ${root}/run.list)
   '';
   run = script "run" ''
     ${window}
@@ -60,7 +67,7 @@ let
     cd ${root}/run
     [[ -f go ]] || exit 0
     /nix/var/nix/profiles/calypso-train/bin/train xl run ${root}/run.list ${data} \
-      "$MULTIPLIER" "$PASS_ROOTS" "$UPDATE_MOVES" ''${DEPTHS:+"depths=$DEPTHS"}
+      "$MULTIPLIER" "$PASS_ROOTS" "$UPDATE_MOVES" ''${DEPTHS:+"depths=$DEPTHS"} ''${POOLS:+"pools=$POOLS"}
     if [[ $(awk 'NR == 1 { print $1 }' status) == complete ]]; then rm -f go; fi
   '';
   alert = script "alert" ''

@@ -685,7 +685,7 @@ Use each peak below times the chosen multiplier times one
 probe weights. Count real moves through the current update, including
 skips. Warm up linearly from zero to 1 over 2²¹ moves, so an
 8,192-move first update gets 1/256. Stay at 1 after warmup, without
-resetting between stages. Only a separate evaluation copy cools down. For
+resetting when pool weights change. Only a separate evaluation copy cools down. For
 its `D` applied updates multiply the factor by `(D−k)/D`, where `k` starts
 at zero and counts only updates applied since the copied save. The first
 step uses the full factor; the last uses `1/D`, never zero. This separates

@@ -146,7 +146,10 @@ XL takes mate in one and avoids offering it.
 10,000 real decisions/s. Count both sides: one ply is one decision. Of
 24.5 billion plies, reserve about 2% for validation and test. Training once
 on the rest takes `24.5 × 0.98 / 0.864` ≈ 27.8 days **if** the target holds.
-Read the stages in order. Stop training when XL reaches about 2500 Elo
+Treat the stages as difficulty pools: draw each game's stage at random by
+weights the lead sets, starting mostly with S1 and shifting weight to
+harder pools when progress stalls. Read each pool's files in order and
+every game at most once. Stop training when XL reaches about 2500 Elo
 against Stockfish set to `UCI_Elo 2500`, not after a fixed time. If XL needs
 more data after S4, add stages of new games. Never train on test games.
 

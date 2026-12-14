@@ -185,7 +185,7 @@ length, other games, metadata or legal hints. See [one decision](docs/calypso/pl
 
 ### Stream one stage
 
-Use the [engine curriculum](docs/calypso/learning.md#engine-curriculum) in order.
+Prepare the [engine curriculum](docs/calypso/learning.md#engine-curriculum) stage by stage. Training draws from the stages as weighted [pools](#xl-run).
 Keep a private, approved `list` and a separate trusted copy. Append only;
 never edit a sealed row. One LF line per batch, single spaces, no header:
 
@@ -640,14 +640,14 @@ the last sealed cursor before resuming.
 private directory and list for probes. The caller verifies every file first.
 
 ```text
-train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK]
+train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...]
 ```
 
 Use a positive, finite rate multiplier. Set the physical pass limit to
 599–4,096 real moves and the update limit to at least that many. Actual
-counts can be smaller. Pack whole games in file order,
-close each update before the next game would overflow, and drain the tail of
-each file. Within an update, sort each pass shortest first. One attempt
+counts can be smaller. Pack whole games in draw order and close each
+update before the next game would overflow; an update can span files.
+Within an update, sort each pass shortest first. One attempt
 covers all its passes. A numeric veto before the optimizer skips and counts
 those games instead of updating. The fourth veto within an hour seals a
 save and stops. Errors after mutation discard all work since the last save.
@@ -674,8 +674,21 @@ their input, which then improve with more iterations at test time
 [Bansal et al. 2022](https://arxiv.org/abs/2202.05826)). Four is the
 limit: gradient draws encode four visits.
 
-**When to finish.** Use every staged training file once in report order,
-weakest stage first. The target is about 50% of the points over a few
+`pools=S1:9,S2:1` gives whole-number weights for difficulty pools. A pool
+is the training files of one stage; pools with weight 0 or not named are
+not read. Game n of an update comes from pool `S<k>` with probability
+W / (sum of weights), drawn exactly from the attempt number and n, so a
+resume from the same save reads the same games. Each pool reads its own
+files in list order and keeps its own cursor. When the drawn pool has no
+staged file, the run seals a save and waits with the update partly
+filled; it never skips ahead or repeats a game. Weights and stages follow the
+`depths=` rules: a fresh run or a version 2 or 3 save requires them, a
+resume without them keeps the saved weights, the start line shows the
+requested and saved weights and the status line the ones in use. The
+lead starts at `S1:9,S2:1` and, at the same kind of plateau as for
+depths, moves weight to the next harder pool at a restart from a save.
+
+**When to finish.** Use every staged training game at most once. The target is about 50% of the points over a few
 hundred games against Stockfish with `UCI_LimitStrength` enabled and
 `UCI_Elo` set to 2500. Calypso plays the highest-scored legal move without
 search. The lead uses matches on separate copies to decide when to stop.
@@ -685,12 +698,15 @@ The trainer checks consumed games and plies (including skips) at each EOF;
 individual skips have no source label.
 
 Use LF-terminated lines and single spaces in `run.list`. Stages `S<k>`
-have positive decimal numbers without leading zeros, in nondecreasing
-order. For each stage list all validation sources first (lowercase letters
-and digits), then unique training basenames with four decimal digits.
+have positive decimal numbers without leading zeros, in any order: files
+of different stages may interleave. List all validation sources of a stage
+(lowercase letters and digits) before its first training file, then unique
+training basenames with four decimal digits.
 Use `S<k>/train-NNNN.uci` and `heldout/S<k>-<source>.uci` under the data
 directory. Never list tests. Append only. An optional final `end` means
-no more files and forbids further changes. Leave it off the main run.
+no more files and forbids further changes. Drawing a weighted pool with
+no listed file left then completes the run; the run never reweights
+itself. Leave `end` off the main run.
 
 ```text
 heldout S<k> <source>
@@ -707,17 +723,20 @@ the move-weighted mean over cells scored on the same games in adjacent
 saves set `heldout-rising` in `status`. A new stage shrinks every share;
 a save with no comparable cell keeps the count.
 It also gives the committed game count, moves/s over up to 100 updates,
-the depth weights, the last save's optimizer step and Unix time in
+the depth and pool weights, the last save's optimizer step and Unix time in
 milliseconds and, after a save in this process, `gap_main_fast`: the
 move-weighted mean held-out loss at four visits minus one (negative when
 the extra visits help). The save log line repeats it.
 
-Save after an hour at an update boundary, at stage end, before waiting and
-on a requested stop or completion, only after progress. Each save holds
-`state` (version 3 with the depth weights, including the list and
-optimizer; version 2 saves resume as `depths=1,0,0,2`), `cursor` (stage,
-basename, number of committed lines), a `kept` marker for stage ends or
-the first save of a UTC day, and these CSVs:
+Save after an hour at an update boundary, before waiting and on a
+requested stop or completion, only after progress. Each save holds
+`state` (version 4 with the depth and pool weights and one cursor per
+started pool, including the list and optimizer; version 3 and 2 saves
+load their one cursor as one pool and every other stage's files before it
+as read, and version 2 resumes as
+`depths=1,0,0,2`), `cursor` (one line per started pool: stage, basename,
+number of committed lines), a `kept` marker for the first save of a UTC
+day, and these CSVs:
 
 ```text
 loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped
@@ -727,6 +746,9 @@ heldout.csv  attempt,stage,source,games,moves,loss_per_move,fast_loss_per_move,s
 Losses are nats per move. Held-out rows score the same games at four
 visits and at one; `score_ms` covers both and `heldout-rising` reads four
 visits only. Each loss segment starts after the preceding save.
+In `loss.csv`, `stage` and `file` list each file the update read,
+space-separated in first-read order, the stage with its game count
+(`S1:50 S2:6` with `train-0003.uci train-0000.uci`).
 `skipped=1` leaves loss and gradient norm empty. Time feed, passes and
 optimizer separately; the last update row's `save_ms` covers scoring
 through state sync. Each save logs mean milliseconds per attempt for that
@@ -736,7 +758,8 @@ end-to-end rates.
 **Decay copy (lead only).** In a new private root, copy the list and the
 latest complete `run/saves/<attempt>/` including `state`, `cursor` and both
 CSVs. Stage verified validation files and enough unseen training games
-from the cursor onward. Do not copy `go`, use the service directories or
+from each weighted pool's cursor line onward, plus the first files of a
+weighted pool without a cursor line yet. Do not copy `go`, use the service directories or
 share writable files with the main run. In the copy's `run/`, use the
 same sizes and multiplier, replacing `stop_after` with `decay=2000` (the
 lead's choice, not an implicit default). For `D` positive, the next `D`
@@ -810,6 +833,9 @@ Write `env` privately (root, mode 0600), one `NAME=value` per line:
   save (`saved_unix_ms` in `status` changes), stop as below, edit
   `DEPTHS` and start again. A stop does not seal a save: work after the
   last save is lost. The start line logs the old and new weights.
+- `POOLS`: approved pool weights such as `S1:9,S2:1`, passed as `pools=`;
+  required for a fresh run and for the first resume from a version 2 or 3
+  save. Change them the same way as `DEPTHS`. Prefetch reads it too.
 - `CAP_GB`: reserve on `/data` in whole GiB, at least 10. Download only with that
   much plus 4 GiB free, over 100 GiB free and under 90% used.
 
@@ -826,10 +852,11 @@ Use only immutable stages: `S<k>/report` arrives last,
 with `file <basename.uci.zst> <sha256> <games> <plies>` followed by any
 source counts. Prefetch checks the compressed hash, decodes and checks
 the plain copy before publishing it. It keeps the current and next training
-file from the last sealed cursor, plus validation files in
+file of every pool weighted in `POOLS` (every listed pool without it) from
+the last sealed cursor, plus validation files in
 `/data/calypso-xl/data/heldout`.
-The trainer checks markers and the list prefix at each file boundary and
-save. A marker on a later training file or a held-out file, or a changed
+The trainer checks markers and the list prefix whenever a pool opens a
+file and at each save. A marker on a later training file or a held-out file, or a changed
 prefix, seals the work since the last save before exit 65; a marker on a
 file already read stops without a save.
 A `.bad` marker needs investigation. Stop training and check the stage
@@ -867,7 +894,7 @@ Resume the same prefix only at its verified tip, never over newer history.
 
 **Rollback (lead only).** Keep the old run and prefix intact. In a new
 `run` copy just the chosen verified save (no `.uploaded` marker), using a
-local state or an archived `kept/<attempt>/state` for a day or stage end.
+local state or an archived `kept/<attempt>/state` for a day.
 Set a new `PREFIX` and the approved `MULTIPLIER`. For either recovery,
 start `calypso-xl-prefetch.timer` and `calypso-xl-upload.timer` with
 `systemctl start`, check space and staging, then resume as above.

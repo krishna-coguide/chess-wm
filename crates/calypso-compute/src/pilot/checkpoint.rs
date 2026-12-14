@@ -112,15 +112,16 @@ fn xl_size() -> u32 {
     return u32::try_from(layout(Size::Xl).values).expect("XL length fits");
 }
 
-// Version 3: XL header with the depth weights and the exact list prefix,
-// then the same three FP32 slabs as Pilot. Version 2 has no weights and
-// loads as its fixed mix, one visit on a third of updates, else four. The
-// cursor points past committed games, not read-ahead.
+// Version 4: XL header with the depth weights, the pool weights, one cursor
+// per started pool and the exact list prefix, then the same three FP32
+// slabs as Pilot. Versions 2 and 3 have one cursor and no pool weights;
+// version 2 has no depth weights and loads as its fixed mix, one visit on
+// a third of updates, else four. A cursor points past committed games of a
+// listed file, not read-ahead.
 #[derive(Default)]
 pub(super) struct Progress {
-    pub file: usize,
-    pub line: u64,
-    pub plies: u64,
+    pub pools: Vec<(u64, u32)>,
+    pub cursors: Vec<Cursor>,
     pub trained: u64,
     pub moves: u64,
     pub skips: u64,
@@ -130,6 +131,13 @@ pub(super) struct Progress {
     pub streak: u64,
     pub saved: u64,
     pub list: String,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Cursor {
+    pub file: usize,
+    pub line: u64,
+    pub plies: u64,
 }
 
 impl Progress {
@@ -143,23 +151,30 @@ impl Progress {
         depths: &[u32],
     ) -> io::Result<()> {
         let k = u32::try_from(depths.len()).expect("depth count fits in u32");
-        for x in [3, xl_size(), SEED, roots, moves, step, k]
+        for x in [4, xl_size(), SEED, roots, moves, step, k]
             .iter()
             .chain(depths)
         {
             out.write_all(&x.to_le_bytes())?;
         }
-        let file = u64::try_from(self.file).expect("file index fits");
-        let len = u64::try_from(self.list.len()).expect("list length fits");
+        let count = |n: usize| u64::try_from(n).expect("count fits in u64");
+        let pools = self
+            .pools
+            .iter()
+            .flat_map(|&(stage, weight)| [stage, u64::from(weight)]);
+        let cursors = self
+            .cursors
+            .iter()
+            .flat_map(|c| [count(c.file), c.line, c.plies]);
         let [a, b, c] = self.vetoes;
-        for x in [
-            [multiplier.to_bits(), file, self.line, self.plies],
-            [self.trained, self.moves, self.skips, self.skipped],
-            [self.skipped_moves, a, b, c],
-        ]
-        .into_iter()
-        .flatten()
-        .chain([self.streak, self.saved, len])
+        for x in [multiplier.to_bits(), count(self.pools.len())]
+            .into_iter()
+            .chain(pools)
+            .chain([count(self.cursors.len())])
+            .chain(cursors)
+            .chain([self.trained, self.moves, self.skips, self.skipped])
+            .chain([self.skipped_moves, a, b, c])
+            .chain([self.streak, self.saved, count(self.list.len())])
         {
             out.write_all(&x.to_le_bytes())?;
         }
@@ -168,7 +183,7 @@ impl Progress {
 }
 
 // Returns the pass and update limits, the optimizer step, the multiplier
-// and the depth weights. The weight count and list length are bounded
+// and the depth weights. Every count and the list length are bounded
 // before allocation.
 pub(super) fn read_header(
     input: &mut impl BufRead,
@@ -179,7 +194,7 @@ pub(super) fn read_header(
         input.read_exact(word)?;
     }
     let [version, size, seed, roots, limit, step] = header.map(u32::from_le_bytes);
-    if ![2, 3].contains(&version) || [size, seed] != [xl_size(), SEED] {
+    if !(2..=4).contains(&version) || [size, seed] != [xl_size(), SEED] {
         return Err(ErrorKind::InvalidData.into());
     }
     let mut read = || -> io::Result<u32> {
@@ -202,10 +217,32 @@ pub(super) fn read_header(
         Ok(u64::from_le_bytes(bytes))
     };
     let rate = f64::from_bits(word()?);
+    let bounded = |n: u64| {
+        usize::try_from(n)
+            .ok()
+            .filter(|&n| n <= room)
+            .ok_or(ErrorKind::InvalidData)
+    };
+    let (mut pools, mut cursors) = (Vec::new(), 1);
+    if version == 4 {
+        for _ in 0..bounded(word()?)? {
+            let (stage, weight) = (word()?, word()?);
+            pools.push((stage, u32::try_from(weight).map_err(io::Error::other)?));
+        }
+        cursors = bounded(word()?)?;
+    }
+    let cursors = (0..cursors)
+        .map(|_| {
+            Ok(Cursor {
+                file: usize::try_from(word()?).map_err(io::Error::other)?,
+                line: word()?,
+                plies: word()?,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let mut progress = Progress {
-        file: usize::try_from(word()?).map_err(io::Error::other)?,
-        line: word()?,
-        plies: word()?,
+        pools,
+        cursors,
         trained: word()?,
         moves: word()?,
         skips: word()?,
@@ -226,9 +263,9 @@ pub(super) fn read_header(
     return Ok((progress, [roots, limit, step], rate, depths));
 }
 
-/// FP32 masters and deepest weighted depth of a version 2 or 3 XL state,
-/// after checking its header and the whole finite payload through EOF. The list can't
-/// exceed what the payload leaves of the file.
+/// FP32 masters and deepest weighted depth of a version 2 to 4 XL state,
+/// after checking its header and the whole finite payload through EOF. The
+/// counts and list can't exceed what the payload leaves of the file.
 pub(super) fn read_masters(path: &Path) -> io::Result<(Vec<f32>, usize)> {
     let file = File::open(path)?;
     let bytes = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
@@ -245,10 +282,9 @@ mod tests {
 
     #[test]
     fn xl_header() {
-        let saved = Progress {
-            file: 1,
-            line: 2,
-            plies: 5,
+        let saved = |pools: &[(u64, u32)], cursors: &[Cursor]| Progress {
+            pools: pools.to_vec(),
+            cursors: cursors.to_vec(),
             trained: 3,
             moves: 8,
             skips: 4,
@@ -259,34 +295,52 @@ mod tests {
             saved: 12,
             list: "S1 train-0001.uci 1 3\n".into(),
         };
-        let room = saved.list.len();
-        // Version 2 is version 3 without the weight count and weights (from
-        // byte 24) and loads as one visit on a third of updates, else four.
-        for (version, depths, cut, less, ok) in [
-            (3, &[50, 20, 15, 15][..], 0, 0, true),
-            (3, &[1], 0, 0, true),
-            (2, &[1], 0, 0, true),
-            (3, &[1], 1, 0, false),
-            (2, &[1], 1, 0, false),
-            (3, &[1], 0, 1, false),
-            (1, &[1], 0, 0, false),
-            (3, &[1, 0], 0, 0, false),
-            (3, &[], 0, 0, false),
-            (3, &[1, 1, 1, 1, 1], 0, 0, false),
+        let cursor = |file, line, plies| Cursor { file, line, plies };
+        let one = [cursor(1, 2, 5)];
+        let two = [cursor(1, 2, 5), cursor(0, 7, 9)];
+        let room = saved(&[], &[]).list.len();
+        // Version 3 is version 4 with no pools and one cursor, without the
+        // pool and cursor counts after the multiplier. Version 2 also lacks
+        // the depth weights (from byte 24) and loads as one visit on a third
+        // of updates, else four.
+        for (version, depths, pools, cursors, cut, less, ok) in [
+            (
+                4,
+                &[50, 20, 15, 15][..],
+                &[(1, 9), (2, 1)][..],
+                &two[..],
+                0,
+                0,
+                true,
+            ),
+            (4, &[1], &[], &one, 0, 0, true),
+            (3, &[50, 20, 15, 15], &[], &one, 0, 0, true),
+            (2, &[1], &[], &one, 0, 0, true),
+            (4, &[1], &[(1, 9)], &two, 1, 0, false),
+            (3, &[1], &[], &one, 1, 0, false),
+            (2, &[1], &[], &one, 1, 0, false),
+            (4, &[1], &[], &one, 0, 1, false),
+            (1, &[1], &[], &one, 0, 0, false),
+            (4, &[1, 0], &[], &one, 0, 0, false),
+            (4, &[], &[], &one, 0, 0, false),
+            (4, &[1, 1, 1, 1, 1], &[], &one, 0, 0, false),
         ] {
             let mut bytes = Vec::new();
-            saved
+            saved(pools, cursors)
                 .write_header(&mut bytes, 1024, 8192, 0.5, 2, depths)
                 .unwrap();
             let end = depths.len().strict_add(1).strict_mul(4).strict_add(24);
             let full = bytes.clone();
+            if version < 4 {
+                bytes.drain(end.strict_add(8)..end.strict_add(24));
+            }
             if version == 2 {
                 bytes.drain(24..end);
             }
             bytes[0] = version;
             bytes.truncate(bytes.len().strict_sub(cut));
             let loaded = read_header(&mut bytes.as_slice(), room.strict_sub(less));
-            let row = format!("{version} {depths:?} {cut} {less}");
+            let row = format!("{version} {depths:?} {pools:?} {cut} {less}");
             assert_eq!(loaded.is_ok(), ok, "{row}");
             if let Ok((p, [roots, moves, step], multiplier, weights)) = loaded {
                 let expected = if version == 2 {
@@ -310,6 +364,13 @@ mod tests {
                 );
             }
         }
+        // A pool count beyond the room fails before allocation.
+        let mut bytes = Vec::new();
+        saved(&[(1, 9)], &one)
+            .write_header(&mut bytes, 1024, 8192, 0.5, 2, &[1])
+            .unwrap();
+        bytes[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(read_header(&mut bytes.as_slice(), room).is_err());
     }
 
     #[test]

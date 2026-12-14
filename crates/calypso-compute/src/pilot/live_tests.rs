@@ -619,7 +619,7 @@ fn time_xl_updates(roots: u32) {
                 .unwrap();
             assert_eq!(batch.targets.len(), usize::try_from(roots).unwrap());
             let start = SystemTime::now();
-            let depth = visits(attempt, &[1, 0, 0, 2]);
+            let depth = draw(attempt, 0, &[1, 0, 0, 2]);
             let (gradient, loss, _) = d
                 .read_accumulation(&state, &model, vec![batch], attempt, depth)
                 .unwrap()
