@@ -143,7 +143,7 @@ impl Dispatch {
             arg(&bad),
         );
         let u = self.empty::<f32>(n)?;
-        self.read(heads, &r, &f, &u)?;
+        self.read(heads, &r, &f, &u, false)?;
         let u = self.cast(&u)?;
         return self.dot(heads, &u, &partner, KEYS);
     }
@@ -214,7 +214,7 @@ impl Dispatch {
 
     fn forward(
         &mut self,
-        model: &Model,
+        model: &Model<dispatch::Projection>,
         batch: Batch,
         visits: usize,
     ) -> io::Result<(TensorHandle, TensorHandle)> {
@@ -224,10 +224,14 @@ impl Dispatch {
         let events = self.upload(batch.events)?;
         let bounds = self.upload(batch.bounds.clone())?;
         let absolute = self.upload(batch.absolute)?;
-        let (board, time) = self.read_inputs(model, batch.features, &events, &bounds, roots)?;
+        let (board, time, _) = self.read_inputs(model, batch.features, &events, &bounds, roots)?;
         let heads = u32::try_from(D / CHANNELS).expect("Pilot head count fits in u32");
         let heads = self.upload(vec![heads])?;
-        let block = |d: &mut Self, weights: &Block, x: &TensorHandle, map| -> io::Result<_> {
+        let block = |d: &mut Self,
+                     weights: &Block<dispatch::Projection>,
+                     x: &TensorHandle,
+                     map|
+         -> io::Result<_> {
             let (norm, _) = d.norm(x, &weights.read.gain, rows)?;
             let mut project = |w| {
                 let out = d.project(&norm, w, rows)?;
@@ -239,7 +243,7 @@ impl Dispatch {
             let a = d.dot(&heads, &q, &k, KEYS)?;
             let next = d.normalize(&heads, &model.shift, &a, map)?;
             let joined = d.empty::<f32>(n)?;
-            d.read(&heads, &a, &v, &joined)?;
+            d.read(&heads, &a, &v, &joined, false)?;
             let joined = d.cast(&joined)?;
             let update = d.project(&joined, &weights.read.o, rows)?;
             let middle = d.skip(x, &update)?;
@@ -249,7 +253,7 @@ impl Dispatch {
             Ok((out, next))
         };
         let (spatial, _) = block(self, &model.spatial, &board, Map::Ordinary)?;
-        let combined = self.read_history(model, &spatial, &time, &absolute, &batch.bounds)?;
+        let (combined, _) = self.read_history(model, &spatial, &time, &absolute, &batch.bounds)?;
         let (prepared, map) = block(self, &model.prepare, &combined, Map::Prepare)?;
         let mut e = map.expect("preparation creates a map");
         let ones = self.upload(vec![1.0f32; D])?;
