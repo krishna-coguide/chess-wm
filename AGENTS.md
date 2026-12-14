@@ -296,6 +296,7 @@ the official x86_64 NixOS 26.05 AMI (legacy BIOS). On the instance, as root,
 set `system` to the printed store path and run
 `nix-env -p /nix/var/nix/profiles/system --set "$system"`, then
 `"$system/bin/switch-to-configuration" switch`. Reboot to load the new kernel.
+For the [XL run](README.md#xl-run), the host uses `/var/lib/calypso-xl/run/go` to decide whether to start training at boot.
 
 The optional [SM120 check](docs/calypso/performance.md#what-cubecl-supplies) requires prior acceptance of the
 [NVIDIA CUDA 12.8.1 license](https://docs.nvidia.com/cuda/archive/12.8.1/eula/index.html)

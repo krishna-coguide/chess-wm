@@ -226,6 +226,93 @@ than at pass zero; do not select the best pass. Record elapsed time, batch
 fill and peak host and device memory. This [training check](docs/calypso/performance.md#what-cubecl-supplies)
 measures neither playing strength nor generalization.
 
+## XL run
+
+```text
+stage reports + archives -> verified local files -> trainer -> sealed saves
+                                                            -> bucket copies
+```
+
+**Lead only, with separate approval.** On the [GPU system](AGENTS.md#development-environment),
+verify `/run/opengl-driver/lib/libcuda.so.1` after the switch. The system
+no longer runs the initial user data at boot. Check the approved build
+supports `train xl run`, then as root run `nix-env -p /nix/var/nix/profiles/calypso-train --set "$out"`.
+Use `umask 077`, no tracing or core dumps, and persistent private storage.
+Work from `/var/lib/calypso-xl` (root only). Keep the host up.
+
+**Before a restore, rollback or production start after drills or probes,**
+stop training, both timers and both copy jobs before switching `run`,
+`run.list` or `env`. Keep prior run history intact. Resolve any `.bad`
+markers, then start with fresh, empty `data/` and `data/heldout/` directories
+(root, mode 0700). A cached file beyond the new pair would escape the
+startup hash check. Once the new run is in place, let prefetch stage from
+its sealed cursor (or the list start) before starting training.
+
+Write `env` privately (root, mode 0600), one `NAME=value` per line:
+
+- `BUCKET`: S3 URL of the data root, no trailing slash. `PREFIX`: a fresh,
+  relative output path under that root. Use simple names (letters, digits,
+  dots, underscores and hyphens), no wildcards. Keep scratch and production
+  separate. Never put these values in Git, the Nix store or logs.
+- `MULTIPLIER`: approved rate multiplier (1 for the first measurement).
+  `PASS_ROOTS` and `UPDATE_MOVES`: approved sizes, fixed on resume.
+- `CAP_GB`: data reserve in whole GiB, at least 10. Download only with that
+  much plus 4 GiB free, over 100 GiB free and under 90% used.
+
+Check host and bucket regions, read access to the stages, read/write access
+and `s3:ListBucket` for the run prefix. Disable versioning or expire old
+versions, and expire incomplete multipart uploads. Only the upload service
+writes this prefix. It never deletes objects.
+
+Two timers run every ten minutes, even with training stopped. Prefetch
+waits for `env` and `run.list`. Add one approved stage at a time: write
+`run.list.new` with the unchanged old text followed by the stage block
+(and `end` after S4), then `mv run.list.new run.list`. Keep a private
+copy for recovery. Use only immutable stages: `S<k>/report` arrives last,
+with `file <basename.uci.zst> <sha256> <games> <plies>` followed by any
+source counts. Prefetch checks the compressed hash, decodes and checks
+the plain copy before publishing it. It keeps the current and next training
+file from the last sealed cursor, plus validation files in `data/heldout`.
+A `.bad` marker needs investigation. Stop training and check the stage
+with the data team. Remove the bad local file, its `.sha256` and marker,
+then let prefetch verify a fresh copy before resuming.
+
+```bash
+touch run/go && systemctl start calypso-xl                          # start
+systemctl status calypso-xl; cat run/status; calypso-xl-lag         # inspect
+rm run/go && systemctl stop calypso-xl                              # stop
+systemctl reset-failed calypso-xl && touch run/go && systemctl start calypso-xl  # resume after repair
+```
+
+Stopping loses work since the last save. Boot starts training only with
+`run/go`; completion or a pause removes it. A crash retries after 60 seconds.
+Three starts are allowed in a fixed 24-hour window, including manual starts;
+reboot resets the count. Hitting the limit or exiting 65 pauses training.
+The lead's watcher must read `<prefix>/status` at least every 30 minutes.
+Treat `paused`, missing, unreadable or 30-minute-old status as an alert.
+Check rising held-out loss and the last upload's attempt and time too.
+
+Upload keeps the newest three local states and every unuploaded state. It
+checks space before copying. Below 2 × 1.1 GB plus 5 GiB free, `run/disk-low`
+stops the trainer before its next save. With hourly saves, a bucket outage
+costs about 1.03 GB/hour: 31 GB above the reserve gives about 30 hours,
+less with extra saves or other disk use. Failed copies retry next tick.
+
+**Restore.** Read `slot-0/index` through `slot-2/index` under the prefix.
+Each gives a ten-digit attempt and SHA-256 of that slot's `state`. Choose
+the largest attempt whose downloaded state matches. Recover `csv/<attempt>/`
+(`cursor`, `loss.csv`, `heldout.csv`) through that attempt. In a new `run`,
+restore the chosen save under `saves/<attempt>/` with its matching files;
+keep prior CSV history separately. Restore the exact list, sizes and rate.
+Resume the same prefix only at its verified tip, never over newer history.
+
+**Rollback (lead only).** Keep the old run and prefix intact. In a new
+`run` copy just the chosen verified save (no `.uploaded` marker), using a
+local state or an archived `kept/<attempt>/state` for a day or stage end.
+Set a new `PREFIX` and the approved `MULTIPLIER`. For either recovery,
+start `calypso-xl-prefetch.timer` and `calypso-xl-upload.timer` with
+`systemctl start`, check space and staging, then resume as above.
+
 ## Skills
 
 `skills/` holds the Prime Agent skills, loaded through
