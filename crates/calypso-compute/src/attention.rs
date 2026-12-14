@@ -2,7 +2,7 @@ use crate::KEYS;
 use crate::expansion::{invalid, narrow, widen};
 use cubecl::prelude::*;
 
-const CHANNELS: usize = 64;
+pub(crate) const CHANNELS: usize = 64;
 const OFFSETS: usize = 225;
 
 #[cube]
@@ -44,6 +44,15 @@ fn visible(board: bool, p: usize, start: usize) -> usize {
     return select(board, KEYS, relative(p, start) + 1);
 }
 
+#[cube]
+pub(crate) fn dot(left: &[u16], q: usize, right: &[u16], k: usize) -> f32 {
+    let mut sum = 0.0f32;
+    for i in 0..CHANNELS {
+        sum += widen(left[q + i]) * widen(right[k + i]);
+    }
+    return sum;
+}
+
 // One unit owns one query-head row. Both QK and dY V use the raw FP32 dot.
 #[cube(launch, no_contraction)]
 pub(crate) fn attn_dot(
@@ -64,10 +73,7 @@ pub(crate) fn attn_dot(
         if !failed {
             for key in 0..length {
                 let k = ((start + key) * heads + u % heads) * CHANNELS;
-                let mut sum = 0.0f32;
-                for i in 0..CHANNELS {
-                    sum += widen(left[u * CHANNELS + i]) * widen(right[k + i]);
-                }
+                let sum = dot(left, u * CHANNELS, right, k);
                 failed = failed || invalid(sum);
                 raw[u * pitch + key] = sum;
             }
@@ -80,7 +86,7 @@ pub(crate) fn attn_dot(
 }
 
 #[cube]
-fn softmax(row: &mut [f32]) -> u32 {
+pub(crate) fn softmax(row: &mut [f32]) -> (u32, f32, f32) {
     let mut failed = false;
     let mut maximum = 0.0f32;
     let mut i = 0usize;
@@ -114,11 +120,14 @@ fn softmax(row: &mut [f32]) -> u32 {
     if !failed {
         row.iter_mut().for_each(|x| *x /= sum);
     }
-    return select(failed, 1u32, 0u32);
+    (select(failed, 1u32, 0u32), maximum, sum)
 }
 
 #[cube]
-fn board(row: &mut [f32], shift: &[f32], query: usize, head: usize) -> u32 {
+pub(crate) fn board_scores(row: &mut [f32], shift: &[f32], u: usize) {
+    let heads = shift.len() / OFFSETS;
+    let query = u / heads % KEYS;
+    let head = u % heads;
     let mut key = 0usize;
     while key < KEYS {
         let rank = 7 + key / 8 - query / 8;
@@ -126,21 +135,16 @@ fn board(row: &mut [f32], shift: &[f32], query: usize, head: usize) -> u32 {
         row[key] = row[key] / 8.0 + shift[head * OFFSETS + rank * 15 + file];
         key += 1;
     }
-    return softmax(row);
 }
 
 #[cube(launch, no_contraction)]
 pub(crate) fn attn_board(shift: &[f32], raw: &mut [f32], bad: &mut [u32]) {
     let u = ABSOLUTE_POS;
     if u < bad.len() {
-        let heads = shift.len() / OFFSETS;
         let start = u * KEYS;
-        bad[u] = board(
-            &mut raw[start..start + KEYS],
-            shift,
-            u / heads % KEYS,
-            u % heads,
-        );
+        board_scores(&mut raw[start..start + KEYS], shift, u);
+        let (status, _, _) = softmax(&mut raw[start..start + KEYS]);
+        bad[u] = status;
     }
 }
 
@@ -153,7 +157,8 @@ fn history(row: &mut [f32], length: usize) -> u32 {
             row[i] /= 8.0;
             i += 1;
         }
-        failed = softmax(&mut row[0..length]);
+        let (status, _, _) = softmax(&mut row[0..length]);
+        failed = status;
     }
     return failed;
 }
@@ -390,9 +395,13 @@ mod tests {
         assert_eq!(start, 64);
         assert_eq!(visible(true, 65, start), 64);
 
-        let mut row = [0.0; KEYS];
+        let mut row = [8192.0; KEYS];
         let mut shift = [0.0; 4 * OFFSETS];
-        assert_eq!(board(&mut row, &shift, 0, 0), 0);
+        board_scores(&mut row, &shift, 0);
+        let (status, maximum, sum) = softmax(&mut row);
+        assert_eq!(status, 0);
+        assert_eq!(maximum.to_bits(), 1024.0f32.to_bits());
+        assert_eq!(sum.to_bits(), 64.0f32.to_bits());
         assert_eq!(row.map(f32::to_bits), [(1.0f32 / 64.0).to_bits(); KEYS]);
 
         // exp(-1), at most 64 positive adds and one division. The longer
@@ -402,7 +411,8 @@ mod tests {
         for (query, target, offset) in [(0, 63, 449), (21, 36, 366)] {
             let mut row = [0.0; KEYS];
             shift[offset] = 1.0;
-            assert_eq!(board(&mut row, &shift, query, 1), 0, "{query}");
+            board_scores(&mut row, &shift, query * 4 + 1);
+            assert_eq!(softmax(&mut row).0, 0, "{query}");
             for (key, &value) in (0..).zip(&row) {
                 // e/(63+e) at the shifted key, 1/(63+e) elsewhere.
                 let expected = if key == target {
@@ -428,7 +438,7 @@ mod tests {
             assert_eq!(history(&mut [0.0], length), 1, "{length}");
         }
         for mut scores in [[0.0, f32::NAN], [f32::MAX, -f32::MAX]] {
-            assert_eq!(softmax(&mut scores), 1, "{scores:?}");
+            assert_eq!(softmax(&mut scores).0, 1, "{scores:?}");
         }
     }
 
