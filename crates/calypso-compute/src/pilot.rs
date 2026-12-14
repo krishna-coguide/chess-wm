@@ -280,7 +280,6 @@ impl Dispatch {
                     bank,
                 );
                 let (m, transport) = self.transport(heads, a, &e, bank)?;
-                self.sync_writes()?;
                 let t = self.empty::<f32>(n)?;
                 self.write(&e);
                 let (grid, units, bad) = self.owners(n)?;
@@ -350,7 +349,6 @@ impl Dispatch {
                 let joined = d.cast(&joined)?;
                 let update = d.project(&joined, &weights.read.o, rows)?;
                 let middle = d.skip(x, &update)?;
-                d.sync_writes()?;
                 let (out, ff_inv, z) =
                     d.feed_forward(&middle, &weights.gain, &weights.up, &weights.down, rows)?;
                 let read = SavedRead {
@@ -743,7 +741,6 @@ impl Dispatch {
                 dx = self.board_backward(heads, w, g, &pair.route, &f, &grad.shift, step, visit)?;
             }
             dx = fixed(self, &v.entry, &dx)?;
-            self.sync_writes()?;
             self.write(&root);
             let bad = self.bad(n / UNITS)?;
             recall_backward::launch(
