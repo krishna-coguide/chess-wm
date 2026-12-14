@@ -1,3 +1,4 @@
+use cubecl::prelude::barrier::{Barrier, copy_async};
 use cubecl::prelude::*;
 use cubecl::{e2m1x2, e4m3};
 
@@ -14,6 +15,7 @@ const WORD: u64 = 0xffff_ffff;
 // adjacent columns on each of rows h and h+8 in each group pair.
 // (depth, n, rows) is (I, O, 0) for Y, (O, I, 0) for dX and (64, I, O)
 // for dW. Only dW contracts a board and stores one O by I matrix per split.
+// Y and dX reach it only where ff_tiled's shapes do not apply.
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_product(
     left: &[u32],
@@ -144,6 +146,290 @@ pub(crate) fn ff_product(
     let total = count(failures, UNITS, PLANE);
     if lane == 0 {
         bad[plane] = total;
+    }
+}
+
+// Three K128 code slots of 384 rows, two K512 scale slots and three barriers.
+#[cfg(feature = "cuda")]
+pub(crate) const TILED_SHARED: usize = 3 * 384 * 64 + 2 * 384 * 32 + 3 * 8;
+
+// 256x128 output tiles over K128 stages in three slots. A row's 64 code
+// bytes of a stage arrive as one request; scale words travel in K512 chunks
+// of 32 bytes per row. Each slot has its own barrier, so a stage is awaited
+// only when consumed, two stages after it was requested.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_tiled(
+    left: &[u32],
+    ls: &[Vector<u8, Const<4>>],
+    right: &[u32],
+    rs: &[Vector<u8, Const<4>>],
+    pair: &[f32],
+    out: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] depth: usize,
+    #[comptime] n: usize,
+    #[comptime] rows_fast: bool,
+) {
+    let unit = ABSOLUTE_POS % 256;
+    let lane = unit % PLANE;
+    let h = lane / 4;
+    let t = lane % 4;
+    let boards = pair.len() / 2;
+    let (grid_row, tile_col) = if comptime!(rows_fast) {
+        let down = boards / 4;
+        (CUBE_POS % down, CUBE_POS / down)
+    } else {
+        (CUBE_POS / (n / 128), CUBE_POS % (n / 128))
+    };
+    let origin = (grid_row * 256, tile_col * 128);
+    let row = unit / 128 * 128;
+    let col = unit % 128 / PLANE * PLANE;
+    let stages = comptime!(depth / 128);
+    let mut codes = Shared::<[u32]>::new_aligned_slice(3usize * 384 * 16, 16usize);
+    let mut scales = Shared::<[Vector<u8, Const<4>>]>::new_aligned_slice(2usize * 384 * 8, 16usize);
+    let mut full = Sequence::<Shared<Barrier>>::new();
+    #[unroll]
+    for _ in 0..3usize {
+        full.push(Barrier::shared(CUBE_DIM, UNIT_POS == 0));
+    }
+    #[unroll]
+    for stage in 0..3usize {
+        fill(
+            (left, ls),
+            (right, rs),
+            (codes.as_mut_slice(), scales.as_mut_slice()),
+            stage,
+            origin,
+            depth,
+        );
+        let barrier = full.index(stage);
+        barrier.commit_copy_async();
+        barrier.arrive();
+    }
+    let mut sums = Array::<f32>::new(128usize);
+    for stage in 0..stages {
+        let slot = stage % 3;
+        #[unroll]
+        for b in 0..3usize {
+            if slot == b {
+                full.index(b).wait_parity(u32::cast_from(stage / 3 % 2));
+            }
+        }
+        #[unroll]
+        for s in 0..2usize {
+            let step = 2 * stage + s;
+            multiply(
+                (codes.as_slice(), scales.as_slice()),
+                (slot, s, step / 8 % 2, step % 8),
+                (row, col),
+                &mut sums,
+            );
+        }
+        // Every warp has read this slot before it is refilled.
+        sync_cube();
+        if stage + 3 < stages {
+            fill(
+                (left, ls),
+                (right, rs),
+                (codes.as_mut_slice(), scales.as_mut_slice()),
+                stage + 3,
+                origin,
+                depth,
+            );
+            #[unroll]
+            for b in 0..3usize {
+                if slot == b {
+                    let barrier = full.index(b);
+                    barrier.commit_copy_async();
+                    barrier.arrive();
+                }
+            }
+        }
+    }
+    // Each warp turns its 128x32 block into whole 128-byte rows through a
+    // private 4 KiB staging area, 32 rows at a time.
+    let (top, left_col) = origin;
+    let base = unit / PLANE * 1024;
+    let board = grid_row * 4 + row / TILE;
+    let column = left_col + col;
+    let plane = 4 * (board * (n / TILE) + column / TILE) + column % TILE / PLANE;
+    #[unroll]
+    for q in 0..4usize {
+        let mut failures = 0u32;
+        #[unroll]
+        for i in 16 * q..16 * q + 16 {
+            let m = i / 8;
+            let r = m % 2 * 16 + i % 2 * 8 + h;
+            let c = i % 8 / 2 * 8 + 2 * t;
+            let offset = 2 * ((top + row + 16 * m) / TILE);
+            let mut bits = Vector::<u32, Const<2>>::empty();
+            #[unroll]
+            for j in 0..2usize {
+                let value = restore(sums[2 * i + j], pair[offset], pair[offset + 1]);
+                let failed = invalid(value);
+                failures += select(failed, 1u32, 0u32);
+                bits.insert(j, select(failed, 0.0, value).to_bits());
+            }
+            let at = base + r * 32 + ((c / 4) ^ (r % 8)) * 4 + c % 4;
+            let staged = codes
+                .as_mut_slice()
+                .as_vectorized_mut()
+                .with_vector_size_mut::<Const<2>>();
+            staged[at / 2] = bits;
+        }
+        sync_plane();
+        #[unroll]
+        for p in 0..8usize {
+            let r = 4 * p + lane / 8;
+            let c = lane % 8;
+            let lines = codes
+                .as_slice()
+                .as_vectorized()
+                .with_vector_size::<Const<4>>();
+            let words = lines[(base + r * 32 + (c ^ (r % 8)) * 4) / 4];
+            let y = top + row + 32 * q + r;
+            let wide = out.as_vectorized_mut().with_vector_size_mut::<Const<4>>();
+            wide[(y * n + column + 4 * c) / 4] = Vector::<f32, Const<4>>::reinterpret(words);
+        }
+        sync_plane();
+        let total = plane_sum(failures);
+        if lane == 0 {
+            bad[plane + q / 2 * (n / TILE) * 4 + q % 2 * 2] = total;
+        }
+    }
+}
+
+// Rows 0..255 hold A and 256..383 hold B. A row's four 16-byte K lines
+// rotate by (row / 2) % 4 so eight consecutive rows of one line cover all
+// banks; the two halves of a scale chunk swap every four rows.
+#[cube]
+fn fill(
+    a: (&[u32], &[Vector<u8, Const<4>>]),
+    b: (&[u32], &[Vector<u8, Const<4>>]),
+    target: (&mut [u32], &mut [Vector<u8, Const<4>>]),
+    stage: usize,
+    origin: (usize, usize),
+    #[comptime] depth: usize,
+) {
+    let (left, ls) = a;
+    let (right, rs) = b;
+    let (codes, scales) = target;
+    let (top, first) = origin;
+    let unit = ABSOLUTE_POS % 256;
+    let blocks = comptime!(depth / TILE);
+    let slot = stage % 3 * 384 * 16;
+    #[unroll]
+    for q in 0..6usize {
+        let line = unit + q * 256;
+        let r = line / 4;
+        let c = line % 4;
+        let at = slot + r * 16 + (c ^ (r / 2 % 4)) * 4;
+        if comptime!(q < 4) {
+            let src = ((top + r) * blocks + 2 * stage) * 8 + c * 4;
+            copy_async(&left[src..src + 4], &mut codes[at..at + 4], 4u32);
+        } else {
+            let src = ((first + r - 256) * blocks + 2 * stage) * 8 + c * 4;
+            copy_async(&right[src..src + 4], &mut codes[at..at + 4], 4u32);
+        }
+    }
+    if stage.is_multiple_of(4) {
+        let chunk = stage / 4;
+        let slot = chunk % 2 * 384 * 8;
+        #[unroll]
+        for q in 0..3usize {
+            let line = unit + q * 256;
+            let r = line / 2;
+            let half = line % 2;
+            let at = slot + r * 8 + (half ^ (r / 4 % 2)) * 4;
+            if comptime!(q < 2) {
+                let src = (top + r) * blocks + 8 * chunk + 4 * half;
+                copy_async(&ls[src..src + 4], &mut scales[at..at + 4], 16u32);
+            } else {
+                let src = (first + r - 256) * blocks + 8 * chunk + 4 * half;
+                copy_async(&rs[src..src + 4], &mut scales[at..at + 4], 16u32);
+            }
+        }
+    }
+}
+
+// One K64 step of a 128x32 warp block: eight A row groups by four B column
+// groups, accumulated in step order.
+#[cube]
+fn multiply(
+    stage: (&[u32], &[Vector<u8, Const<4>>]),
+    position: (usize, usize, usize, usize),
+    corner: (usize, usize),
+    sums: &mut Array<f32>,
+) {
+    let (codes, scales) = stage;
+    let (slot, s, chunk, word) = position;
+    let (row, col) = corner;
+    let lane = ABSOLUTE_POS % PLANE;
+    let h = lane / 4;
+    let t = lane % 4;
+    let def = cmma::MmaDefinition::<e2m1x2, e2m1x2, f32>::new_scaled::<e4m3>(
+        16usize, 8usize, 64usize, 4usize,
+    );
+    let codes_at = slot * 384 * 16;
+    let a_line = ((2 * s + lane / 16) ^ (lane % 16 / 2 % 4)) * 4;
+    let b_line = ((2 * s + lane / 8 % 2) ^ (lane % 8 / 2 % 4)) * 4;
+    let scale_at = chunk * 384 * 8 + ((word / 4) ^ (h / 4 % 2)) * 4 + word % 4;
+    let mut cols = Array::<Vector<e2m1x2, Const<4>>>::new(8usize);
+    let mut sb = Array::<Vector<e4m3, Const<4>>>::new(4usize);
+    #[unroll]
+    for j in 0..4usize {
+        let r = 256 + col + 8 * j;
+        let start = codes_at + (r + lane % 8) * 16 + b_line;
+        let frag = def.load_matrix::<u32, Const<1>>(
+            &codes[start..start + 4],
+            cmma::MatrixIdent::B,
+            2usize,
+            false,
+        );
+        sb[j] = Vector::<e4m3, Const<4>>::reinterpret(scales[scale_at + (r + h) * 8]);
+        #[unroll]
+        for k in 0..2usize {
+            cols[2 * j + k] = Vector::<e2m1x2, Const<4>>::reinterpret(frag[k].extract(0usize));
+        }
+    }
+    #[unroll]
+    for m in 0..8usize {
+        let r = row + 16 * m;
+        let start = codes_at + (r + lane % 16) * 16 + a_line;
+        let frag = def.load_matrix::<u32, Const<1>>(
+            &codes[start..start + 4],
+            cmma::MatrixIdent::A,
+            4usize,
+            false,
+        );
+        // Lanes 4h and 4h+1 supply the scales for rows h and h+8.
+        let sa =
+            Vector::<e4m3, Const<4>>::reinterpret(scales[scale_at + (r + h + 8 * (t % 2)) * 8]);
+        let mut a = Array::<Vector<e2m1x2, Const<4>>>::new(4usize);
+        #[unroll]
+        for k in 0..4usize {
+            a[k] = Vector::<e2m1x2, Const<4>>::reinterpret(frag[k].extract(0usize));
+        }
+        #[unroll]
+        for j in 0..4usize {
+            let offset = 16 * m + 4 * j;
+            let mut b = Array::<Vector<e2m1x2, Const<4>>>::new(2usize);
+            let mut c = Array::<Vector<f32, Const<2>>>::new(2usize);
+            b[0] = cols[2 * j];
+            b[1] = cols[2 * j + 1];
+            #[unroll]
+            for q in 0..2usize {
+                let mut pair = Vector::<f32, Const<2>>::new(sums[offset + 2 * q]);
+                pair.insert(1usize, sums[offset + 2 * q + 1]);
+                c[q] = pair;
+            }
+            let d = def.execute_scaled(&a, &b, &c, sa, sb[j]);
+            #[unroll]
+            for q in 0..2usize {
+                sums[offset + 2 * q] = d[q].extract(0usize);
+                sums[offset + 2 * q + 1] = d[q].extract(1usize);
+            }
+        }
     }
 }
 
@@ -1039,6 +1325,20 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn lowers_products_to_sm120() {
+        for (depth, n, rows_fast) in [(1024, 2048, true), (2048, 1024, false)] {
+            let (settings, device, target) = setup(256);
+            let kernel = ff_tiled::FfTiled::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                depth, n, rows_fast,
+            );
+            println!("ff_tiled depth={depth} n={n} rows_fast={rows_fast}");
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[
+                    ReadOnly, ReadOnly, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly,
+                ],
+            );
+        }
         for (depth, n, rows) in PRODUCTS {
             println!("ff_product depth={depth} n={n} rows={rows}");
             compile(
