@@ -1,5 +1,10 @@
 use cubecl::prelude::*;
 
+mod expansion;
+
+#[cfg(test)]
+mod test_support;
+
 const KEYS: usize = 64;
 
 /// Subtract the mean over all 64 keys for one board query and head, in FP32
@@ -31,13 +36,11 @@ fn center_scores(scores: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::{KEYS, center_score_row, center_scores};
+    use crate::test_support::{self, BUFFER};
     use cubecl::ir::dialect::math::FSubOp;
     use cubecl::ir::prelude::Op;
     use cubecl::ir::rewrite::visit_all_ops_of_type;
-    use cubecl::ir::{DeviceIdentity, HardwareProperties, MemoryDeviceProperties};
     use cubecl::prelude::*;
-    use cubecl::profile::TimingMethod;
-    use std::sync::Arc;
 
     #[test]
     fn centers_scores_and_feedback() {
@@ -89,44 +92,8 @@ mod tests {
     }
 
     fn score_kernel() -> KernelDefinition {
-        // Offline expansion inputs, not measured limits. No optional capabilities needed.
-        let hardware = HardwareProperties {
-            load_width: 128,
-            vector_register_count: None,
-            plane_size_min: 32,
-            plane_size_max: 32,
-            max_bindings: 32,
-            max_shared_memory_size: 65_536,
-            max_cube_count: (u32::MAX, u32::from(u16::MAX), u32::from(u16::MAX)),
-            max_units_per_cube: 1024,
-            max_cube_dim: (1024, 1024, 1024),
-            num_streaming_multiprocessors: None,
-            num_tensor_cores: None,
-            min_tensor_cores_dim: None,
-            num_cpu_cores: None,
-            num_cpu_physical_cores: None,
-            last_level_cache_size: None,
-            max_vector_size: VectorSize::MAX,
-            cube_mma_reserved_shared_memory: 0,
-        };
-        let properties = DeviceProperties::new(
-            Default::default(),
-            MemoryDeviceProperties::new(u64::MAX, 256),
-            hardware,
-            TimingMethod::Device,
-            DeviceIdentity::default(),
-        );
-        let settings = KernelSettings::new(
-            *CubeDim::new_1d(64),
-            ExecutionMode::Checked,
-            AddressType::U32,
-        );
-        let kernel = center_scores::CenterScores::new(
-            settings,
-            Arc::new(properties),
-            Arc::new(TargetProperties::default()),
-            BufferCompilationArg { inplace: None },
-        );
+        let (settings, device, target) = test_support::setup(64);
+        let kernel = center_scores::CenterScores::new(settings, device, target, BUFFER);
         return define_kernel(&kernel).unwrap();
     }
 
@@ -144,24 +111,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn lowers_scores_to_sm120() {
-        use cubecl::Compiler;
-        use cubecl::cuda::{CudaCompilationOptions, CudaCompiler, CudaRepresentation};
-        use cubecl::ir::nvidia::SmArch;
-
-        let definition = score_kernel();
-        let mut options = CudaCompilationOptions {
-            arch: Some(SmArch::new(120, true)),
-            ..Default::default()
-        };
-        // SM120 passes the buffer length by value, including on the LLVM path.
-        options.cpp.supports_features.grid_constants = true;
-        let compiled = CudaCompiler::default()
-            .compile(definition, &options)
-            .unwrap();
-        let CudaRepresentation::Llvm(module) = compiled else {
-            panic!("expected LLVM to compile the score kernel");
-        };
-        assert_eq!(module.io, [BufferIOAttr::ReadWrite]);
-        assert!(module.ptx.len() > 1, "empty PTX before the terminating NUL");
+        println!("center_scores units=64");
+        test_support::compile(score_kernel(), &[BufferIOAttr::ReadWrite]);
     }
 }
