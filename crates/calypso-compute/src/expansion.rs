@@ -1,8 +1,7 @@
-use crate::rows::{TAIL, add, gelu, gelu_backward};
+use crate::rows::{TAIL, add, curve, gelu, gelu_backward, slope};
 use cubecl::prelude::barrier::{Barrier, copy_async};
 use cubecl::prelude::*;
 use cubecl::{e2m1x2, e4m3};
-use std::f32::consts::FRAC_1_SQRT_2;
 
 pub(crate) const TILE: usize = 64;
 pub(crate) const PLANE: usize = 32;
@@ -596,8 +595,8 @@ fn tiled(
                                 ComptimeOption::Some((_, rebuilt)) => {
                                     let x = f32::from_bits(codes[base + 8192 + at]);
                                     let t = x.clamp(-TAIL, TAIL);
-                                    let e = Erf::erf(t * FRAC_1_SQRT_2);
-                                    let b = ((-0.5f32 * t) * t).exp();
+                                    let e = curve(t);
+                                    let b = slope(t);
                                     let (bits, failed) = rounded(gelu(x, e), invalid(x));
                                     rebuilt[i] = select(failed, 0u16, bits);
                                     forward[j] = select(failed, 0.0, widen(bits));
@@ -607,8 +606,7 @@ fn tiled(
                                 }
                                 ComptimeOption::None => {
                                     let t = stored.clamp(-TAIL, TAIL);
-                                    let e = Erf::erf(t * FRAC_1_SQRT_2);
-                                    stored = gelu(stored, e);
+                                    stored = gelu(stored, curve(t));
                                 }
                             }
                             let (bits, failed) = rounded(stored, rejected);

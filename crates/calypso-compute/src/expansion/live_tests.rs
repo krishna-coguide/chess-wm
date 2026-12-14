@@ -1395,8 +1395,10 @@ fn pilot_time(client: Client) {
         [2 * C, 2 * H, 2 * C, 2 * C, 2 * H, 2 * C, 2 * H].map(|n| trial.upload(vec![0x7fc0u16; n]));
     let [inv, dg, indirect, dx, partials] =
         [2, C, 2 * C, 2 * C, 128 * C].map(|n| trial.upload(vec![f32::NAN; n]));
-    let [bn, ba, bs, bg, bz, b_gain, b_norm, b_add] =
-        [2, 4, 2, 2, 4, C, 2, 2].map(|n| trial.status(n, 1, 0));
+    let z = trial.upload(vec![f32::NAN; 2 * H]);
+    // The trainer's fused GELU forms: one 128-row tile, H / 32 planes.
+    let [bn, ba, fa, bs, bg, bz, fz, b_gain, b_norm, b_add] =
+        [2, 8, 8, 2, 2, 8, 8, C, 2, 2].map(|n| trial.status(n, 1, 0));
     trial.wait();
 
     let wide = |trial: &mut Trial,
@@ -1448,8 +1450,19 @@ fn pilot_time(client: Client) {
         arg(&inv),
         arg(&bn),
     );
-    let z = wide(&mut trial, &norm, &up, C, H, false, false);
-    ff_gelu::launch(&client, grid(4), units, arg(&z), arg(&act), arg(&ba));
+    ff_wide_gelu::launch(
+        &client,
+        grid(H / 128),
+        units,
+        arg(&norm),
+        arg(&up),
+        arg(&z),
+        arg(&act),
+        arg(&ba),
+        arg(&fa),
+        C,
+        H,
+    );
     let update = wide(&mut trial, &act, &down, H, C, false, false);
     ff_skip::launch(
         &client,
@@ -1463,16 +1476,19 @@ fn pilot_time(client: Client) {
 
     ff_cast::launch(&client, grid(2), units, arg(&incoming), arg(&g), arg(&bg));
     let d_down = wide(&mut trial, &g, &act, H, C, false, true);
-    let da = wide(&mut trial, &g, &down, H, C, true, false);
-    ff_gelu_backward::launch(
+    ff_wide_reverse::launch(
         &client,
-        grid(4),
+        grid(H / 128),
         units,
+        arg(&g),
+        arg(&down),
         arg(&z),
-        arg(&da),
         arg(&rebuilt),
         arg(&dz),
         arg(&bz),
+        arg(&fz),
+        H,
+        C,
     );
     let d_up = wide(&mut trial, &dz, &norm, C, H, false, true);
     let dn = wide(&mut trial, &dz, &up, C, H, true, false);
@@ -1574,7 +1590,6 @@ fn pilot_time(client: Client) {
     bf("skip", &skip, &input);
     bf("G", &g, &sparse(2 * C, &[(2, 1.0), (C + 2, 3.0)]));
     fp("dDown", &d_down, &sparse(W, &[(2 * H, 189.0 / 512.0)]));
-    fp("dA", &da, &sparse(2 * H, &[(0, 2.0), (H, 6.0)]));
     let p = 2.171_875;
     let q = -129.0 / 256.0;
     bf("dZ", &dz, &sparse(2 * H, &[(0, p), (H, q)]));

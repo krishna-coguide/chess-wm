@@ -1,8 +1,7 @@
 use crate::expansion::{count, invalid, rounded, widen};
-use crate::rows::{TAIL, add, gelu, gelu_backward, report};
+use crate::rows::{TAIL, add, curve, gelu, gelu_backward, report, slope};
 use cubecl::prelude::barrier::{Barrier, copy_async, copy_async_checked};
 use cubecl::prelude::*;
-use std::f32::consts::FRAC_1_SQRT_2;
 
 // Only the real slot count M can tail: rows in X Wᵀ and G W, depth in Gᵀ X.
 // Widths are multiples of 64. Even rounding M up to 16 fits 2^30 elements.
@@ -551,7 +550,7 @@ fn staged(
                                 }
                                 if comptime!(activate) {
                                     let t = v.clamp(-TAIL, TAIL);
-                                    stored = gelu(v, Erf::erf(t * FRAC_1_SQRT_2));
+                                    stored = gelu(v, curve(t));
                                     refused = invalid(v);
                                 }
                                 #[comptime]
@@ -559,12 +558,13 @@ fn staged(
                                     ComptimeOption::Some((z, activation)) => {
                                         let x = z[at + e];
                                         let t = x.clamp(-TAIL, TAIL);
-                                        let erf = Erf::erf(t * FRAC_1_SQRT_2);
-                                        let b = ((-0.5f32 * t) * t).exp();
-                                        let (forward, failed) = rounded(gelu(x, erf), invalid(x));
+                                        let curved = curve(t);
+                                        let b = slope(t);
+                                        let (forward, failed) =
+                                            rounded(gelu(x, curved), invalid(x));
                                         activation[at + e] = select(failed, 0u16, forward);
                                         rejected = rejected || failed;
-                                        stored = gelu_backward(x, v, erf, b);
+                                        stored = gelu_backward(x, v, curved, b);
                                         refused = invalid(x) || invalid(v);
                                     }
                                     ComptimeOption::None => {}
