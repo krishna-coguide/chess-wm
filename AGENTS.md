@@ -223,7 +223,7 @@ Worker and reviewer are roles inside the orchestrator skill.
   private games. The [operator](README.md#private-game-records) owns source
   verification, decompression, publication and integrity checks before reuse.
 - [crates/calypso-compute](crates/calypso-compute/src/lib.rs) owns the CubeCL
-  score row and private [feedforward kernels and gradients](docs/calypso/performance.md#what-cubecl-supplies),
+  score row and private [feedforward and attention kernels and gradients](docs/calypso/performance.md#what-cubecl-supplies),
   including shared projections, normalization and skips. The application owns
   device selection and task lifetime. `nix build` packages only `chess-wm` without tests.
   To check all members on stable,
@@ -300,7 +300,7 @@ for local NVIDIA GPU targeting. Nix supplies `libdevice.10.bc` from the unfree
 `cuda_nvcc` 12.8.93 via `CUDA_PATH` for the linked tests; it does not run nvcc.
 Don't distribute the SDK, package or PTX. Use x86_64-linux, pinned submodules
 and a local Nix sandbox. No GPU, driver or host toolkit is needed:
-`nix build --no-write-lock-file --no-link --print-out-paths -L --cores 4 .#calypso-sm120`.
+`nix build --no-write-lock-file --no-link --print-out-paths -L --cores 16 .#calypso-sm120`.
 This stable package opts into `calypso-compute/cuda`; `just` and default builds don't.
 It verifies pinned Tracel LLVM and runs linked tests. Inspect all emitted PTX
 under `share/` at the printed path against the logs. With all inputs
@@ -310,7 +310,7 @@ A cache hit alone proves nothing about local builds. Device checks need separate
 The build installs `libexec/calypso-compute-tests` under the printed path.
 Its wrapper sets `CUDA_PATH` to the same pinned input for runtime compilation.
 Run it with `--list`. For `scores_live_tests::centers_on_sm120` and each
-`expansion::live_tests` name below, run `--exact NAME` separately and require one
+expansion and attention test below, run `--exact NAME` separately and require one
 ignored test, not zero matches. This confirms preparation, not GPU execution.
 
 Only with separate approval, verify the reviewed build and its full Nix closure
@@ -332,6 +332,10 @@ establishes production safety or speed.
 With separate approval, check `expansion::live_tests::feedforward_on_sm120`
 the same way. Require both the native down projection and the two-row
 Pilot time case, including all gradients and status checks.
+
+With separate approval, check `attention::live_tests::attention_on_sm120`
+the same way. Require both Pilot cases (board and cross), including
+feedback and status checks.
 
 ## Testing and validation
 

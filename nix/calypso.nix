@@ -85,7 +85,7 @@ rustPlatform.buildRustPackage {
     runHook preInstall
     install -Dm644 "$CUBECL_DEBUG_PLIRON"/center_scores_*/nvptx.ptx "$out/share/center_scores.ptx"
     test -s "$out/share/center_scores.ptx"
-    for dir in "$CUBECL_DEBUG_PLIRON"/ff_*; do
+    for dir in "$CUBECL_DEBUG_PLIRON"/ff_* "$CUBECL_DEBUG_PLIRON"/attn_*; do
       install -Dm644 "$dir/nvptx.ptx" "$out/share/''${dir##*/}.ptx"
       test -s "$out/share/''${dir##*/}.ptx"
     done
