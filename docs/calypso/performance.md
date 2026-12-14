@@ -429,7 +429,7 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
    history feedback before [reversing time once](player.md#where-feedback-goes).
 
 **Flash board attention.** Ordinary board blocks (spatial, all but the last
-prepare block, finish) never store scores. In [square](../../crates/calypso-compute/src/attention/square.rs)
+prepare block, finish) and map use blocks never store scores. In [square](../../crates/calypso-compute/src/attention/square.rs)
 one cube of 128 units owns one head of ceil(boards/16) strided boards.
 Q, K, V and dY panels land in shared memory padded to 72 BF16 per row.
 
@@ -439,6 +439,11 @@ Q, K, V and dY panels land in shared memory padded to 72 BF16 per row.
   in FP32. P and dS pass to the products as BF16. Writes BF16 dQ, dK, dV
   for the projection gradients and the cube's in-order board sum of FP32 dS
   as one stripe of parts; `attn_shift` adds stripes, then squares.
+- `attn_square_map` and `attn_square_map_backward` serve use blocks: the
+  active bank's heads add half the map to S before softmax. Forward also
+  writes that bank of the map compact `[board,query,bank head,key]`, since
+  later routes overwrite the map in place; backward replays from the copy and
+  writes the bank's FP32 dS in the same layout for `write_backward`.
 - Status is one count per cube from an FP32 probe (`x·0` is zero only for
   finite x) over scores, sums, outputs and parts.
 
