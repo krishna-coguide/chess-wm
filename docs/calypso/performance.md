@@ -532,7 +532,8 @@ matrices; only the working feature matrix and inputs pad 55 columns to 64.
 The [paired maps](player.md#revising-relationships) use fresh centered scores
 for the write and biased scores for the read. The entire raw move row shares
 one normalization. After checking writes and all folded status fields,
-the host sums per-decision FP32 losses in FP64 for reporting only. One
+the host sums per-decision FP32 losses in FP64 for reporting only. The XL
+run also sums them per difficulty pool, with no extra read. One
 checked status request can still entail multiple device copies. The ignored
 `pilot::live_tests::forward` probes both exits, map transport and extreme
 scores; it does not establish throughput, fit or learning.

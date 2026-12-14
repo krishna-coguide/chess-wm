@@ -453,7 +453,7 @@ fn check_passes(d: &mut Dispatch, state: &Training, model: &Model<Projection>) {
     let whole = vec![batch(&format!("{short}{long}"))];
     let split = vec![batch(short), batch(long)];
     let [a, b] = [whole, split].map(|passes| {
-        let (gradient, mean, _) = d
+        let (gradient, mean, ..) = d
             .read_accumulation(state, model, passes, 3, 2)
             .unwrap()
             .unwrap();
@@ -634,7 +634,7 @@ fn time_xl_updates(roots: u32) {
             assert_eq!(batch.targets.len(), usize::try_from(roots).unwrap());
             let start = SystemTime::now();
             let depth = draw(attempt, 0, &[1, 0, 0, 2]);
-            let (gradient, loss, _) = d
+            let (gradient, loss, ..) = d
                 .read_accumulation(&state, &model, vec![batch], attempt, depth)
                 .unwrap()
                 .expect("XL update vetoed");

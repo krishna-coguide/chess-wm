@@ -17,7 +17,7 @@ const DAY: u64 = 24 * HOUR;
 const WINDOW: usize = 100;
 const RISES: u64 = 3;
 const WARMUP: u64 = 1 << 21;
-const LOSS: &str = "attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped";
+const LOSS: &str = "attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move";
 
 struct Entry {
     stage: u64,
@@ -127,13 +127,13 @@ struct Open {
 }
 
 // The update being filled and the pools it reads. `next` runs ahead of the
-// committed cursors by the games in `games`; `files` counts them per listed
-// file in first-read order.
+// committed cursors by the games in `games`, each with its stage; `files`
+// counts them per listed file in first-read order.
 struct Pools {
     shares: Vec<u32>,
     next: Vec<Cursor>,
     open: Vec<Open>,
-    games: Vec<Record>,
+    games: Vec<(u64, Record)>,
     moves: usize,
     files: Vec<(usize, u64)>,
 }
@@ -156,6 +156,18 @@ fn upcoming(list: &List, cursors: &[Cursor], stage: u64) -> Option<usize> {
     }
     let after = cursor.map_or(0, |c| c.file.strict_add(1));
     return (after..list.files.len()).find(|&i| list.files[i].stage == stage);
+}
+
+// The update a resume from the committed cursors starts with.
+fn fresh(p: &Progress) -> Pools {
+    return Pools {
+        shares: p.pools.iter().map(|&(_, w)| w).collect(),
+        next: p.cursors.clone(),
+        open: Vec::new(),
+        games: Vec::new(),
+        moves: 0,
+        files: Vec::new(),
+    };
 }
 
 // Fills the update with whole games until the next drawn game would pass
@@ -262,15 +274,25 @@ fn read_fill(
             None => pools.files.push((c.file, 1)),
         }
         pools.moves = pools.moves.strict_add(n);
-        pools.games.push(game);
+        pools.games.push((stage, game));
     }
 }
 
+// Each game's stage and real moves, in packed order.
+type Order = Vec<(u64, usize)>;
+
 // Whole games in draw order, split into passes of at most `roots` real moves,
-// each sorted shortest first as read_batch does.
-fn split(games: Vec<Record>, roots: usize) -> io::Result<Vec<Batch>> {
+// each sorted shortest first as read_batch does, and their Order. The sort
+// moves each Record but not its decisions buffer, so the buffer address names
+// the game; sorting only the Records keeps the packed order, and so the
+// update, as it was.
+fn split(games: Vec<(u64, Record)>, roots: usize) -> io::Result<(Vec<Batch>, Order)> {
+    let stages = games
+        .iter()
+        .map(|(stage, game)| (game.decisions.as_ptr(), *stage))
+        .collect::<Vec<_>>();
     let mut passes: Vec<(Vec<Record>, usize)> = Vec::new();
-    for game in games {
+    for (_, game) in games {
         let n = game.decisions.len();
         match passes.last_mut() {
             Some((pass, moves)) if moves.strict_add(n) <= roots => {
@@ -280,13 +302,51 @@ fn split(games: Vec<Record>, roots: usize) -> io::Result<Vec<Batch>> {
             _ => passes.push((vec![game], n)),
         }
     }
-    return passes
+    let mut order = Vec::new();
+    let batches = passes
         .into_iter()
         .filter_map(|(mut pass, moves)| {
             pass.sort_unstable_by_key(|game| game.decisions.len());
+            order.extend(pass.iter().map(|game| {
+                let key = game.decisions.as_ptr();
+                let (_, stage) = stages
+                    .iter()
+                    .find(|(p, _)| *p == key)
+                    .expect("a split game");
+                (*stage, game.decisions.len())
+            }));
             pack(pass, moves).transpose()
         })
-        .collect();
+        .collect::<io::Result<_>>()?;
+    return Ok((batches, order));
+}
+
+// Each pool's mean loss per move, by ascending stage, from per-move losses
+// in packed order (`S1:2.1034 S2:2.3511`).
+fn pool_losses(games: &[(u64, usize)], losses: &[f32]) -> String {
+    let mut pools: Vec<(u64, f64, u32)> = Vec::new();
+    let mut start = 0usize;
+    for &(stage, n) in games {
+        let end = start.strict_add(n);
+        let sum = losses[start..end]
+            .iter()
+            .map(|&x| f64::from(x))
+            .sum::<f64>();
+        start = end;
+        let n = u32::try_from(n).expect("an update's moves fit in u32");
+        match pools.iter_mut().find(|(s, ..)| *s == stage) {
+            Some((_, total, count)) => {
+                *total += sum;
+                *count = count.strict_add(n);
+            }
+            None => pools.push((stage, sum, n)),
+        }
+    }
+    pools.sort_unstable_by_key(|&(stage, ..)| stage);
+    let means = pools
+        .iter()
+        .map(|&(stage, sum, n)| format!("S{stage}:{:.4}", sum / f64::from(n)));
+    return means.collect::<Vec<_>>().join(" ");
 }
 
 // Stages without every held-out file usable, and whether a later train file
@@ -326,6 +386,18 @@ fn write_file(
     write(&mut out)?;
     out.flush()?;
     return out.get_ref().sync_all();
+}
+
+// The rows since the last save, for upload only: the trainer never reads
+// them, and a resume redoes them.
+fn write_live(path: &Path) -> io::Result<BufWriter<File>> {
+    if path.try_exists()? {
+        fs::remove_file(path)?;
+    }
+    let mut out = BufWriter::new(File::create_new(path)?);
+    writeln!(out, "{LOSS}")?;
+    out.flush()?;
+    return Ok(out);
 }
 
 fn write_status(text: &str) -> io::Result<()> {
@@ -413,8 +485,11 @@ fn weighted(pools: Vec<(u64, u32)>) -> Option<Vec<(u64, u32)>> {
 /// four, the last nonzero). A fresh run needs them; a resume without them
 /// keeps the saved weights. Each game comes from a pool drawn by `pools`
 /// weights: (stage, weight) pairs, needed when no weights are saved, else
-/// kept as saved. The caller owns the working directory, device,
-/// Unix millisecond clock, one-minute wait, memory checks and startup report.
+/// kept as saved. At each save `reread` may give new depth and pool weights
+/// (None: no source; an invalid or missing value keeps the old one): the save
+/// records them and the run continues as a resume from it would. The caller
+/// owns the working directory, device, Unix millisecond clock, one-minute
+/// wait, memory checks and startup report.
 pub fn read_write_run(
     client: &Client,
     path: &Path,
@@ -427,11 +502,13 @@ pub fn read_write_run(
     pools: Option<Vec<(u64, u32)>>,
     clock: impl Fn() -> u64,
     wait: impl Fn(),
+    reread: impl Fn() -> Option<(Option<Vec<u32>>, Option<Vec<(u64, u32)>>)>,
     memory: impl Fn(bool) -> io::Result<()>,
     report: impl Fn(String),
 ) -> io::Result<String> {
     let saves = Path::new("saves");
     let staging = Path::new("saves/.staging");
+    let rows_since_save = Path::new("loss.live");
     if !saves.try_exists()? {
         fs::create_dir(saves)?;
     }
@@ -471,11 +548,11 @@ pub fn read_write_run(
     };
     let shown = |w: &[u32]| w.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
     let previous_depths = saved.as_deref().map_or_else(String::new, shown);
-    let depths = depths.or(saved).ok_or(ErrorKind::InvalidInput)?;
+    let mut depths = depths.or(saved).ok_or(ErrorKind::InvalidInput)?;
     if !drawable(&depths) {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let weights = shown(&depths);
+    let mut weights = shown(&depths);
     let listed = |pools: &[(u64, u32)]| {
         let pools = pools.iter().map(|(stage, w)| format!("S{stage}:{w}"));
         pools.collect::<Vec<_>>().join(",")
@@ -484,7 +561,7 @@ pub fn read_write_run(
     let unweighted = p.pools.is_empty();
     let pools = pools.unwrap_or_else(|| std::mem::take(&mut p.pools));
     p.pools = weighted(pools).ok_or(ErrorKind::InvalidInput)?;
-    let mix = listed(&p.pools);
+    let mut mix = listed(&p.pools);
     let mut list = parse_list(&mut p, text)?;
     if !p.cursors.iter().all(|c| {
         let f = list.files.get(c.file);
@@ -509,15 +586,9 @@ pub fn read_write_run(
         state.layout.values
     ));
     memory(true)?;
-    let mut pools = Pools {
-        shares: p.pools.iter().map(|&(_, w)| w).collect(),
-        next: p.cursors.clone(),
-        open: Vec::new(),
-        games: Vec::new(),
-        moves: 0,
-        files: Vec::new(),
-    };
+    let mut pools = fresh(&p);
     let mut rows = Vec::new();
+    let mut live = write_live(rows_since_save)?;
     let mut work_ms = 0.0;
     let mut recent = VecDeque::new();
     let mut saved_step = step;
@@ -545,7 +616,7 @@ pub fn read_write_run(
         if matches!(fill, Fill::Full) {
             let games = u64::try_from(pools.games.len()).expect("game count fits");
             let moves = u64::try_from(pools.moves).expect("move count fits");
-            let passes = split(std::mem::take(&mut pools.games), roots)?;
+            let (passes, order) = split(std::mem::take(&mut pools.games), roots)?;
             let (scale, last) = factor(
                 p.moves.strict_add(p.skipped_moves).strict_add(moves),
                 state.step.strict_sub(step),
@@ -558,12 +629,16 @@ pub fn read_write_run(
             let outcome = d.read_accumulation(&state, &model, passes, attempt, depth)?;
             let passed = clock();
             let skipped = u8::from(outcome.is_none());
-            let (loss, norm) = if let Some((gradient, mean, norm)) = outcome {
+            let (loss, norm, pool_loss) = if let Some((gradient, mean, norm, losses)) = outcome {
                 drop(model);
                 model = d.read_update(&mut state, gradient, scale, multiplier)?;
                 p.trained = p.trained.strict_add(games);
                 p.moves = p.moves.strict_add(moves);
-                (mean.to_string(), norm.to_string())
+                (
+                    mean.to_string(),
+                    norm.to_string(),
+                    pool_losses(&order, &losses),
+                )
             } else {
                 p.skips = p.skips.strict_add(1);
                 p.skipped = p.skipped.strict_add(games);
@@ -571,7 +646,7 @@ pub fn read_write_run(
                 if veto(&mut p.vetoes, passed) {
                     halt = Some("stopped: veto limit");
                 }
-                (String::new(), String::new())
+                (String::new(), String::new(), String::new())
             };
             p.cursors = pools.next.clone();
             memory(attempt == newest.unwrap_or(0).strict_add(1))?;
@@ -596,7 +671,7 @@ pub fn read_write_run(
             );
             pools.files.clear();
             pools.moves = 0;
-            rows.push((row, skipped));
+            rows.push((row, skipped, pool_loss));
             if recent.len() == WINDOW {
                 recent.pop_front();
             }
@@ -676,6 +751,24 @@ pub fn read_write_run(
             } else {
                 String::new()
             };
+            let mut change = String::new();
+            if let Some((new_depths, new_pools)) = reread() {
+                let new_depths = new_depths.filter(|w| drawable(w));
+                let new_pools = new_pools.and_then(weighted);
+                if new_depths.is_none() || new_pools.is_none() {
+                    report(String::from("reweigh kept invalid or missing weights"));
+                }
+                let new_depths = new_depths.unwrap_or_else(|| depths.clone());
+                let new_pools = new_pools.unwrap_or_else(|| p.pools.clone());
+                if (&new_depths, &new_pools) != (&depths, &p.pools) {
+                    let (now_depths, now_mix) = (shown(&new_depths), listed(&new_pools));
+                    change = format!(" depths={weights}->{now_depths} pools={mix}->{now_mix}");
+                    (depths, p.pools, weights, mix) = (new_depths, new_pools, now_depths, now_mix);
+                    // Games drawn with the old weights past the committed
+                    // cursors are read again, as a resume from this save does.
+                    pools = fresh(&p);
+                }
+            }
             p.streak = streak(&previous, &scores, p.streak)?;
             previous = scores;
             fs::create_dir(staging)?;
@@ -704,21 +797,28 @@ pub fn read_write_run(
             let n = rows.len();
             write_file(&staging.join("loss.csv"), |out| {
                 writeln!(out, "{LOSS}")?;
-                for (i, (row, skipped)) in (1..).zip(rows.drain(..)) {
+                for (i, (row, skipped, pool_loss)) in (1..).zip(rows.drain(..)) {
                     let ms = if i == n { elapsed } else { 0 };
-                    writeln!(out, "{row},{ms},{skipped}")?;
+                    writeln!(out, "{row},{ms},{skipped},{pool_loss}")?;
                 }
                 Ok(())
             })?;
             File::open(staging)?.sync_all()?;
             fs::rename(staging, saves.join(format!("{attempt:010}")))?;
             File::open(saves)?.sync_all()?;
+            live = write_live(rows_since_save)?;
             let mean = work_ms / f64::from(u32::try_from(n).expect("attempt count fits"));
             report(format!(
-                "saved attempt={attempt} mean_ms_per_update={mean:.3}{gap}"
+                "saved attempt={attempt} mean_ms_per_update={mean:.3}{gap}{change}"
             ));
             work_ms = 0.0;
             timer = now;
+        }
+        // Every update that waits, stops or completes the run seals a save
+        // that drains `rows`, so a row left is this update's, unsaved.
+        if let Some((row, skipped, pool_loss)) = rows.last() {
+            writeln!(live, "{row},0,{skipped},{pool_loss}")?;
+            live.flush()?;
         }
         let short = complete && !stop && matches!(until, RunLimit::Decay(_));
         let mode = match (halt, complete, stop, waiting) {
@@ -811,6 +911,31 @@ mod tests {
         }
     }
 
+    // Each save and each start leave only the header; appended rows follow it.
+    #[test]
+    fn live_rows() {
+        let path = std::env::temp_dir().join(format!("live_rows-{}", std::process::id()));
+        for prior in [None, Some("header\n1,old\n")] {
+            if let Some(text) = prior {
+                write_file(&path, |out| out.write_all(text.as_bytes())).unwrap();
+            }
+            let mut live = write_live(&path).unwrap();
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!("{LOSS}\n"),
+                "{prior:?}"
+            );
+            writeln!(live, "2,new").unwrap();
+            live.flush().unwrap();
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!("{LOSS}\n2,new\n"),
+                "{prior:?}"
+            );
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
     #[test]
     fn pool_weights() {
         for (pools, kept) in [
@@ -831,13 +956,30 @@ mod tests {
     #[test]
     fn whole_passes() {
         let mut input = "e2e4 e7e5 g1f3\ne2e4 e7e5\nd2d4 d7d5\nd2d4 d7d5 c2c4\n".as_bytes();
-        let games = (0..4)
-            .map(|_| read_game(&mut input).unwrap().unwrap())
+        let games = (1..5)
+            .map(|stage| (stage, read_game(&mut input).unwrap().unwrap()))
             .collect();
-        let passes = split(games, 5).unwrap();
+        let (passes, order) = split(games, 5).unwrap();
         let sizes = passes.iter().map(|b| (b.games, b.targets.len()));
         assert_eq!(sizes.collect::<Vec<_>>(), [(2, 5), (2, 5)]);
         assert_eq!(passes[0].bounds[..4], [0, 2, 0, 2]);
+        assert_eq!(order, [(2, 2), (1, 3), (3, 2), (4, 3)]);
+    }
+
+    #[test]
+    fn losses_by_pool() {
+        for (games, losses, expected) in [
+            (
+                &[(2, 2), (1, 3)][..],
+                &[1.0, 2.0, 3.0, 4.0, 5.0][..],
+                "S1:4.0000 S2:1.5000",
+            ),
+            (&[(1, 1), (1, 2)], &[0.5, 1.0, 2.0], "S1:1.1667"),
+            (&[(10, 1), (2, 1)], &[1.0, 2.0], "S2:2.0000 S10:1.0000"),
+            (&[], &[], ""),
+        ] {
+            assert_eq!(pool_losses(games, losses), expected, "{games:?}");
+        }
     }
 
     // Two pools at equal weight, four real moves (two games) per update. S2
@@ -877,20 +1019,14 @@ mod tests {
         let list_text =
             "heldout S1 a\nS1 train-0000.uci 5 10\nheldout S2 a\nS2 train-0000.uci 3 6\n";
         write("run.list", list_text);
-        let start = |cursors: &[Cursor]| {
+        let even = [(1, 1), (2, 1)];
+        let start = |cursors: &[Cursor], weights: &[(u64, u32)]| {
             let p = Progress {
-                pools: vec![(1, 1), (2, 1)],
+                pools: weights.to_vec(),
                 cursors: cursors.to_vec(),
                 ..Progress::default()
             };
-            let pools = Pools {
-                shares: vec![1, 1],
-                next: p.cursors.clone(),
-                open: Vec::new(),
-                games: Vec::new(),
-                moves: 0,
-                files: Vec::new(),
-            };
+            let pools = fresh(&p);
             (p, pools, List::default())
         };
         // Fills and commits updates until one does not fill.
@@ -902,7 +1038,7 @@ mod tests {
                         pools
                             .games
                             .drain(..)
-                            .map(|g| (*attempt, format!("{:?}", g.events))),
+                            .map(|(_, g)| (*attempt, format!("{:?}", g.events))),
                     );
                     p.cursors = pools.next.clone();
                     (pools.moves, pools.files) = (0, Vec::new());
@@ -911,7 +1047,7 @@ mod tests {
                 fill => return fill,
             }
         };
-        let (mut first, mut attempt, mut seen) = (start(&[]), 1, Vec::new());
+        let (mut first, mut attempt, mut seen) = (start(&[], &even), 1, Vec::new());
         assert!(matches!(
             run(&mut first, &mut attempt, &mut seen),
             Fill::Dry
@@ -937,7 +1073,7 @@ mod tests {
             Fill::Done
         ));
 
-        let (mut again, mut resumed, mut tail) = (start(&cursors), at, Vec::new());
+        let (mut again, mut resumed, mut tail) = (start(&cursors, &even), at, Vec::new());
         assert!(matches!(
             run(&mut again, &mut resumed, &mut tail),
             Fill::Done
@@ -949,6 +1085,30 @@ mod tests {
         assert_eq!(unique.len(), seen.len());
         // The update waiting at `end` is never committed.
         assert_eq!(seen.len(), 8);
+
+        // New weights at the save before a wait drop the partial update's
+        // games drawn with the old ones (here an S1 game, now unweighted): the
+        // run then reads what a resume from that save with them reads.
+        write("run.list", list_text);
+        let only = [(2, 1)];
+        let (mut changed, mut next, mut read) = (start(&[], &[(1, 1), (2, 3)]), 1, Vec::new());
+        assert!(matches!(run(&mut changed, &mut next, &mut read), Fill::Dry));
+        let (saved, at, before) = (changed.0.cursors.clone(), next, read.len());
+        assert!(!changed.1.games.is_empty());
+        changed.0.pools = only.to_vec();
+        changed.1 = fresh(&changed.0);
+        write(
+            "run.list",
+            &format!("{list_text}S2 train-0001.uci 2 4\nend\n"),
+        );
+        let (mut resumed, mut again, mut tail) = (start(&saved, &only), at, Vec::new());
+        for (state, attempt, games) in [
+            (&mut changed, &mut next, &mut read),
+            (&mut resumed, &mut again, &mut tail),
+        ] {
+            assert!(matches!(run(state, attempt, games), Fill::Done));
+        }
+        assert_eq!((&read[before..], next), (&tail[..], again));
         fs::remove_dir_all(&root).unwrap();
     }
 

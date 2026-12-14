@@ -640,7 +640,7 @@ the last sealed cursor before resuming.
 private directory and list for probes. The caller verifies every file first.
 
 ```text
-train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...]
+train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...] [env=<file>]
 ```
 
 Use a positive, finite rate multiplier. Set the physical pass limit to
@@ -665,8 +665,8 @@ Wd / (W1 + ... + WK), exactly and fixed per attempt. A fresh run requires
 it; a resume without it keeps the saved weights. Each save records them;
 the start line shows the requested and saved weights and the status line
 the ones in use. At a plateau (held-out loss flat over about six hourly
-saves, or two flat Elo checks) the lead moves one step deeper at a restart
-from a save (50/20/15/15, then 35/20/20/25, 25/20/25/30, 15/15/30/40 and
+saves, or two flat Elo checks) the lead moves one step deeper at a save
+(50/20/15/15, then 35/20/20/25, 25/20/25/30, 15/15/30/40 and
 so on), keeps some one-visit weight, and holds while four visits do not
 beat one on held-out loss. This follows recurrent networks trained at random depths with recall of
 their input, which then improve with more iterations at test time
@@ -686,7 +686,7 @@ filled; it never skips ahead or repeats a game. Weights and stages follow the
 resume without them keeps the saved weights, the start line shows the
 requested and saved weights and the status line the ones in use. The
 lead starts at `S1:9,S2:1` and, at the same kind of plateau as for
-depths, moves weight to the next harder pool at a restart from a save.
+depths, moves weight to the next harder pool at a save.
 
 **When to finish.** Use every staged training game at most once. The target is about 50% of the points over a few
 hundred games against Stockfish with `UCI_LimitStrength` enabled and
@@ -745,7 +745,7 @@ number of committed lines), a `kept` marker for the first save of a UTC
 day, and these CSVs:
 
 ```text
-loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped
+loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move
 heldout.csv  attempt,stage,source,games,moves,loss_per_move,fast_loss_per_move,score_ms,illegal_mass,illegal_top,fast_illegal_mass,fast_illegal_top
 ```
 
@@ -756,11 +756,16 @@ no illegal columns. Each loss segment starts after the preceding save.
 In `loss.csv`, `stage` and `file` list each file the update read,
 space-separated in first-read order, the stage with its game count
 (`S1:50 S2:6` with `train-0003.uci train-0000.uci`).
-`skipped=1` leaves loss and gradient norm empty. Time feed, passes and
+`pool_loss_per_move` splits the update's loss by pool, by ascending stage
+(`S1:2.1034 S2:2.3511`), from the same per-move losses; saves before it
+have no such column.
+`skipped=1` leaves losses and gradient norm empty. Time feed, passes and
 optimizer separately; the last update row's `save_ms` covers scoring
 through state sync. Each save logs mean milliseconds per attempt for that
 segment, from game feed through the checked update. Use wall time for
-end-to-end rates.
+end-to-end rates. Each update row not sealed in a save at once is also
+appended to `run/loss.live`, which holds only the header after each save
+and at start; the trainer never reads it.
 
 **Decay copy (lead only).** In a new private root, copy the list and the
 latest complete `run/saves/<attempt>/` including `state`, `cursor` and both
@@ -850,13 +855,20 @@ Write `env` privately (root, mode 0600), one `NAME=value` per line:
 - `MULTIPLIER`: approved rate multiplier (1 for the first measurement).
   `PASS_ROOTS` and `UPDATE_MOVES`: approved sizes, fixed on resume.
 - `DEPTHS`: approved depth weights such as `50,20,15,15`, passed as
-  `depths=`; required for a fresh run. To change them, wait for the next
-  save (`saved_unix_ms` in `status` changes), stop as below, edit
-  `DEPTHS` and start again. A stop does not seal a save: work after the
-  last save is lost. The start line logs the old and new weights.
+  `depths=`; required for a fresh run. To change them, edit `DEPTHS`: the
+  service passes `env=` with this file, and the trainer re-reads
+  `DEPTHS=` and `POOLS=` at each save, without a restart. The save records
+  valid new weights and the run draws with them from the next attempt,
+  exactly as a resume from that save would; the save log line shows old and
+  new. An invalid or missing value keeps the old weights and logs one line,
+  but the same invalid value makes the next restart exit 65 and pause, so
+  check the save log line after editing `env`. Write values unquoted. A restart applies them too; the start line logs
+  the old and new weights.
 - `POOLS`: approved pool weights such as `S1:9,S2:1`, passed as `pools=`;
   required for a fresh run and for the first resume from a version 2 or 3
   save. Change them the same way as `DEPTHS`. Prefetch reads it too.
+  Without `env=` (decay copies, drills, probes) weights change only at a
+  restart.
 - `CAP_GB`: reserve on `/data` in whole GiB, at least 10. Download only with that
   much plus 4 GiB free, over 100 GiB free and under 90% used.
 
@@ -869,7 +881,8 @@ Two timers run every ten minutes, even with training stopped. A new save
 also starts an upload at once: saves appear by rename, and
 `calypso-xl-upload.path` watches `run/saves`. The upload timer retries
 failed copies, uploads a save sealed while another upload ran, and
-refreshes `status`. Prefetch
+refreshes `status` and `live/loss.csv` (a copy of `run/loss.live`, so
+per-update loss arrives within about ten minutes). Prefetch
 waits for `env` and `run.list`. Add one approved stage at a time: write
 `run.list.new` with the unchanged old text followed by the stage block,
 then `mv run.list.new run.list`. Keep a private copy for recovery.

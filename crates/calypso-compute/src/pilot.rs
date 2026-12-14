@@ -889,6 +889,10 @@ struct Gradient {
     total: TensorHandle,
 }
 
+// The summed gradient, mean loss per move and gradient norm, and each move's
+// loss in packed order.
+type Accumulation = (Gradient, f64, f32, Vec<f32>);
+
 struct Training {
     layout: Layout,
     offsets: TensorHandle,
@@ -941,7 +945,7 @@ impl Dispatch {
         passes: Vec<Batch>,
         attempt: u32,
         depth: usize,
-    ) -> io::Result<Option<(Gradient, f64, f32)>> {
+    ) -> io::Result<Option<Accumulation>> {
         let count = passes
             .iter()
             .map(|batch| batch.targets.len())
@@ -980,8 +984,8 @@ impl Dispatch {
         };
         // Reporting only: clip still uses the device's FP32 sum of squares.
         let norm = results.pop().expect("one norm total").sqrt();
-        let mean = results.into_iter().map(f64::from).sum::<f64>() / f64::from(roots);
-        return Ok(Some((Gradient { values, total }, mean, norm)));
+        let mean = results.iter().map(|&x| f64::from(x)).sum::<f64>() / f64::from(roots);
+        return Ok(Some((Gradient { values, total }, mean, norm, results)));
     }
 
     fn read_update(
@@ -1009,7 +1013,7 @@ impl Dispatch {
     ) -> io::Result<(Model<Projection>, usize, f64)> {
         let attempt = state.step.strict_add(1);
         let depth = draw(attempt, 0, &PILOT_DEPTHS);
-        let (gradient, mean, _) = self
+        let (gradient, mean, ..) = self
             .read_accumulation(state, &model, vec![batch], attempt, depth)?
             .ok_or(ErrorKind::InvalidData)?;
         drop(model);

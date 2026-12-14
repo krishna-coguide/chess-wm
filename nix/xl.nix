@@ -67,7 +67,8 @@ let
     cd ${root}/run
     [[ -f go ]] || exit 0
     /nix/var/nix/profiles/calypso-train/bin/train xl run ${root}/run.list ${data} \
-      "$MULTIPLIER" "$PASS_ROOTS" "$UPDATE_MOVES" ''${DEPTHS:+"depths=$DEPTHS"} ''${POOLS:+"pools=$POOLS"}
+      "$MULTIPLIER" "$PASS_ROOTS" "$UPDATE_MOVES" ''${DEPTHS:+"depths=$DEPTHS"} ''${POOLS:+"pools=$POOLS"} \
+      env=${root}/env
     if [[ $(awk 'NR == 1 { print $1 }' status) == complete ]]; then rm -f go; fi
   '';
   alert = script "alert" ''
@@ -189,6 +190,8 @@ let
       cat status lag > .status
       copy .status "$remote/status"
     fi
+    # The trainer replaces loss.live at each save; copy a snapshot.
+    if cp loss.live .live 2>/dev/null; then copy .live "$remote/live/loss.csv"; fi
   '';
 
   service = {
