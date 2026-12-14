@@ -268,9 +268,11 @@ fn check_update(d: &mut Dispatch) {
     let mut g = vec![0.0f32; n];
     g[hidden] = 3.0;
     g[tail] = 4.0;
+    // Five BF16 polynomial steps from X = 1 end at 0.698_220_7, emulated
+    // exactly: products of one nonzero BF16 pair are exact in FP32.
     for (step, m, first, second, w, weight) in [
-        (1, 0.03, 0.08, 0.032, -0.031_517_115, -0.001f32),
-        (2, 0.0285, 0.072, 0.0304, -0.063_034_23, -0.001_678_647_7),
+        (1, 0.03, 0.08, 0.032, -0.031_597_864f32, -0.001f32),
+        (2, 0.0285, 0.072, 0.0304, -0.063_195_73, -0.001_678_647_7),
     ] {
         let values = d.upload(g).unwrap();
         let total = d
@@ -280,10 +282,10 @@ fn check_update(d: &mut Dispatch) {
         d.read_update(&mut state, Gradient { values, total }, 1.0, 1.0)
             .unwrap();
         assert_eq!(state.step, step);
-        // Same moment and Adam bounds as update::tests. The polynomial's
-        // 6e-5 impulse tolerance times .002 sqrt(512) is <3e-6 per update.
+        // Same moment and Adam bounds as update::tests. The Muon rate and
+        // its square root add at most a few FP32 ulps to the emulated weight.
         let eps = 4.0 * f32::EPSILON;
-        let tolerance = if step == 1 { 3e-6 } else { 6e-6 };
+        let tolerance = 2.0 * eps * w.abs();
         for (tensor, i, x, tx, y, ty) in [
             (
                 &state.master,
