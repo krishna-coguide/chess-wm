@@ -14,7 +14,7 @@ use block::{Board, Feed, History, SavedRead, Scores};
 use checkpoint::Checkpoint;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
-use dispatch::{Dispatch, Projection, arg, grid, input, threads};
+use dispatch::{Dispatch, Projection, Then, arg, grid, input, threads};
 use game::MOVE_COUNT;
 use game_records::{Record, read_game};
 use model::{Block, Layout, Model, Size, layout};
@@ -354,8 +354,9 @@ impl Dispatch {
                         (y, Scores::Saved(a), Some(next))
                     }
                 };
-                let update = d.project(&joined, &weights.read.o, rows)?;
-                let middle = d.skip(x, &update)?;
+                let middle = d.empty::<u16>(x.shape()[0])?;
+                let o = [(&weights.read.o, Then::Skip(x, &middle))];
+                d.project_shared(&joined, &o, rows, None)?;
                 let (out, ff_inv, z) =
                     d.feed_forward(&middle, &weights.gain, &weights.up, &weights.down, rows)?;
                 let read = SavedRead {
