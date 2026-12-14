@@ -1,6 +1,7 @@
 { lib, pkgs, ... }:
 let
   root = "/var/lib/calypso-xl";
+  data = "/data/calypso-xl/data";
   attempts = "saves/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]";
   script =
     name: text:
@@ -18,9 +19,10 @@ let
   # Only a sealed cursor can advance the window. Check paths before using
   # run.list as root, including on a tick before the trainer has started.
   window = ''
-    cd ${root}/data
+    install -d -m 0700 ${data} ${data}/heldout
+    cd ${data}
     cursor=
-    saves=(../run/${attempts})
+    saves=(${root}/run/${attempts})
     if [[ -d ''${saves[0]} ]]; then
       cursor=$(cat "''${saves[-1]}/cursor")
       [[ -n $cursor ]] || exit 65
@@ -28,11 +30,11 @@ let
     files=$(awk -v cursor="$cursor" '
       BEGIN { split(cursor, c); past = cursor == "" }
       $1 == "end" { next }
-      $1 == "heldout" && $2 ~ /^S[1-4]$/ && $3 ~ /^[a-z0-9]+$/ {
+      $1 == "heldout" && $2 ~ /^S[1-9][0-9]*$/ && $3 ~ /^[a-z0-9]+$/ {
         print "keep", "heldout/" $2 "-" $3 ".uci", $2 "/validation-" $3 ".uci.zst"
         next
       }
-      $1 !~ /^S[1-4]$/ || $2 !~ /^train-[0-9]{4}\.uci$/ { exit 65 }
+      $1 !~ /^S[1-9][0-9]*$/ || $2 !~ /^train-[0-9]{4}\.uci$/ { exit 65 }
       {
         path = $1 "/" $2
         if ($1 == c[1] && $2 == c[2]) {
@@ -43,7 +45,7 @@ let
         else if (++needed <= 2) print "keep", path, path ".zst"
       }
       END { if (!past) exit 65 }
-    ' ../run.list)
+    ' ${root}/run.list)
   '';
   run = script "run" ''
     ${window}
@@ -57,7 +59,7 @@ let
     done <<< "$files"
     cd ${root}/run
     [[ -f go ]] || exit 0
-    /nix/var/nix/profiles/calypso-train/bin/train xl run ${root}/run.list ${root}/data \
+    /nix/var/nix/profiles/calypso-train/bin/train xl run ${root}/run.list ${data} \
       "$MULTIPLIER" "$PASS_ROOTS" "$UPDATE_MOVES"
     if [[ $(awk 'NR == 1 { print $1 }' status) == complete ]]; then rm -f go; fi
   '';
@@ -75,7 +77,7 @@ let
     }
   '';
   prefetch = script "prefetch" ''
-    [[ -f ../run.list ]] || exit 0
+    [[ -f ${root}/run.list ]] || exit 0
     ${window}
     ${transfer}
     [[ $CAP_GB =~ ^[1-9][0-9]+$ ]] && (( CAP_GB >= 10 )) || exit 1
@@ -187,8 +189,11 @@ let
     UMask = "0077";
     LimitCORE = 0;
   };
-  job = app: {
-    unitConfig.ConditionPathExists = "${root}/env";
+  job = app: unitConfig: {
+    unitConfig = {
+      ConditionPathExists = "${root}/env";
+    }
+    // unitConfig;
     serviceConfig = service // {
       Type = "oneshot";
       EnvironmentFile = "${root}/env";
@@ -208,14 +213,13 @@ in
   ];
   systemd.tmpfiles.rules = [
     "d ${root} 0700 root root"
-    "d ${root}/data 0700 root root"
-    "d ${root}/data/heldout 0700 root root"
     "d ${root}/run 0700 root root"
     "d ${root}/run/saves 0700 root root"
   ];
   systemd.services.calypso-xl = {
     wantedBy = [ "multi-user.target" ];
     unitConfig = {
+      RequiresMountsFor = "/data";
       ConditionPathExists = "${root}/run/go";
       StartLimitIntervalSec = "1d";
       StartLimitBurst = 3;
@@ -235,8 +239,8 @@ in
     Type = "oneshot";
     ExecStart = lib.getExe alert;
   };
-  systemd.services.calypso-xl-prefetch = job prefetch;
-  systemd.services.calypso-xl-upload = job upload;
+  systemd.services.calypso-xl-prefetch = job prefetch { RequiresMountsFor = "/data"; };
+  systemd.services.calypso-xl-upload = job upload { };
   systemd.timers.calypso-xl-prefetch = timer;
   systemd.timers.calypso-xl-upload = timer;
 }

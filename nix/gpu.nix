@@ -16,5 +16,10 @@
     nvidiaSettings = false;
     videoAcceleration = false;
   };
+  fileSystems."/data" = {
+    device = "/dev/disk/by-label/calypso-data";
+    fsType = "ext4";
+    options = [ "nofail" ];
+  };
   environment.systemPackages = [ pkgs.awscli2 ];
 }
