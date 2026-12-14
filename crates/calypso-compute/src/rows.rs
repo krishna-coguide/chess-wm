@@ -472,6 +472,75 @@ pub(crate) fn ff_gelu_backward_scanned(
     );
 }
 
+// `ff_norm` of one board in 16-row chunks, each row summed in `ff_norm`'s
+// order, with one scan of the stored rows for their pack.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_norm_scanned(
+    x: &[u16],
+    gain: &[f32],
+    y: &mut [u16],
+    inv: &mut [f32],
+    bad: &mut [u32],
+    g: &mut [f32],
+    g_bad: &mut [u32],
+    #[comptime] rotated: bool,
+) {
+    let width = gain.len();
+    let unit = ABSOLUTE_POS % REDUCE;
+    let lane = unit % UNITS;
+    let mut slots = Shared::<[f32]>::new_slice(GROUP * UNITS);
+    let mut scales = Shared::<[f32]>::new_slice(TILE);
+    let mut rejected = Shared::<[u32]>::new_slice(TILE);
+    let mut failed = false;
+    for chunk in 0..TILE / GROUP {
+        let mut r = unit / UNITS;
+        while r < GROUP {
+            let start = (CUBE_POS * TILE + chunk * GROUP + r) * width;
+            let mut squares = 0.0f32;
+            for step in 0..width / UNITS {
+                let value = widen(x[start + step * UNITS + lane]);
+                squares += value * value;
+            }
+            slots[r * UNITS + lane] = squares;
+            r += REDUCE / UNITS;
+        }
+        sync_cube();
+        if unit < GROUP {
+            let mut total = 0.0f32;
+            for k in 0..UNITS {
+                total += slots[unit * UNITS + k];
+            }
+            let row = chunk * GROUP + unit;
+            let a = inverse_rms(total, f32::cast_from(width));
+            inv[CUBE_POS * TILE + row] = a;
+            scales[row] = a;
+            rejected[row] = select(invalid(total), 1u32, 0u32);
+            failed = failed || invalid(total) || invalid(a);
+        }
+        sync_cube();
+    }
+    let mut maximum = 0.0f32;
+    let mut failures = 0u32;
+    for step in 0..4 * width / REDUCE {
+        let h = step * REDUCE + unit;
+        let first = h / width * GROUP;
+        let c = h % width;
+        let mut values = Array::<f32>::new(GROUP);
+        for j in 0..GROUP {
+            let row = first + j;
+            let i = (CUBE_POS * TILE + row) * width + c;
+            let value = scaled(widen(x[i]), scales[row], gain[c]);
+            let reject = rejected[row] != 0;
+            failed = keep(value, reject, y, i, values.as_mut_slice(), j) || failed;
+        }
+        let (top, lost) = screen(values.as_mut_slice(), rotated);
+        maximum = maximum.max(top);
+        failures += lost;
+    }
+    report(failed, bad, REDUCE);
+    settle(maximum, failures, g, g_bad, CUBE_POS, REDUCE);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

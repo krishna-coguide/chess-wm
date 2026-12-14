@@ -29,96 +29,6 @@ fn feedforward_on_sm120() {
     });
 }
 
-// Random codes and scales, a different factor pair per board and one board
-// that overflows. The 256x128 tiles reproduce v3 bit for bit, statuses included.
-#[test]
-#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
-fn tiles_on_sm120() {
-    test_support::on_cuda(|client| {
-        assert!(client.properties().hardware.max_shared_memory_size >= TILED_SHARED);
-        let words = |count: usize, stream: u64| -> Vec<u32> {
-            (0..count)
-                .map(|index| {
-                    let mut words = [u64::try_from(index).unwrap(), stream, 0, 0];
-                    philox(&mut words, 33, 44);
-                    u32::try_from(words[0]).unwrap()
-                })
-                .collect()
-        };
-        // E4M3 scales from 0.5 up to 3.75.
-        let scales = |count: usize, stream: u64| -> Vec<u8> {
-            words(count, stream)
-                .into_iter()
-                .map(|word| u8::try_from(0x30 + word % 24).unwrap())
-                .collect()
-        };
-        let boards = 8usize;
-        let m = boards.strict_mul(TILE);
-        let mut factors: Vec<f32> = (0..2 * boards)
-            .map(|i| [0.25, 0.5, 1.0, 0.125][i % 4])
-            .collect();
-        factors[10] = 2.0f32.powi(100);
-        factors[11] = 2.0f32.powi(100);
-        for (depth, n, rows_fast) in [(1024, 2048, true), (2048, 1024, false), (1024, 1024, false)]
-        {
-            let mut trial = Trial::new(client.clone());
-            let left = [
-                trial.upload(words(m * depth / 8, 1)),
-                trial.upload(scales(m * depth / GROUP, 2)),
-            ];
-            let right = [
-                trial.upload(words(n * depth / 8, 3)),
-                trial.upload(scales(n * depth / GROUP, 4)),
-            ];
-            let pair = trial.upload(factors.clone());
-            let cells = m.strict_mul(n);
-            let [control, tiled] = [(); 2].map(|()| {
-                (
-                    trial.upload(vec![f32::NAN; cells]),
-                    trial.upload(vec![u32::MAX; cells / 1024]),
-                )
-            });
-            trial.wait();
-            ff_product::launch(
-                &client,
-                grid(cells / 4096),
-                CubeDim::new_1d(128),
-                arg(&left[0]),
-                arg(&left[1]),
-                arg(&right[0]),
-                arg(&right[1]),
-                arg(&pair),
-                arg(&control.0),
-                arg(&control.1),
-                depth,
-                n,
-                0,
-            );
-            ff_tiled::launch(
-                &client,
-                grid(cells / 32_768),
-                CubeDim::new_1d(256),
-                arg(&left[0]),
-                arg(&left[1]),
-                arg(&right[0]),
-                arg(&right[1]),
-                arg(&pair),
-                arg(&tiled.0),
-                arg(&tiled.1),
-                depth,
-                n,
-                rows_fast,
-            );
-            let expected = trial.read::<f32>(&control.0);
-            check_exact("tiles", &trial.read::<f32>(&tiled.0), &expected);
-            let status = trial.read::<u32>(&control.1);
-            assert!(status.iter().any(|&count| count > 0) && !status.contains(&u32::MAX));
-            assert_eq!(trial.read::<u32>(&tiled.1), status);
-            println!("K={depth}, N={n}, rows_fast={rows_fast}: tiles match v3");
-        }
-    });
-}
-
 // Each fused epilogue against ff_tiled and the kernels it replaces: outputs,
 // product statuses and scans bit for bit, consumer failures in total.
 #[test]
@@ -406,22 +316,26 @@ fn fused_tiles_on_sm120() {
     });
 }
 
-// Producers that scan what they store must match `ff_scan` of their output.
+// Producers that scan what they store must match their plain kernels and
+// `ff_scan` of their output.
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn producer_scans_on_sm120() {
-    use crate::rows::{ff_cast_scanned, ff_gelu_backward_scanned, ff_gelu_scanned};
+    use crate::rows::{
+        ff_cast_scanned, ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm_scanned,
+    };
     test_support::on_cuda(|client| {
         const BOARDS: usize = 3;
         const WIDTH: usize = 256;
         let n = BOARDS * TILE * WIDTH;
         let values = |stream| {
             let mut v: Vec<f32> = random(n, stream).iter().map(|x| x * 0.37).collect();
-            // A NaN, an infinity and a BF16 overflow in board 1; board 2 is huge.
+            // A NaN, an infinity and a BF16 overflow in board 1. Board 2 nears
+            // the BF16 maximum, so its rotated groups overflow.
             v[TILE * WIDTH + 5] = f32::NAN;
             v[TILE * WIDTH + 17 * WIDTH + 9] = f32::INFINITY;
             v[TILE * WIDTH + 40 * WIDTH + 200] = f32::MAX;
-            v[2 * TILE * WIDTH..].iter_mut().for_each(|x| *x *= 1e36);
+            v[2 * TILE * WIDTH..].iter_mut().for_each(|x| *x *= 5e37);
             v
         };
         let mut trial = Trial::new(client.clone());
@@ -506,7 +420,57 @@ fn producer_scans_on_sm120() {
             arg(&back[2].0),
             arg(&back[2].1),
         );
+        let rows = BOARDS * TILE;
+        let source = trial.upload(bits(values(5)));
+        let gain = trial.upload(random(WIDTH, 6));
+        let [n0, n1, n2] = [(); 3].map(|()| trial.upload(half()));
+        let [i0, i1, i2] = [(); 3].map(|()| trial.upload(vec![f32::NAN; rows]));
+        let bn0 = trial.upload(vec![0u32; rows]);
+        let [bn1, bn2] = [(); 2].map(|()| trial.upload(vec![0u32; BOARDS]));
+        let norms = [scan(&mut trial), scan(&mut trial)];
         trial.wait();
+        ff_norm::launch(
+            &client,
+            grid(rows),
+            units,
+            arg(&source),
+            arg(&gain),
+            arg(&n0),
+            arg(&i0),
+            arg(&bn0),
+        );
+        for ((out, inv, flags), (outer, bad), rotated) in [
+            ((&n1, &i1, &bn1), &norms[0], false),
+            ((&n2, &i2, &bn2), &norms[1], true),
+        ] {
+            ff_norm_scanned::launch(
+                &client,
+                grid(BOARDS),
+                reduce,
+                arg(&source),
+                arg(&gain),
+                arg(out),
+                arg(inv),
+                arg(flags),
+                arg(outer),
+                arg(bad),
+                rotated,
+            );
+        }
+        trial.wait();
+        let old = trial
+            .read::<f32>(&i0)
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>();
+        for inv in [&i1, &i2] {
+            let new = trial
+                .read::<f32>(inv)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>();
+            assert_eq!(new, old, "inverse RMS");
+        }
         let checks = [
             (&c1, false, &cast[0]),
             (&c1, true, &cast[1]),
@@ -514,6 +478,8 @@ fn producer_scans_on_sm120() {
             (&a1, true, &back[0]),
             (&d1, false, &back[1]),
             (&d1, true, &back[2]),
+            (&n1, false, &norms[0]),
+            (&n2, true, &norms[1]),
         ];
         let expected = checks.map(|(source, rotated, _)| {
             let outer = trial.upload(vec![f32::NAN; BOARDS]);
@@ -535,11 +501,13 @@ fn producer_scans_on_sm120() {
             (&g1, &g0, &bg1, &bg0),
             (&a1, &a0, &bb1, &bb0),
             (&d1, &d0, &bb1, &bb0),
+            (&n1, &n0, &bn1, &bn0),
+            (&n2, &n0, &bn2, &bn0),
         ] {
             assert_eq!(trial.read::<u16>(stored), trial.read::<u16>(reference));
             let old = trial.read::<u32>(old_flags);
             let old = old
-                .chunks(TILE * WIDTH / UNITS)
+                .chunks(old.len() / BOARDS)
                 .map(|b| b.iter().any(|&c| c != 0));
             let new = trial.read::<u32>(flags).into_iter().map(|c| c != 0);
             assert!(old.eq(new), "failure flags");
@@ -560,6 +528,97 @@ fn producer_scans_on_sm120() {
                 trial.read::<u32>(want_bad),
                 "failures {index}"
             );
+        }
+        assert!(trial.read::<u32>(&cast[1].1)[2] > 0, "rotated overflow");
+    });
+}
+
+// Random codes and scales, a different factor pair per board and one board
+// that overflows. The 256x128 tiles reproduce v3 bit for bit, statuses included.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn tiles_on_sm120() {
+    test_support::on_cuda(|client| {
+        assert!(client.properties().hardware.max_shared_memory_size >= TILED_SHARED);
+        let words = |count: usize, stream: u64| -> Vec<u32> {
+            (0..count)
+                .map(|index| {
+                    let mut words = [u64::try_from(index).unwrap(), stream, 0, 0];
+                    philox(&mut words, 33, 44);
+                    u32::try_from(words[0]).unwrap()
+                })
+                .collect()
+        };
+        // E4M3 scales from 0.5 up to 3.75.
+        let scales = |count: usize, stream: u64| -> Vec<u8> {
+            words(count, stream)
+                .into_iter()
+                .map(|word| u8::try_from(0x30 + word % 24).unwrap())
+                .collect()
+        };
+        let boards = 8usize;
+        let m = boards.strict_mul(TILE);
+        let mut factors: Vec<f32> = (0..2 * boards)
+            .map(|i| [0.25, 0.5, 1.0, 0.125][i % 4])
+            .collect();
+        factors[10] = 2.0f32.powi(100);
+        factors[11] = 2.0f32.powi(100);
+        for (depth, n, rows_fast) in [(1024, 2048, true), (2048, 1024, false), (1024, 1024, false)]
+        {
+            let mut trial = Trial::new(client.clone());
+            let left = [
+                trial.upload(words(m * depth / 8, 1)),
+                trial.upload(scales(m * depth / GROUP, 2)),
+            ];
+            let right = [
+                trial.upload(words(n * depth / 8, 3)),
+                trial.upload(scales(n * depth / GROUP, 4)),
+            ];
+            let pair = trial.upload(factors.clone());
+            let cells = m.strict_mul(n);
+            let [control, tiled] = [(); 2].map(|()| {
+                (
+                    trial.upload(vec![f32::NAN; cells]),
+                    trial.upload(vec![u32::MAX; cells / 1024]),
+                )
+            });
+            trial.wait();
+            ff_product::launch(
+                &client,
+                grid(cells / 4096),
+                CubeDim::new_1d(128),
+                arg(&left[0]),
+                arg(&left[1]),
+                arg(&right[0]),
+                arg(&right[1]),
+                arg(&pair),
+                arg(&control.0),
+                arg(&control.1),
+                depth,
+                n,
+                0,
+            );
+            ff_tiled::launch(
+                &client,
+                grid(cells / 32_768),
+                CubeDim::new_1d(256),
+                arg(&left[0]),
+                arg(&left[1]),
+                arg(&right[0]),
+                arg(&right[1]),
+                arg(&pair),
+                arg(&tiled.0),
+                arg(&tiled.1),
+                depth,
+                n,
+                rows_fast,
+            );
+            let expected = trial.read::<f32>(&control.0);
+            check_exact("tiles", &trial.read::<f32>(&tiled.0), &expected);
+            let status = trial.read::<u32>(&control.1);
+            assert!(status.iter().any(|&count| count > 0) && !status.contains(&u32::MAX));
+            assert_eq!(trial.read::<u32>(&tiled.1), status);
+            println!("K={depth}, N={n}, rows_fast={rows_fast}: tiles match v3");
         }
     });
 }
