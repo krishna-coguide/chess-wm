@@ -7,7 +7,11 @@ mod rows;
 mod wide;
 
 #[cfg(feature = "cuda")]
+mod maps;
+#[cfg(feature = "cuda")]
 mod pilot;
+#[cfg(feature = "cuda")]
+mod policy;
 
 #[cfg(test)]
 mod test_support;
