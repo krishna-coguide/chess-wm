@@ -426,6 +426,13 @@ pub(crate) enum Then<'a> {
     ),
 }
 
+impl Then<'_> {
+    // Whether the FP32 product is a result.
+    fn keeps(self) -> bool {
+        return matches!(self, Then::Keep | Then::Gelu(..));
+    }
+}
+
 // Keep both orientations of each eligible matrix until the next update.
 pub(crate) struct Projection {
     i: usize,
@@ -694,68 +701,8 @@ impl Dispatch {
             ]
             .map(arg);
             let fast = depth < 2048;
-            if let Then::Keep = then {
-                ff_tiled::launch(
-                    &self.client,
-                    tiles,
-                    units,
-                    a,
-                    sa,
-                    b,
-                    sb,
-                    pair,
-                    arg(out),
-                    arg(&invalid),
-                    depth,
-                    n,
-                    fast,
-                );
-                return Ok(());
-            }
-            let flags = self.bad(len / 1024)?;
-            let scans = match then {
-                Then::Gelu(_, scan) => std::slice::from_ref(scan),
-                Then::Reverse(.., scans) => scans.as_slice(),
-                _ => &[],
-            };
-            let parts = (scans.len() * boards * (n / GROUP)).max(1);
-            let (maxima, failures) = (self.empty::<f32>(parts)?, self.empty::<u32>(parts)?);
             match then {
-                Then::Keep => unreachable!(),
-                Then::Cast(bf16) => ff_tiled_cast::launch(
-                    &self.client,
-                    tiles,
-                    units,
-                    a,
-                    sa,
-                    b,
-                    sb,
-                    pair,
-                    arg(bf16),
-                    arg(&invalid),
-                    arg(&flags),
-                    depth,
-                    n,
-                    fast,
-                ),
-                Then::Skip(x, bf16) => ff_tiled_skip::launch(
-                    &self.client,
-                    tiles,
-                    units,
-                    a,
-                    sa,
-                    b,
-                    sb,
-                    pair,
-                    arg(x),
-                    arg(bf16),
-                    arg(&invalid),
-                    arg(&flags),
-                    depth,
-                    n,
-                    fast,
-                ),
-                Then::Gelu(activation, _) => ff_tiled_gelu::launch(
+                Then::Keep => ff_tiled::launch(
                     &self.client,
                     tiles,
                     units,
@@ -765,48 +712,99 @@ impl Dispatch {
                     sb,
                     pair,
                     arg(out),
-                    arg(activation),
                     arg(&invalid),
-                    arg(&flags),
-                    arg(&maxima),
-                    arg(&failures),
                     depth,
                     n,
                     fast,
                 ),
-                Then::Reverse(z, activation, dz, _) => ff_tiled_reverse::launch(
-                    &self.client,
-                    tiles,
-                    units,
-                    a,
-                    sa,
-                    b,
-                    sb,
-                    pair,
-                    arg(z),
-                    arg(activation),
-                    arg(dz),
-                    arg(&invalid),
-                    arg(&flags),
-                    arg(&maxima),
-                    arg(&failures),
-                    depth,
-                    n,
-                    fast,
-                ),
-            }
-            for (section, (outer, bad)) in scans.iter().enumerate() {
-                ff_settle::launch(
-                    &self.client,
-                    grid(boards)?,
-                    CubeDim::new_1d(threads(n / GROUP)),
-                    arg(&maxima),
-                    arg(&failures),
-                    arg(outer),
-                    arg(bad),
-                    section,
-                    n / GROUP,
-                );
+                Then::Cast(bf16) => {
+                    let flags = self.bad(len / 1024)?;
+                    ff_tiled_cast::launch(
+                        &self.client,
+                        tiles,
+                        units,
+                        a,
+                        sa,
+                        b,
+                        sb,
+                        pair,
+                        arg(bf16),
+                        arg(&invalid),
+                        arg(&flags),
+                        depth,
+                        n,
+                        fast,
+                    );
+                }
+                Then::Skip(x, bf16) => {
+                    let flags = self.bad(len / 1024)?;
+                    ff_tiled_skip::launch(
+                        &self.client,
+                        tiles,
+                        units,
+                        a,
+                        sa,
+                        b,
+                        sb,
+                        pair,
+                        arg(x),
+                        arg(bf16),
+                        arg(&invalid),
+                        arg(&flags),
+                        depth,
+                        n,
+                        fast,
+                    );
+                }
+                Then::Gelu(activation, scan) => {
+                    let flags = self.bad(len / 1024)?;
+                    let (maxima, failures) = self.partials(1, boards, n)?;
+                    ff_tiled_gelu::launch(
+                        &self.client,
+                        tiles,
+                        units,
+                        a,
+                        sa,
+                        b,
+                        sb,
+                        pair,
+                        arg(out),
+                        arg(activation),
+                        arg(&invalid),
+                        arg(&flags),
+                        arg(&maxima),
+                        arg(&failures),
+                        depth,
+                        n,
+                        fast,
+                    );
+                    self.settle(&maxima, &failures, std::slice::from_ref(scan), n)?;
+                }
+                Then::Reverse(z, activation, dz, scans) => {
+                    let flags = self.bad(len / 1024)?;
+                    let (maxima, failures) = self.partials(3, boards, n)?;
+                    ff_tiled_reverse::launch(
+                        &self.client,
+                        tiles,
+                        units,
+                        a,
+                        sa,
+                        b,
+                        sb,
+                        pair,
+                        arg(z),
+                        arg(activation),
+                        arg(dz),
+                        arg(&invalid),
+                        arg(&flags),
+                        arg(&maxima),
+                        arg(&failures),
+                        depth,
+                        n,
+                        fast,
+                    );
+                    self.settle(&maxima, &failures, scans, n)?;
+                }
             }
             return Ok(());
         }
@@ -826,6 +824,40 @@ impl Dispatch {
             rows,
         );
         return self.then(out, then);
+    }
+
+    // Per-board partial maxima and failures of the tiled producers' scans.
+    fn partials(
+        &mut self,
+        sections: usize,
+        boards: usize,
+        n: usize,
+    ) -> io::Result<(TensorHandle, TensorHandle)> {
+        let parts = sections.strict_mul(boards).strict_mul(n / GROUP);
+        return Ok((self.empty::<f32>(parts)?, self.empty::<u32>(parts)?));
+    }
+
+    fn settle(
+        &mut self,
+        maxima: &TensorHandle,
+        failures: &TensorHandle,
+        scans: &[Scan],
+        n: usize,
+    ) -> io::Result<()> {
+        for (section, (outer, bad)) in scans.iter().enumerate() {
+            ff_settle::launch(
+                &self.client,
+                grid(outer.shape()[0])?,
+                CubeDim::new_1d(threads(n / GROUP)),
+                arg(maxima),
+                arg(failures),
+                arg(outer),
+                arg(bad),
+                section,
+                n / GROUP,
+            );
+        }
+        return Ok(());
     }
 
     // The separate kernel for what becomes of an FP32 product.
@@ -936,6 +968,7 @@ impl Dispatch {
     }
 
     // Products of one X pack its rows once, from its producer's scan if given.
+    // Returns the FP32 products that are kept.
     pub(crate) fn project_shared(
         &mut self,
         x: &TensorHandle,
@@ -958,7 +991,9 @@ impl Dispatch {
                 self.wide(w, x, &w.weight, &out, false, false)?;
                 self.then(&out, then)?;
             }
-            result.push(out);
+            if then.keeps() {
+                result.push(out);
+            }
         }
         return Ok(result);
     }
@@ -977,7 +1012,7 @@ impl Dispatch {
         return Ok(only);
     }
 
-    // Products of one X pack its rotated rows for dW once. Returns each dX.
+    // Products of one X pack its rotated rows for dW once. Returns each kept dX.
     // X and each G may bring their producers' scans: rotated for X, plain
     // and rotated for G.
     pub(crate) fn shared_backward(
@@ -995,7 +1030,7 @@ impl Dispatch {
             w.check(x, rows)?;
             let draw = self.draw(w, g, dw, rows, step, visit)?;
             let [plain, turned] = scans.cloned().map_or([None, None], |s| s.map(Some));
-            result.push(self.input_backward(w, g, rows, draw.as_ref(), plain, then)?);
+            result.extend(self.input_backward(w, g, rows, draw.as_ref(), plain, then)?);
             let rotation = (&mut rotated, turned, x_scan.take());
             self.weight_backward(x, w, g, dw, draw.as_ref(), rotation)?;
         }
@@ -1022,6 +1057,7 @@ impl Dispatch {
             let g = self.cast(incoming)?;
             let draw = self.draw(w, &g, dw, rows, step, visit)?;
             let da = self.input_backward(w, &g, rows, draw.as_ref(), None, Then::Keep)?;
+            let da = da.ok_or(ErrorKind::InvalidData)?;
             let bad = self.bad(n / UNITS)?;
             ff_gelu_backward::launch(
                 &self.client,
@@ -1080,7 +1116,7 @@ impl Dispatch {
         draw: Option<&TensorHandle>,
         scan: Option<Scan>,
         then: Then,
-    ) -> io::Result<TensorHandle> {
+    ) -> io::Result<Option<TensorHandle>> {
         let dx = self.empty::<f32>(rows.strict_mul(w.i))?;
         if let (Some((_, scale, [_, transpose])), Some(draw)) = (&w.native, draw) {
             let (sg, pg) = self.pack_rows(g, rows / 64, false, Some(draw), scan)?;
@@ -1089,7 +1125,7 @@ impl Dispatch {
             self.wide(w, g, &w.weight, &dx, true, false)?;
             self.then(&dx, then)?;
         }
-        return Ok(dx);
+        return Ok(then.keeps().then_some(dx));
     }
 
     // `rotation` holds the shared rotated X pack and the producers' rotated
