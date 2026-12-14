@@ -51,15 +51,11 @@ fn coefficient(p: f32, target: bool, roots: f32) -> f32 {
 
 // The same rounded operand feeds every channel of both products.
 #[cube(launch, no_contraction)]
-pub(crate) fn error(targets: &[u32], p: &[f32], g: &mut [u16], bad: &mut [u32]) {
+pub(crate) fn error(targets: &[u32], p: &[f32], g: &mut [u16], bad: &mut [u32], roots: u32) {
     let i = ABSOLUTE_POS;
     if i < bad.len() {
         let target = usize::cast_from(targets[i / MOVE_COUNT]);
-        let value = coefficient(
-            p[i],
-            i % MOVE_COUNT == target,
-            f32::cast_from(targets.len()),
-        );
+        let value = coefficient(p[i], i % MOVE_COUNT == target, f32::cast_from(roots));
         let bits = narrow(value);
         g[i] = bits;
         bad[i] = select(invalid(widen(bits)), 1u32, 0u32);
@@ -118,7 +114,8 @@ mod tests {
         );
 
         let (settings, device, target) = setup(64);
-        let kernel = error::Error::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
+        let kernel =
+            error::Error::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, ());
         compile(
             define_kernel(&kernel).unwrap(),
             &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
