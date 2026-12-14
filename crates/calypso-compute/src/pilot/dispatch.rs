@@ -6,8 +6,9 @@ use crate::expansion::{
     ff_tiled_skip, ff_totals, ff_weights,
 };
 use crate::rows::{
-    ff_add, ff_cast, ff_cast_scanned, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward,
-    ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm, ff_norm_backward, ff_norm_scanned, ff_skip,
+    ff_add, ff_cast, ff_cast_scanned, ff_gain, ff_gain_narrow, ff_gain_total, ff_gelu,
+    ff_gelu_backward, ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm, ff_norm_backward,
+    ff_norm_backward_narrow, ff_norm_scanned, ff_skip,
 };
 use crate::wide::ff_wide_staged;
 use cubecl::bytes::Bytes;
@@ -1312,8 +1313,17 @@ impl Dispatch {
         if !(1..=3).contains(&terms) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        for &part in dy.iter().chain(&direct) {
-            input::<f32>(part, n)?;
+        // The input gradients are all FP32 or all BF16.
+        let narrow = dy[0].dtype == u16::cube_type();
+        for &part in dy {
+            if narrow {
+                input::<u16>(part, n)?;
+            } else {
+                input::<f32>(part, n)?;
+            }
+        }
+        if let Some(direct) = direct {
+            input::<f32>(direct, n)?;
         }
         if let Some(g) = g {
             input::<u16>(g, n)?;
@@ -1323,7 +1333,12 @@ impl Dispatch {
         let dx = self.empty::<f32>(n)?;
         let units = CubeDim::new_1d(threads(UNITS));
         let bad = self.bad(rows)?;
-        ff_norm_backward::launch(
+        let launch = if narrow {
+            ff_norm_backward_narrow::launch
+        } else {
+            ff_norm_backward::launch
+        };
+        launch(
             &self.client,
             grid(rows)?,
             units,
@@ -1333,7 +1348,7 @@ impl Dispatch {
             arg(parts[0]),
             arg(parts[1]),
             arg(parts[2]),
-            arg(direct.unwrap_or(parts[0])),
+            arg(direct.unwrap_or(inv)),
             arg(&dx),
             arg(g.unwrap_or(x)),
             arg(&bad),
@@ -1344,7 +1359,12 @@ impl Dispatch {
         if let Some(dgain) = dgain {
             self.write(dgain);
             let partials = self.empty::<f32>(UNITS.strict_mul(width))?;
-            ff_gain::launch(
+            let launch = if narrow {
+                ff_gain_narrow::launch
+            } else {
+                ff_gain::launch
+            };
+            launch(
                 &self.client,
                 grid(width)?,
                 units,
