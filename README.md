@@ -8,7 +8,7 @@ There is no trained player. The `chess-wm` binary only starts, logs and stops.
 ```text
  crates/chess-wm/     the composition root (main.rs -> lib.rs::run)
  crates/game/         checked replay, decision inputs and legal move selection
- crates/game-records/ private monthly selection and whole-game replay
+ crates/game-records/ private fishtest conversion and whole-game replay
  crates/calypso-compute/
                       CubeCL kernels and opt-in Pilot scoring
  libs/                every direct dependency, a git submodule at a release tag
@@ -45,49 +45,40 @@ nix build              # the package, built with stable Rust
 ## Private game records
 
 Get separate lead approval before obtaining or processing real data. Use one
-intact recent Lichess rated standard monthly export (2025 onward). Keep
-source, work, reports and records private outside Git. Moves can identify
-players. Match accounts only in memory for this run. No unprotected swap,
-tracing, raw diagnostic capture or competing writers.
+[Stockfish fishtest PGN](https://huggingface.co/datasets/official-stockfish/fishtest_pgns)
+(dataset card: LGPL-3.0, revision `a11434f5ccdc5b7ad9ce4266b5cf6aa1dc4e29d0`).
+Record its path and compressed SHA-256 (`lfs.oid` from the tree API at that
+revision) in a private manifest. Use standard chess only: check the matching
+test `.json` at that revision and exclude `args.book` containing `FRC` or
+`960` (case insensitive). Keep source, work, reports and records private
+outside Git. No unprotected swap, tracing, raw diagnostics or competing writers.
 
-- Ordinary `Rated Blitz game`, standard start, `180+2`, `Normal` finish.
-  Both pregame ratings 2400–4000, distinct named seats (case ignored),
-  no unknowns, BOT title, tournament or setup. Titles and rating changes cannot qualify
-  a seat. Only the [ordered export subset](crates/game-records/src/archive.rs):
-  headers, blank line, one movetext line, blank line, all LF terminated.
-- Require matching UTC dates and valid time, 2–599 plies (possible
-  source cutoff at 600), exact legal SAN throughout and matching results
-  consistent with `game::ending`. Resignation or agreement can end live play.
-  Each seat's first displayed clock must be 180 seconds, then 2 through its
-  previous reading plus 2, even on a live last ply. Only a forced final ply
-  uses 0 through previous instead. Compression and rounding can show +3;
-  we reject it. A low final clock on a source draw at 100 reversible plies
-  can also fail: local automatic draw at 150, not 100 (mate first).
-- Count and skip whole bad games, never salvage prefixes. Count matching
-  copies once by case-sensitive Site key. Broken framing or a candidate key
-  conflicting with another candidate or a recognized rejected claim aborts.
-- Each seat needs ≥20 distinct such games across ≥7 UTC start days in days
-  1–14, either color. Freeze that evidence regardless of archive order. Only
-  later games passing both seats supply targets: days 15–24 train, 25–26
-  validation, 27–end test. For identical complete moves regardless of result,
-  keep all distinct games in the earliest eligible set only. Sort by move line.
+- The [reader](crates/game-records/src/archive.rs) expects LF-terminated tag
+  lines, a blank line, then movetext through a result token (including `*`)
+  and a blank line or EOF. Missing frames or broken framing abort the run.
+- Count and skip whole games for a variant other than Standard or normal,
+  invalid start, failed move replay or length outside 2–599 plies. Append
+  `0 1` to four-field FENs. Omit the standard initial FEN. Ignore comments,
+  check suffixes and results; keep adjudicated and unfinished games that
+  replay. Drop duplicate lines within this file. Order by FNV-1a 64 of the
+  line without LF, breaking ties by line.
+- Split by supplied start or, without FEN, the position after ten plies
+  (final position if shorter). Hash the first four canonical FEN fields,
+  writing `-` for en passant unless a legal capture exists. Take the high
+  64 bits of the FNV-1a 64 hash times 100: 0 validation, 1 test, otherwise
+  train (98/1/1 target shares, not quotas). Never train on test. Equal keys
+  stay together, but other positions can overlap. See [source limits](docs/calypso/learning.md#sources-and-limits).
 
-Yield is unknown. Active players and normal finishes are favored. No proof of
-official non-provisional status or unaided human play. Don't pool months or assume unseen
-players, positions or families. See [source limits](docs/calypso/learning.md#sources-and-limits).
-
-**Prepare one month (rules v1).** Build from the worktree with
+**Prepare one file.** Build from the worktree with
 `nix develop -c cargo build --locked --release -p game-records --example records`.
-Record the exact code revision privately. Check for Bash, GNU grep, cmp and
-coreutils supporting the `mv` options below, and zstd with `--no-pass-through`;
-don't assume the dev shell supplies them all. Budget 24 GiB available RAM
-including decoder (not a guarantee) and ≥5 GiB extra disk above safety margins
-after input. Limits: 64 KiB each for headers with separator and movetext line
-including LF, 134,217,728 rejected keys, 1,048,576 candidates before deduplication.
+Record the exact code revision privately. Check for Bash, GNU grep, cmp,
+gzip and coreutils supporting the `mv` options below. Allow space for all
+outputs and memory for all retained lines: at most 4,194,304 games before
+deduplication, with a 256 KiB input frame budget.
 
-In a private directory on one filesystem with immutable `source.zst` and no
+In a private directory on one filesystem with immutable `source.pgn.gz` and no
 `ready`, supply trusted variables: `tool` absolute path to `target/release/examples/records`,
-`month` as YYYY-MM and `digest` the published lowercase SHA-256 for that month.
+`path` the manifest path and `digest` the published lowercase SHA-256.
 Use standalone noninteractive Bash with no inherited traps, never sourced or
 conditional (`if`, `&&`, `||` can disable error handling). Check exit status.
 
@@ -98,15 +89,15 @@ set -euo pipefail
 umask 077
 ulimit -c 0
 [[ $digest =~ ^[0-9a-f]{64}$ ]]
-printf '%s  source.zst\n' "$digest" | sha256sum --check --strict --status
+printf '%s  source.pgn.gz\n' "$digest" | sha256sum --check --strict --status
 stage=$(mktemp -d ./pending.XXXXXXXX)
 (
   cd "$stage"
-  zstd -dc --no-pass-through < ../source.zst | "$tool" prepare "$month" > report
+  gzip -dc < ../source.pgn.gz | "$tool" prepare pgn > report
   head -n 3 report > expected
   "$tool" check | cmp -s expected -
   cat report
-  printf 'v1 %s %s\n' "$month" "$digest" > source
+  printf 'a11434f5ccdc5b7ad9ce4266b5cf6aa1dc4e29d0 %s %s\n' "$path" "$digest" > source
   sha256sum source report train.uci validation.uci test.uci > hashes
   sha256sum source report train.uci validation.uci test.uci | cmp -s hashes -
   ok=$(grep -c ' ok$' expected)
@@ -116,11 +107,10 @@ stage=$(mktemp -d ./pending.XXXXXXXX)
 mv -T --no-copy --update=none-fail "$stage" ready
 ```
 
-`prepare` streams decompressed input into `read_write_month`; `check` calls
+`prepare` streams decompressed input into `read_write_games`; `check` calls
 `read_sets` to replay; `cmp` compares counts. Each set reports
 filename, games, decisions and status. Check the arithmetic: frames equal
-all first rejections plus duplicates, early and the three later counts;
-`later_both` equals omitted plus all saved games. Empty sets report `shortfall`
+skips plus duplicates plus saved games. Empty sets report `shortfall`
 even with successful tool exit. Never relax selection. On any failure (including
 producer, limits, storage, interruption or shortfall), reject the run. Never
 use pending files; retry from verified input in fresh space. No crash durability
@@ -138,7 +128,7 @@ set -euo pipefail
 umask 077
 ulimit -c 0
 cmp -s hashes "$trusted"
-printf 'v1 %s %s\n' "$month" "$digest" | cmp -s source -
+printf 'a11434f5ccdc5b7ad9ce4266b5cf6aa1dc4e29d0 %s %s\n' "$path" "$digest" | cmp -s source -
 sha256sum source report train.uci validation.uci test.uci | cmp -s hashes -
 expected=$(mktemp ../expected.XXXXXXXX)
 head -n 3 report > "$expected"

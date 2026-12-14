@@ -9,12 +9,8 @@ fn main() -> ExitCode {
         (Some(command), None, None) if command == "check" => {
             game_records::read_sets(Path::new("."), &mut io::stdout().lock())
         }
-        (Some(command), Some(ref month), None)
-            if command == "prepare"
-                && let Some(month) = month.to_str() =>
-        {
-            game_records::read_write_month(
-                month,
+        (Some(command), Some(form), None) if command == "prepare" && form == "pgn" => {
+            game_records::read_write_games(
                 &mut io::stdin().lock(),
                 Path::new("."),
                 &mut io::stdout().lock(),

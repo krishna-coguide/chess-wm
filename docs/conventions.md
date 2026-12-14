@@ -195,10 +195,11 @@ re-points its row.
 | Bounded job dispatcher, periodic task, shutdown and join | §15.2 examples |
 | Data flow between tasks | §15.6 |
 | Library crate | `crates/game/src/lib.rs::Game` and `play` (§17) |
-| Canonical FEN start | `crates/game/src/lib.rs::from_fen` and `crates/game-records/src/lib.rs::read_game`. `libs/owlchess/chess/src/board.rs::{Board::from_fen,Display for Board}` (parse and display); `crates/game-records/src/archive.rs::{evaluation,resolve}` (split once and compare rendered text). |
+| Canonical FEN start | `crates/game/src/lib.rs::from_fen` and `crates/game-records/src/lib.rs::read_game`. `libs/owlchess/chess/src/board.rs::{Board::from_fen,Display for Board}` (parse and display); `crates/game-records/src/archive.rs::{start,resolve}` (split once and compare rendered text). |
 | Bounded byte lines and checked set report | `crates/game-records/src/lib.rs::{read_line,read_game,read_sets,write_totals}` (§17). `std::io::{Read::take,BufRead::read_until,BufReader,Write::flush}`, `std::fs::File::open`, `std::path::Path::join`. |
-| Checked staged files | `crates/game-records/src/lib.rs::read_write_month` (§17). `std::fs::File::{create_new,sync_all}`, `std::io::{BufWriter,Write::flush}` before sync. |
-| Bounded in-memory join | `crates/game-records/src/archive.rs::{read_frame,read_month}`. `Vec::{try_reserve,dedup_by,extract_if}`, `slice::{sort_unstable,sort_unstable_by_key,binary_search,array_windows}`, `std::collections::HashMap::{try_reserve,entry}`. |
+| Checked staged files | `crates/game-records/src/lib.rs::read_write_games` (§17). `std::fs::File::{create_new,sync_all}`, `std::io::{BufWriter,Write::flush}` before sync. Test only: `lib.rs::tests::fen_totals` uses `std::env::temp_dir`, `std::process::id`, `std::fs::{create_dir,remove_dir_all}`. |
+| Bounded in-memory join | `crates/game-records/src/archive.rs::{read_frame,read_games}`. `Vec::{try_reserve,dedup}`, `slice::sort_unstable`. |
+| Stable set hash | `crates/game-records/src/archive.rs::{fnv,set_of}`. FNV-1a 64 (IETF draft-eastlake-fnv §2; XOR then `u64::wrapping_mul`), high half of `u128::from(hash) * 100`. `libs/cubecl/crates/cubecl-common/src/obfuscation.rs` test `Fnv` (offset and prime only). |
 | Finite Cargo example | `crates/game-records/examples/records.rs::main` (thin dispatch, `std::env::args_os`, locked stdin and stdout, `ErrorKind` only on failure, `std::process::ExitCode`). Cargo example and stream locking only from `libs/owlchess/chess/examples/game.rs::main`. |
 | Tests | `crates/game/src/lib.rs::tests::replay_endings`, `crates/game/src/test_support.rs::replay` (§10) |
 | CubeCL function without launch | `crates/calypso-compute/src/lib.rs::center`. Under `libs/cubecl/crates/`: `cubecl-macros/src/lib.rs::cube` (`my_addition`), prelude and slice sum/update only from `cubecl-core/src/runtime_tests/iter.rs::{iter_subslice,iter_mut_subslice}`. |
