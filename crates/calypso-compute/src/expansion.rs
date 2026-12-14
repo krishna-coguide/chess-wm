@@ -12,8 +12,10 @@ const WORD: u64 = 0xffff_ffff;
 // One 64x64 tile per cube, four planes in row-major order. Each plane owns
 // two groups of 16 rows by four groups of 8 columns; lane 4h+t serves two
 // adjacent columns on each of rows h and h+8 in each group pair.
+// (depth, n, rows) is (I, O, 0) for Y, (O, I, 0) for dX and (64, I, O)
+// for dW. Only dW contracts a board and stores one O by I matrix per split.
 #[cube(launch, no_contraction)]
-fn ff_product(
+pub(crate) fn ff_product(
     left: &[u32],
     ls: &[Vector<u8, Const<4>>],
     right: &[u32],
@@ -23,6 +25,7 @@ fn ff_product(
     bad: &mut [u32],
     #[comptime] depth: usize,
     #[comptime] n: usize,
+    #[comptime] rows: usize,
 ) {
     let plane = ABSOLUTE_POS / PLANE;
     let lane = ABSOLUTE_POS % PLANE;
@@ -33,11 +36,10 @@ fn ff_product(
     let mut first = 0usize;
     let mut end = (depth / TILE).runtime();
     if comptime!(depth == TILE) {
-        // Only dW contracts a board. Its output has 2n rows per split.
         let boards = pair.len() / 2;
         let splits = select(boards < SPLITS, boards, SPLITS);
-        split = tile_row / (2 * n / TILE);
-        tile_row %= 2 * n / TILE;
+        split = tile_row / (rows / TILE);
+        tile_row %= rows / TILE;
         first = split * boards / splits;
         end = (split + 1) * boards / splits;
     }
@@ -52,12 +54,12 @@ fn ff_product(
         let mut left_base = step;
         let mut right_base = step;
         if comptime!(depth == TILE) {
-            left_base = step * (2 * n);
+            left_base = step * rows;
             right_base = step * n;
         }
         // Eight code words and one four-byte scale vector per K64 row.
         // The low pair of lanes in each quartet supplies A scales, the first B.
-        let mut rows = Array::<Vector<e2m1x2, Const<4>>>::new(8usize);
+        let mut row_words = Array::<Vector<e2m1x2, Const<4>>>::new(8usize);
         let mut cols = Array::<Vector<e2m1x2, Const<4>>>::new(8usize);
         let mut sa = Array::<Vector<e4m3, Const<4>>>::new(2usize);
         let mut sb = Array::<Vector<e4m3, Const<4>>>::new(4usize);
@@ -70,7 +72,7 @@ fn ff_product(
             for a in 0..4usize {
                 let z = left_base + (base + 8 * (a % 2)) * (depth / TILE);
                 let word = left[8 * z + t + 4 * (a / 2)];
-                rows[4 * m + a] = Vector::<e2m1x2, Const<4>>::reinterpret(word);
+                row_words[4 * m + a] = Vector::<e2m1x2, Const<4>>::reinterpret(word);
             }
         }
         #[unroll]
@@ -86,10 +88,10 @@ fn ff_product(
         #[unroll]
         for m in 0..2usize {
             let mut a = Array::<Vector<e2m1x2, Const<4>>>::new(4usize);
-            a[0] = rows[4 * m];
-            a[1] = rows[4 * m + 1];
-            a[2] = rows[4 * m + 2];
-            a[3] = rows[4 * m + 3];
+            a[0] = row_words[4 * m];
+            a[1] = row_words[4 * m + 1];
+            a[2] = row_words[4 * m + 2];
+            a[3] = row_words[4 * m + 3];
             #[unroll]
             for j in 0..4usize {
                 let offset = 8 * m + 2 * j;
@@ -136,7 +138,7 @@ fn ff_product(
             };
             let failed = invalid(value);
             failures += select(failed, 1u32, 0u32);
-            out[(split * (2 * n) + y) * n + x + j] = select(failed, 0.0, value);
+            out[(split * rows + y) * n + x + j] = select(failed, 0.0, value);
         }
     }
     let total = count(failures, UNITS, PLANE);
@@ -146,7 +148,7 @@ fn ff_product(
 }
 
 #[cube(launch, no_contraction)]
-fn ff_merge(partials: &[f32], dw: &mut [f32], bad: &mut [u32]) {
+pub(crate) fn ff_merge(partials: &[f32], dw: &mut [f32], bad: &mut [u32]) {
     let cell = ABSOLUTE_POS;
     let mut sum = 0.0f32;
     for split in 0..partials.len() / dw.len() {
@@ -162,7 +164,7 @@ fn ff_merge(partials: &[f32], dw: &mut [f32], bad: &mut [u32]) {
 }
 
 #[cube(launch, no_contraction)]
-fn ff_factors(left_g: &[f32], right_g: &[f32], pair: &mut [f32]) {
+pub(crate) fn ff_factors(left_g: &[f32], right_g: &[f32], pair: &mut [f32]) {
     let r = ABSOLUTE_POS;
     if r < left_g.len() {
         balance(
@@ -270,7 +272,13 @@ fn tag(width: u32, slot: u32, matrix: u32, visit: u32, #[comptime] rotated: bool
     } else {
         (((slot / width) << 11) | (slot % width)) >> 2
     };
-    return quartet | (matrix << 15) | (visit << 19) | select(width == 2048, 1u32 << 21, 0u32);
+    // Split the seven matrix bits around visit, XL, rotation and digit.
+    return quartet
+        | ((matrix & 15) << 15)
+        | (visit << 19)
+        | select(width >= 1024, 1u32 << 21, 0u32)
+        | ((matrix >> 4) << 26)
+        | select(width == 256 || width == 1024, 1u32 << 29, 0u32);
 }
 
 #[cube]
@@ -361,7 +369,7 @@ fn peak(slots: &[f32]) -> f32 {
 
 // A scan covers one whole weight matrix or one real board, never a batch maximum.
 #[cube(launch, no_contraction)]
-fn ff_scan(input: &[u16], g: &mut [f32], bad: &mut [u32], #[comptime] rotated: bool) {
+pub(crate) fn ff_scan(input: &[u16], g: &mut [f32], bad: &mut [u32], #[comptime] rotated: bool) {
     let unit = ABSOLUTE_POS % REDUCE;
     let groups = input.len() / g.len() / GROUP;
     let mut maximum = 0.0f32;
@@ -404,7 +412,7 @@ fn ff_scan(input: &[u16], g: &mut [f32], bad: &mut [u32], #[comptime] rotated: b
 
 // Fold one or two independent count fields, each bounded by 2^30 elements.
 #[cube(launch, no_contraction)]
-fn ff_totals(input: &[u32], out: &mut [u32], #[comptime] fields: usize) {
+pub(crate) fn ff_totals(input: &[u32], out: &mut [u32], #[comptime] fields: usize) {
     let chunks = out.len() / fields;
     let length = input.len() / fields;
     let field = CUBE_POS / chunks;
@@ -589,7 +597,7 @@ fn pack_board(
 }
 
 #[cube(launch, no_contraction)]
-fn ff_inputs(
+pub(crate) fn ff_inputs(
     input: &[u16],
     g: &[f32],
     bad: &[u32],
@@ -603,7 +611,7 @@ fn ff_inputs(
 }
 
 #[cube(launch, no_contraction)]
-fn ff_gradients(
+pub(crate) fn ff_gradients(
     input: &[u16],
     g: &[f32],
     bad: &[u32],
@@ -617,7 +625,7 @@ fn ff_gradients(
 }
 
 #[cube(launch, no_contraction)]
-fn ff_weights(
+pub(crate) fn ff_weights(
     input: &[u16],
     g: &[f32],
     bad: &[u32],
@@ -627,6 +635,7 @@ fn ff_weights(
     transposed_scales: &mut [u8],
     counts: &mut [u32],
     #[comptime] i: usize,
+    #[comptime] o: usize,
 ) {
     // Two orientations read the same 16x16 square of original BF16 weights.
     let lane = ABSOLUTE_POS % PLANE;
@@ -678,7 +687,7 @@ fn ff_weights(
             codes,
         );
     } else {
-        let group = (col * GROUP + lane % GROUP) * (2 * tiles) + row;
+        let group = (col * GROUP + lane % GROUP) * (o / GROUP) + row;
         transposed_scales[group] = byte;
         pack(
             values.as_slice(),
@@ -694,6 +703,10 @@ fn ff_weights(
     }
     publish(local.as_slice(), counts, PLANE);
 }
+
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+mod live_tests;
 
 #[cfg(test)]
 mod tests {
@@ -927,6 +940,18 @@ mod tests {
             philox(&mut words, key[0], key[1]);
             assert_eq!(words, expected, "{counter:x?} {key:x?}");
         }
+        for (width, slot, matrix, visit, expected) in [
+            (1024, 0, 2, 0, 0x2021_0000),
+            (1024, 0, 18, 0, 0x2421_0000),
+            (1024, 0, 18, 1, 0x2429_0000),
+            (256, 16_380, 17, 2, 0x2410_fe3f),
+        ] {
+            assert_eq!(
+                tag(width, slot, matrix, visit, false),
+                expected,
+                "{width} {slot} {matrix} {visit}"
+            );
+        }
         for (slot, bits, high) in [(0, 0x3ecc_4fd2, false), (4, 0x3f78_e4cd, true)] {
             let base = tag(512, slot, 0, 0, false);
             let mut p = f32::from_bits(bits);
@@ -961,30 +986,32 @@ mod tests {
         }
     }
 
-    const PRODUCTS: [(usize, usize); 6] = [
-        (256, 512),
-        (1024, 2048),
-        (512, 256),
-        (2048, 1024),
-        (64, 256),
-        (64, 1024),
+    // Each rectangular Y also covers dX for the opposite projection.
+    const PRODUCTS: [(usize, usize, usize); 7] = [
+        (256, 512, 0),
+        (1024, 2048, 0),
+        (512, 256, 0),
+        (2048, 1024, 0),
+        (256, 256, 0),
+        (64, 256, 512),
+        (64, 2048, 1024),
     ];
 
-    fn product(depth: usize, n: usize) -> KernelDefinition {
+    fn product(depth: usize, n: usize, rows: usize) -> KernelDefinition {
         let (settings, device, target) = setup(128);
         let kernel = ff_product::FfProduct::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-            depth, n,
+            depth, n, rows,
         );
         return define_kernel(&kernel).unwrap();
     }
 
     #[test]
     fn expands_products() {
-        for (depth, n) in PRODUCTS {
-            let scope = product(depth, n).body;
+        for (depth, n, rows) in PRODUCTS {
+            let scope = product(depth, n, rows).body;
             let errors = scope.pop_errors();
-            assert!(errors.is_empty(), "{depth} {n}: {errors:?}");
+            assert!(errors.is_empty(), "{depth} {n} {rows}: {errors:?}");
             let module = scope.state().module.get_operation();
             let mut found = false;
             visit_all_ops_of_type::<MmaManualScaledOp, _>(
@@ -1000,17 +1027,17 @@ mod tests {
                     *f = true;
                 },
             );
-            assert!(found, "{depth} {n}");
+            assert!(found, "{depth} {n} {rows}");
         }
     }
 
     #[cfg(feature = "cuda")]
     #[test]
     fn lowers_products_to_sm120() {
-        for (depth, n) in PRODUCTS {
-            println!("ff_product depth={depth} n={n}");
+        for (depth, n, rows) in PRODUCTS {
+            println!("ff_product depth={depth} n={n} rows={rows}");
             compile(
-                product(depth, n),
+                product(depth, n, rows),
                 &[
                     ReadOnly, ReadOnly, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly,
                 ],
@@ -1054,13 +1081,13 @@ mod tests {
                 ],
             );
         }
-        for i in [256, 1024] {
+        for (i, o) in [(256, 512), (2048, 1024)] {
             let (settings, device, target) = setup(32);
             let weights = ff_weights::FfWeights::new(
                 settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-                BUFFER, i,
+                BUFFER, i, o,
             );
-            println!("ff_weights i={i}");
+            println!("ff_weights i={i} o={o}");
             compile(
                 define_kernel(&weights).unwrap(),
                 &[

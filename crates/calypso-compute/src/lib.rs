@@ -4,6 +4,7 @@ mod attention;
 mod expansion;
 mod position;
 mod rows;
+mod wide;
 
 #[cfg(test)]
 mod test_support;
@@ -123,7 +124,7 @@ mod tests {
 #[cfg(feature = "cuda")]
 mod scores_live_tests {
     use super::{KEYS, center_scores};
-    use cubecl::Device;
+    use crate::test_support;
     use cubecl::bytes::Bytes;
     use cubecl::future::block_on;
     use cubecl::prelude::*;
@@ -154,17 +155,7 @@ mod scores_live_tests {
             (case, u32::from(heads), rows, sign, signed_zero, input)
         });
 
-        let device = Device::cuda(0).expect("CUDA device 0");
-        let raw_id = cubecl::RuntimeId::strip(device.to_id());
-        // Initialization can start a runner. Drop every client before the device-wide stop.
-        let outcome = std::panic::catch_unwind(|| {
-            let client = device.client();
-            assert_eq!(client.service_id().device, raw_id);
-            let identity = &client.properties().identity;
-            println!("{identity:?}");
-            let card = identity.physical.as_ref().expect("physical CUDA device");
-            assert!(card.pci_address.is_some(), "missing PCI address");
-
+        test_support::on_cuda(|client| {
             for (case, heads, rows, sign, signed_zero, input) in cases {
                 let n = rows.strict_mul(KEYS);
                 let bytes = n.strict_mul(4);
@@ -210,10 +201,5 @@ mod scores_live_tests {
                 println!("{case}: 1x{heads}x{KEYS}x{KEYS}, checked {n}");
             }
         });
-        cubecl::device_handle::DeviceHandle::<Device>::shutdown(raw_id);
-        if let Err(payload) = outcome {
-            std::panic::resume_unwind(payload);
-        }
-        println!("CUDA stream drained; shutdown returned");
     }
 }
