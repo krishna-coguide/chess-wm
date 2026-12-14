@@ -157,16 +157,53 @@ pub(crate) fn ff_norm(x: &[u16], gain: &[f32], y: &mut [u16], inv: &mut [f32], b
     report(failed, bad, UNITS);
 }
 
+// The input gradients of one join, in FP32 or BF16.
+type Wide<'a> = ComptimeOption<(&'a [f32], &'a [f32], &'a [f32])>;
+type Narrow<'a> = ComptimeOption<(&'a [u16], &'a [u16], &'a [u16])>;
+
+#[cube]
+fn part(wide: Wide, narrow: Narrow, i: usize, #[comptime] k: usize) -> f32 {
+    let mut value = 0.0f32;
+    #[comptime]
+    match wide {
+        ComptimeOption::Some((first, second, third)) => {
+            value = if comptime!(k == 0) {
+                first[i]
+            } else if comptime!(k == 1) {
+                second[i]
+            } else {
+                third[i]
+            };
+        }
+        ComptimeOption::None => {}
+    }
+    #[comptime]
+    match narrow {
+        ComptimeOption::Some((first, second, third)) => {
+            let bits = if comptime!(k == 0) {
+                first[i]
+            } else if comptime!(k == 1) {
+                second[i]
+            } else {
+                third[i]
+            };
+            value = widen(bits);
+        }
+        ComptimeOption::None => {}
+    }
+    return value;
+}
+
 // Up to three input gradients join as ((first + second) + third).
 #[cube]
-fn joined(first: &[f32], second: &[f32], third: &[f32], i: usize, #[comptime] terms: usize) -> f32 {
+fn joined(wide: Wide, narrow: Narrow, i: usize, #[comptime] terms: usize) -> f32 {
     let pair = if comptime!(terms > 1) {
-        add(first[i], second[i])
+        add(part(wide, narrow, i, 0usize), part(wide, narrow, i, 1usize))
     } else {
-        first[i]
+        part(wide, narrow, i, 0usize)
     };
     let sum = if comptime!(terms > 2) {
-        add(pair, third[i])
+        add(pair, part(wide, narrow, i, 2usize))
     } else {
         pair
     };
@@ -191,6 +228,69 @@ pub(crate) fn ff_norm_backward(
     #[comptime] residual: bool,
     #[comptime] cast: bool,
 ) {
+    let wide = ComptimeOption::new_Some((first, second, third));
+    let shape = comptime!((terms, residual, cast));
+    norm_backward(
+        x,
+        gain,
+        inv,
+        wide,
+        ComptimeOption::new_None(),
+        direct,
+        dx,
+        g,
+        bad,
+        shape,
+    );
+}
+
+// As ff_norm_backward with BF16 input gradients.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_norm_backward_narrow(
+    x: &[u16],
+    gain: &[f32],
+    inv: &[f32],
+    first: &[u16],
+    second: &[u16],
+    third: &[u16],
+    direct: &[f32],
+    dx: &mut [f32],
+    g: &mut [u16],
+    bad: &mut [u32],
+    #[comptime] terms: usize,
+    #[comptime] residual: bool,
+    #[comptime] cast: bool,
+) {
+    let narrow = ComptimeOption::new_Some((first, second, third));
+    let shape = comptime!((terms, residual, cast));
+    norm_backward(
+        x,
+        gain,
+        inv,
+        ComptimeOption::new_None(),
+        narrow,
+        direct,
+        dx,
+        g,
+        bad,
+        shape,
+    );
+}
+
+#[cube]
+fn norm_backward(
+    x: &[u16],
+    gain: &[f32],
+    inv: &[f32],
+    wide: Wide,
+    narrow: Narrow,
+    direct: &[f32],
+    dx: &mut [f32],
+    g: &mut [u16],
+    bad: &mut [u32],
+    #[comptime] shape: (usize, bool, bool),
+) {
+    let (terms, residual, cast) = comptime!(shape);
     let width = gain.len();
     let start = CUBE_POS * width;
     let a = inv[CUBE_POS];
@@ -199,7 +299,7 @@ pub(crate) fn ff_norm_backward(
     for step in 0..width / UNITS {
         let c = step * UNITS + unit;
         let i = start + c;
-        let dy = joined(first, second, third, i, terms);
+        let dy = joined(wide, narrow, i, terms);
         dot += scaled(widen(x[i]), a, dy * gain[c]);
     }
     let mean = cube_sum(dot, UNITS) / f32::cast_from(width);
@@ -207,7 +307,7 @@ pub(crate) fn ff_norm_backward(
     for step in 0..width / UNITS {
         let c = step * UNITS + unit;
         let i = start + c;
-        let dy = joined(first, second, third, i, terms);
+        let dy = joined(wide, narrow, i, terms);
         let branch = feedback(widen(x[i]), a, dy * gain[c], mean);
         let value = if comptime!(residual) {
             add(direct[i], branch)
@@ -237,6 +337,34 @@ pub(crate) fn ff_gain(
     partials: &mut [f32],
     #[comptime] terms: usize,
 ) {
+    let wide = ComptimeOption::new_Some((first, second, third));
+    gain_partials(x, inv, wide, ComptimeOption::new_None(), partials, terms);
+}
+
+// As ff_gain with BF16 input gradients.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_gain_narrow(
+    x: &[u16],
+    inv: &[f32],
+    first: &[u16],
+    second: &[u16],
+    third: &[u16],
+    partials: &mut [f32],
+    #[comptime] terms: usize,
+) {
+    let narrow = ComptimeOption::new_Some((first, second, third));
+    gain_partials(x, inv, ComptimeOption::new_None(), narrow, partials, terms);
+}
+
+#[cube]
+fn gain_partials(
+    x: &[u16],
+    inv: &[f32],
+    wide: Wide,
+    narrow: Narrow,
+    partials: &mut [f32],
+    #[comptime] terms: usize,
+) {
     let width = partials.len() / UNITS;
     let chunks = width / PLANE;
     let unit = ABSOLUTE_POS % UNITS;
@@ -246,7 +374,7 @@ pub(crate) fn ff_gain(
     let mut dot = 0.0f32;
     while row < inv.len() {
         let i = row * width + c;
-        let dy = joined(first, second, third, i, terms);
+        let dy = joined(wide, narrow, i, terms);
         dot += scaled(widen(x[i]), inv[row], dy);
         row += UNITS;
     }
@@ -683,23 +811,34 @@ mod tests {
             define_kernel(&kernel).unwrap(),
             &[ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly],
         );
-        for (terms, residual, cast) in [
-            (1, false, false),
-            (1, true, true),
-            (2, true, false),
-            (3, true, false),
+        for (terms, residual, cast, narrow) in [
+            (1, false, false, false),
+            (2, true, false, false),
+            (3, true, false, false),
+            (1, true, true, true),
+            (1, true, false, true),
+            (3, true, false, true),
         ] {
             let (settings, device, target) = setup(units);
-            let kernel = ff_norm_backward::FfNormBackward::new(
-                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-                BUFFER, BUFFER, BUFFER, terms, residual, cast,
-            );
+            let definition = if narrow {
+                let kernel = ff_norm_backward_narrow::FfNormBackwardNarrow::new(
+                    settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                    BUFFER, BUFFER, BUFFER, BUFFER, terms, residual, cast,
+                );
+                define_kernel(&kernel).unwrap()
+            } else {
+                let kernel = ff_norm_backward::FfNormBackward::new(
+                    settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                    BUFFER, BUFFER, BUFFER, BUFFER, terms, residual, cast,
+                );
+                define_kernel(&kernel).unwrap()
+            };
             println!(
-                "ff_norm_backward units={units} terms={terms} residual={residual} cast={cast}"
+                "ff_norm_backward units={units} terms={terms} residual={residual} cast={cast} narrow={narrow}"
             );
             let used = |on: bool, attr| if on { attr } else { Dead };
             compile(
-                define_kernel(&kernel).unwrap(),
+                definition,
                 &[
                     ReadOnly,
                     ReadOnly,
@@ -714,15 +853,23 @@ mod tests {
                 ],
             );
         }
-        for terms in [1, 3] {
+        for (terms, narrow) in [(1, false), (3, false), (1, true), (3, true)] {
             let (settings, device, target) = setup(units);
-            let kernel = ff_gain::FfGain::new(
-                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, terms,
-            );
-            println!("ff_gain units={units} terms={terms}");
+            let definition = if narrow {
+                let kernel = ff_gain_narrow::FfGainNarrow::new(
+                    settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, terms,
+                );
+                define_kernel(&kernel).unwrap()
+            } else {
+                let kernel = ff_gain::FfGain::new(
+                    settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, terms,
+                );
+                define_kernel(&kernel).unwrap()
+            };
+            println!("ff_gain units={units} terms={terms} narrow={narrow}");
             let used = if terms > 1 { ReadOnly } else { Dead };
             compile(
-                define_kernel(&kernel).unwrap(),
+                definition,
                 &[ReadOnly, ReadOnly, ReadOnly, used, used, WriteOnly],
             );
         }

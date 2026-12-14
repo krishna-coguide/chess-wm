@@ -483,9 +483,10 @@ impl Dispatch {
         let (dz, scans) = self.down_backward(&ff.z, &w.down, incoming, &grad.down, step, visit)?;
         let rows = ff.inv.shape()[0];
         let (norm, _, scan) = self.norm_for(&ff.middle, &w.gain, rows, &w.up, true)?;
-        let up = (&w.up, &dz, &grad.up, scans.as_ref(), Then::Keep);
-        let mut dn = self.shared_backward(&norm, scan, &[up], step, visit)?;
-        let dn = dn.pop().ok_or(io::ErrorKind::InvalidData)?;
+        // dN, the reverse's only input gradient, is stored in BF16.
+        let dn = self.empty::<u16>(incoming.shape()[0])?;
+        let up = (&w.up, &dz, &grad.up, scans.as_ref(), Then::Cast(&dn));
+        self.shared_backward(&norm, scan, &[up], step, visit)?;
         let g = self.empty::<u16>(incoming.shape()[0])?;
         let direct = self.join_backward(
             &ff.middle,
@@ -604,11 +605,18 @@ impl Dispatch {
         let dn = if gain.shape()[0] == h {
             self.grouped_backward(&norm, inv.shape()[0], products)?
         } else {
+            // The D-wide input gradients are stored in BF16 before the join.
+            let mut parts = Vec::new();
+            for _ in products {
+                parts.push(self.empty::<u16>(x.shape()[0])?);
+            }
             let shared = (0..)
                 .zip(products)
-                .map(|(i, &(g, w, dw))| (w, g, dw, scans.map(|s| &s[i]), Then::Keep))
+                .zip(&parts)
+                .map(|((i, &(g, w, dw)), part)| (w, g, dw, scans.map(|s| &s[i]), Then::Cast(part)))
                 .collect::<Vec<_>>();
-            self.shared_backward(&norm, None, &shared, step, visit)?
+            self.shared_backward(&norm, None, &shared, step, visit)?;
+            parts
         };
         let parts = dn.iter().collect::<Vec<_>>();
         let dx = self.join_backward(x, gain, inv, &parts, direct, Some(dgain), None)?;

@@ -6,8 +6,9 @@ use crate::expansion::{
     ff_tiled_gelu, ff_tiled_reverse, ff_tiled_skip, ff_totals, ff_weights,
 };
 use crate::rows::{
-    ff_add, ff_cast, ff_cast_scanned, ff_gain, ff_gain_total, ff_gelu_backward_scanned,
-    ff_gelu_scanned, ff_norm, ff_norm_backward, ff_norm_scanned, ff_skip,
+    ff_add, ff_cast, ff_cast_scanned, ff_gain, ff_gain_narrow, ff_gain_total,
+    ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm, ff_norm_backward, ff_norm_backward_narrow,
+    ff_norm_scanned, ff_skip,
 };
 use crate::wide::{
     ff_wide_cast, ff_wide_gelu, ff_wide_reverse, ff_wide_skip, ff_wide_staged, ff_wide_sum,
@@ -710,18 +711,19 @@ impl Dispatch {
         return Ok((outer, pack));
     }
 
+    // Returns the FP32 product of `len` values only if `then` keeps it.
     fn product(
         &mut self,
         left: &Pack,
         left_scale: &TensorHandle,
         right: &Pack,
         right_scale: &TensorHandle,
-        out: &TensorHandle,
+        len: usize,
         depth: usize,
         n: usize,
         rows: usize,
         then: Then,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<TensorHandle>> {
         let boards = left_scale.shape()[0];
         let pair = self.empty::<f32>(boards.strict_mul(2))?;
         let units = CubeDim::new_1d(threads(UNITS));
@@ -733,7 +735,6 @@ impl Dispatch {
             arg(right_scale),
             arg(&pair),
         );
-        let len = out.shape()[0];
         let invalid = self.bad(len / 1024)?;
         // Input and output gradients take 256x128 tiles over K128 stages.
         let shared = self.client.properties().hardware.max_shared_memory_size;
@@ -754,6 +755,11 @@ impl Dispatch {
             ]
             .map(arg);
             let fast = depth < 2048;
+            let out = if then.keeps() {
+                Some(self.empty::<f32>(len)?)
+            } else {
+                None
+            };
             match then {
                 Then::Keep => ff_tiled::launch(
                     &self.client,
@@ -764,7 +770,7 @@ impl Dispatch {
                     b,
                     sb,
                     pair,
-                    arg(out),
+                    arg(out.as_ref().expect("Keep keeps the product")),
                     arg(&invalid),
                     depth,
                     n,
@@ -821,7 +827,7 @@ impl Dispatch {
                         b,
                         sb,
                         pair,
-                        arg(out),
+                        arg(out.as_ref().expect("Gelu keeps Z")),
                         arg(activation),
                         arg(&invalid),
                         arg(&flags),
@@ -859,8 +865,9 @@ impl Dispatch {
                     self.settle(&maxima, &failures, scans, n)?;
                 }
             }
-            return Ok(());
+            return Ok(out);
         }
+        let out = self.empty::<f32>(len)?;
         ff_product::launch(
             &self.client,
             grid(len / 4096)?,
@@ -870,13 +877,14 @@ impl Dispatch {
             arg(&right.codes),
             arg(&right.scales),
             arg(&pair),
-            arg(out),
+            arg(&out),
             arg(&invalid),
             depth,
             n,
             rows,
         );
-        return self.then(out, then);
+        self.then(&out, then)?;
+        return Ok(then.keeps().then_some(out));
     }
 
     // Per-board partial maxima and failures of the tiled producers' scans.
@@ -1130,19 +1138,19 @@ impl Dispatch {
         let mut result = Vec::new();
         for &(w, then) in products {
             w.check(x, rows)?;
-            let out = self.empty::<f32>(rows.strict_mul(w.o))?;
-            if let Some((_, scale, [weight, _])) = &w.native {
+            let len = rows.strict_mul(w.o);
+            let out = if let Some((_, scale, [weight, _])) = &w.native {
                 if packed.is_none() {
                     packed = Some(self.pack_rows(x, rows / 64, false, None, scan.take())?);
                 }
                 let (outer, pack) = packed.as_ref().expect("X is packed");
-                self.product(pack, outer, weight, scale, &out, w.i, w.o, 0, then)?;
+                self.product(pack, outer, weight, scale, len, w.i, w.o, 0, then)?
             } else {
+                let out = self.empty::<f32>(len)?;
                 self.wide(w, x, &w.weight, Wide::after(then, &out)?, false, false)?;
-            }
-            if then.keeps() {
-                result.push(out);
-            }
+                then.keeps().then_some(out)
+            };
+            result.extend(out);
         }
         return Ok(result);
     }
@@ -1255,13 +1263,13 @@ impl Dispatch {
         scan: Option<Scan>,
         then: Then,
     ) -> io::Result<Option<TensorHandle>> {
-        let dx = self.empty::<f32>(rows.strict_mul(w.i))?;
+        let len = rows.strict_mul(w.i);
         if let (Some((_, scale, [_, transpose])), Some(draw)) = (&w.native, draw) {
             let (sg, pg) = self.pack_rows(g, rows / 64, false, Some(draw), scan)?;
-            self.product(&pg, &sg, transpose, scale, &dx, w.o, w.i, 0, then)?;
-        } else {
-            self.wide(w, g, &w.weight, Wide::after(then, &dx)?, true, false)?;
+            return self.product(&pg, &sg, transpose, scale, len, w.o, w.i, 0, then);
         }
+        let dx = self.empty::<f32>(len)?;
+        self.wide(w, g, &w.weight, Wide::after(then, &dx)?, true, false)?;
         return Ok(then.keeps().then_some(dx));
     }
 
@@ -1295,8 +1303,9 @@ impl Dispatch {
             *rotated = Some(self.pack_rows(x, boards, true, None, x_scan)?);
         }
         let (sx, px) = rotated.as_ref().expect("X is packed");
-        let parts = self.empty::<f32>(len.strict_mul(boards.min(SPLITS)))?;
-        self.product(&pg, &sg, px, sx, &parts, 64, i, o, Then::Keep)?;
+        let splits = len.strict_mul(boards.min(SPLITS));
+        let parts = self.product(&pg, &sg, px, sx, splits, 64, i, o, Then::Keep)?;
+        let parts = parts.ok_or(ErrorKind::InvalidData)?;
         let bad = self.bad(len / 32)?;
         ff_merge::launch(
             &self.client,
@@ -1434,8 +1443,17 @@ impl Dispatch {
         if !(1..=3).contains(&terms) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        for &part in dy.iter().chain(&direct) {
-            input::<f32>(part, n)?;
+        // The input gradients are all FP32 or all BF16.
+        let narrow = dy[0].dtype == u16::cube_type();
+        for &part in dy {
+            if narrow {
+                input::<u16>(part, n)?;
+            } else {
+                input::<f32>(part, n)?;
+            }
+        }
+        if let Some(direct) = direct {
+            input::<f32>(direct, n)?;
         }
         if let Some(g) = g {
             input::<u16>(g, n)?;
@@ -1445,7 +1463,12 @@ impl Dispatch {
         let dx = self.empty::<f32>(n)?;
         let units = CubeDim::new_1d(threads(UNITS));
         let bad = self.bad(rows)?;
-        ff_norm_backward::launch(
+        let launch = if narrow {
+            ff_norm_backward_narrow::launch
+        } else {
+            ff_norm_backward::launch
+        };
+        launch(
             &self.client,
             grid(rows)?,
             units,
@@ -1455,7 +1478,7 @@ impl Dispatch {
             arg(parts[0]),
             arg(parts[1]),
             arg(parts[2]),
-            arg(direct.unwrap_or(parts[0])),
+            arg(direct.unwrap_or(inv)),
             arg(&dx),
             arg(g.unwrap_or(x)),
             arg(&bad),
@@ -1466,7 +1489,12 @@ impl Dispatch {
         if let Some(dgain) = dgain {
             self.write(dgain);
             let partials = self.empty::<f32>(UNITS.strict_mul(width))?;
-            ff_gain::launch(
+            let launch = if narrow {
+                ff_gain_narrow::launch
+            } else {
+                ff_gain::launch
+            };
+            launch(
                 &self.client,
                 grid(width)?,
                 units,

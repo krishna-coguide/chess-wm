@@ -352,8 +352,9 @@ Use this order and round to nearest even at BF16 boundaries:
    in FP32 and rounds to BF16 X₂.
 2. Keep dX₂ in FP32. `ff_cast` rounds it once for both down gradients.
    `ff_gelu_backward` takes FP32 down dX and the **same z**, emitting BF16
-   for both up gradients. FP32 up dX feeds `ff_gain` and `ff_norm_backward`
-   using X₁ and a. `ff_add` adds untouched dX₂ to the indirect path in FP32.
+   for both up gradients. The up product's epilogue rounds up dX once to
+   BF16; `ff_gain` and `ff_norm_backward` widen it and use X₁ and a.
+   `ff_add` adds untouched dX₂ to the indirect path in FP32.
    Sum groups and tied calls at fixed weights and gain. Don't divide by visits.
 
 One batch of board rows `BU = 2MC` bytes is 256 / 128 MiB in BF16 at full size;
@@ -417,9 +418,11 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
    groups at fixed weights, including every later reader in the same game.
 5. Undo Q,K rotations (`inverse`), K only after all contributions. Gather
    cross tag gradients with `attn_tags` from unrotated FP32 dQ.
-   Cast dQ,dK,dV to BF16 for projection gradients. `ff_add` combines input
-   gradients per source before `ff_gain` and `ff_norm_backward` on the
-   original input and saved inverse RMS.
+   Cast dQ,dK,dV to BF16 for projection gradients. The D-wide input
+   gradients (board Q,K,V and cross Q) round once to BF16 in their product's
+   epilogue; H-wide ones (time Q,K,V, cross K,V) stay FP32. `ff_add` combines
+   input gradients per source, widened, as ((Q + K) + V) in FP32 before
+   `ff_gain` and `ff_norm_backward` on the original input and saved inverse RMS.
    Add direct feedback once. Sum shared gradients in FP32 and finish cross
    history feedback before [reversing time once](player.md#where-feedback-goes).
 
@@ -541,8 +544,8 @@ operands with FP32 sums, one launch per shape, and rounds X to BF16
 between steps, as [Muon's reference iteration](https://kellerjordan.github.io/posts/muon/) does. Neither uses weight decay.
 The shapes share one write check at the end of the update, not one each.
 Each shape writes only its own weights, so no write lands twice. The cost is
-peak memory: the Newton-Schulz scratch of all six shapes stays live until
-that check.
+peak memory: the Newton-Schulz scratch of every shape (six in Pilot, eight
+in XL) stays live until that check.
 Rebuild working weights and packs before checking the complete update.
 The [checkpoint](../../crates/calypso-compute/src/pilot/checkpoint.rs)
 uses a 24-byte header and 24,711,216 bytes of FP32 masters and optimizer
