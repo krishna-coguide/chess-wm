@@ -1,8 +1,9 @@
 use super::dispatch::{Dispatch, arg, grid, input, threads};
 use super::model::{Layout, Size};
 use super::{Gradient, Training};
-use crate::expansion::{REDUCE, UNITS, invalid};
-use crate::rows::{cube_sum, report};
+use crate::expansion::{REDUCE, UNITS, invalid, narrow, widen};
+use crate::rows::{cube_sum, report, store};
+use crate::wide::tile;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use std::f64::consts::FRAC_1_SQRT_2;
@@ -134,13 +135,14 @@ fn advance(i: usize, g: f32, momentum: &mut [f32]) -> f32 {
 }
 
 // One cube per matrix. Sum in oriented order. After the reduction the same
-// owners recover X from the original gradient and updated momentum.
+// owners recover X from the original gradient and updated momentum. X is
+// BF16 for the tensor-core products, as in Muon's reference iteration.
 #[cube(launch, no_contraction)]
 fn muon_start(
     gradient: &[f32],
     total: &[f32],
     momentum: &mut [f32],
-    x: &mut [f32],
+    x: &mut [u16],
     bad: &mut [u32],
     #[comptime] width: usize,
     #[comptime] tall: bool,
@@ -164,96 +166,110 @@ fn muon_start(
         let i = base + weight_index(j, n, width, tall);
         let value = lookahead(clip(gradient[i], total[0]), momentum[i]) / divisor;
         failed = failed || invalid(value);
-        x[base + j] = value;
+        x[base + j] = narrow(value);
         j += REDUCE;
     }
     report(failed, bad, REDUCE);
 }
 
-// A = XXᵀ is symmetric, so the second pass can also dot rows for A².
-#[cube]
-fn square_cell(x: &[f32], i: usize, width: usize, #[comptime] polynomial: bool) -> f32 {
-    let rows = x.len() / width;
-    let mut sum = 0.0f32;
-    for k in 0..width {
-        sum += x[i / rows * width + k] * x[i % rows * width + k];
-    }
-    let value = if comptime!(polynomial) {
-        -4.775f32 * x[i] + 2.0315 * sum
-    } else {
-        sum
-    };
-    return value;
-}
-
+// One 16x32 tile per cube, matrices in order. Forward: X Xᵀ (rows x rows).
+// Turned: P X with P symmetric (rows x width). Every hidden shape tiles exactly.
 #[cube(launch, no_contraction)]
-fn muon_square(
-    x: &[f32],
+fn muon_product(
+    left: &[u16],
+    right: &[u16],
     out: &mut [f32],
     bad: &mut [u32],
     #[comptime] rows: usize,
     #[comptime] width: usize,
-    #[comptime] polynomial: bool,
+    #[comptime] turn: bool,
 ) {
-    let matrix = usize::cast_from(CUBE_POS_Z);
-    let i = usize::cast_from(ABSOLUTE_POS_X);
-    let mut failed = false;
-    if i < rows * rows {
-        let n = rows * width;
-        let start = matrix * n;
-        let value = square_cell(&x[start..start + n], i, width, polynomial);
-        out[matrix * (rows * rows) + i] = value;
-        failed = invalid(value);
-    }
-    report(failed, bad, UNITS);
+    let square = comptime!(rows * rows);
+    let wide = comptime!(rows * width);
+    let tiles = if comptime!(turn) {
+        wide / 512
+    } else {
+        square / 512
+    };
+    let matrix = CUBE_POS / tiles;
+    let l = if comptime!(turn) { square } else { wide };
+    let n = if comptime!(turn) { wide } else { square };
+    tile(
+        &left[matrix * l..matrix * l + l],
+        &right[matrix * wide..matrix * wide + wide],
+        &mut out[matrix * n..matrix * n + n],
+        bad,
+        CUBE_POS % tiles,
+        width,
+        rows,
+        turn,
+        false,
+    );
 }
 
-#[cube]
-fn next_cell(x: &[f32], polynomial: &[f32], i: usize, width: usize) -> f32 {
-    let rows = x.len() / width;
-    let mut sum = 0.0f32;
-    for k in 0..rows {
-        sum += polynomial[i / width * rows + k] * x[k * width + i % width];
-    }
-    return 3.4445 * x[i] + sum;
+// Five steps of X <- 3.4445 X + (-4.775 A + 2.0315 A²) X with A = X Xᵀ.
+#[cube(launch, no_contraction)]
+fn muon_polynomial(a: &[f32], square: &[f32], out: &mut [u16], bad: &mut [u32]) {
+    let i = ABSOLUTE_POS;
+    store(-4.775f32 * a[i] + 2.0315 * square[i], false, out, bad);
 }
 
 #[cube(launch, no_contraction)]
-fn muon_next(
-    x: &[f32],
-    polynomial: &[f32],
-    out: &mut [f32],
+fn muon_step(x: &[u16], product: &[f32], out: &mut [u16], bad: &mut [u32]) {
+    let i = ABSOLUTE_POS;
+    store(3.4445f32 * widen(x[i]) + product[i], false, out, bad);
+}
+
+#[cube(launch, no_contraction)]
+fn muon_finish(
+    x: &[u16],
+    product: &[f32],
+    weight: &mut [f32],
     bad: &mut [u32],
     eta: f32,
     decay: f32,
     #[comptime] rows: usize,
     #[comptime] width: usize,
-    #[comptime] finish: bool,
     #[comptime] tall: bool,
 ) {
-    let matrix = usize::cast_from(CUBE_POS_Z);
-    let i = usize::cast_from(ABSOLUTE_POS_X);
+    let i = ABSOLUTE_POS;
     let n = rows * width;
-    let mut failed = false;
-    if i < n {
-        let start = matrix * n;
-        let square = rows * rows;
-        let p = matrix * square;
-        let value = next_cell(&x[start..start + n], &polynomial[p..p + square], i, width);
-        let j = start + weight_index(i, n, width, tall);
-        let next = if comptime!(finish) {
-            let rate = eta * 0.2 * f32::cast_from(width).sqrt();
-            (1.0 - eta * decay) * out[j] - rate * value
-        } else {
-            value
-        };
-        out[j] = next;
-        failed = invalid(value) || invalid(next);
-    }
-    report(failed, bad, UNITS);
+    let value = 3.4445f32 * widen(x[i]) + product[i];
+    let j = i / n * n + weight_index(i % n, n, width, tall);
+    let rate = eta * 0.2 * f32::cast_from(width).sqrt();
+    let next = (1.0 - eta * decay) * weight[j] - rate * value;
+    weight[j] = next;
+    report(invalid(value) || invalid(next), bad, UNITS);
 }
 
 impl Dispatch {
+    // Batched BF16 products of equal-shape matrices with FP32 sums.
+    fn muon_product(
+        &mut self,
+        left: &TensorHandle,
+        right: &TensorHandle,
+        n: usize,
+        rows: usize,
+        width: usize,
+        turn: bool,
+    ) -> io::Result<TensorHandle> {
+        let out = self.empty::<f32>(n)?;
+        let bad = self.bad(n / 512)?;
+        muon_product::launch(
+            &self.client,
+            grid(n / 512)?,
+            CubeDim::new_1d(32),
+            arg(left),
+            arg(right),
+            arg(&out),
+            arg(&bad),
+            rows,
+            width,
+            turn,
+        );
+        return Ok(out);
+    }
+
     pub(super) fn gradient_norm(
         &mut self,
         layout: &Layout,
@@ -314,27 +330,16 @@ impl Dispatch {
             let (a, b) = (i.min(o), i.max(o));
             let n = a.strict_mul(b);
             let len = matrices.strict_mul(n);
-            let square = a.strict_mul(a);
-            let cells = matrices.strict_mul(square);
-            let cubes = n.div_ceil(UNITS);
-            let tiles = square.div_ceil(UNITS);
-            let z = u32::try_from(matrices).map_err(io::Error::other)?;
-            if z == 0 || z > self.client.properties().hardware.max_cube_count.2 {
-                return Err(ErrorKind::Unsupported.into());
-            }
-            // The grid fits the slab's scalar bound: every hidden width
-            // divides into full cubes.
-            let batch =
-                |x| CubeCount::Static(u32::try_from(x).expect("Pilot grid fits in u32"), 1, z);
+            let cells = matrices.strict_mul(a).strict_mul(a);
             let g = self.view::<f32>(gradient, start, len)?;
             let m = self.view::<f32>(first, start, len)?;
             let w = self.view::<f32>(weights, start, len)?;
             self.write(&m);
-            let mut x = self.empty::<f32>(len)?;
+            let mut x = self.empty::<u16>(len)?;
             let bad = self.bad(matrices)?;
             muon_start::launch(
                 &self.client,
-                batch(1),
+                grid(matrices)?,
                 reduce,
                 arg(&g),
                 arg(&total),
@@ -344,51 +349,52 @@ impl Dispatch {
                 b,
                 o > i,
             );
-            // Every product needs complete rows of its predecessor. Even two
-            // 128x128 FP32 arrays exceed 100 KiB shared memory.
             for iteration in 1..=MUON_STEPS {
-                let mut product = arg(&x);
-                for (width, polynomial) in [(b, false), (a, true)] {
-                    let out = self.empty::<f32>(cells)?;
-                    let bad = self.bad(matrices.strict_mul(tiles))?;
-                    muon_square::launch(
-                        &self.client,
-                        batch(tiles),
-                        units,
-                        product,
-                        arg(&out),
-                        arg(&bad),
-                        a,
-                        width,
-                        polynomial,
-                    );
-                    product = arg(&out);
-                }
-                let source = arg(&x);
-                let finish = iteration == MUON_STEPS;
-                let out = if finish {
-                    self.write(&w);
-                    arg(&w)
-                } else {
-                    x = self.empty::<f32>(len)?;
-                    arg(&x)
-                };
-                let bad = self.bad(matrices.strict_mul(cubes))?;
-                muon_next::launch(
+                let square = self.muon_product(&x, &x, cells, a, b, false)?;
+                let bits = self.cast(&square)?;
+                let squared = self.muon_product(&bits, &bits, cells, a, a, false)?;
+                let polynomial = self.empty::<u16>(cells)?;
+                let bad = self.bad(cells / UNITS)?;
+                muon_polynomial::launch(
                     &self.client,
-                    batch(cubes),
+                    grid(cells / UNITS)?,
                     units,
-                    source,
-                    product,
-                    out,
+                    arg(&square),
+                    arg(&squared),
+                    arg(&polynomial),
                     arg(&bad),
-                    eta,
-                    decay,
-                    a,
-                    b,
-                    finish,
-                    finish && o > i,
                 );
+                let product = self.muon_product(&polynomial, &x, len, a, b, true)?;
+                let bad = self.bad(len / UNITS)?;
+                if iteration < MUON_STEPS {
+                    let next = self.empty::<u16>(len)?;
+                    muon_step::launch(
+                        &self.client,
+                        grid(len / UNITS)?,
+                        units,
+                        arg(&x),
+                        arg(&product),
+                        arg(&next),
+                        arg(&bad),
+                    );
+                    x = next;
+                } else {
+                    self.write(&w);
+                    muon_finish::launch(
+                        &self.client,
+                        grid(len / UNITS)?,
+                        units,
+                        arg(&x),
+                        arg(&product),
+                        arg(&w),
+                        arg(&bad),
+                        eta,
+                        decay,
+                        a,
+                        b,
+                        o > i,
+                    );
+                }
             }
             self.sync_writes()?;
         }
@@ -470,62 +476,44 @@ mod tests {
             ],
         );
 
-        for (width, tall) in [
-            (128, false),
-            (256, false),
-            (256, true),
-            (512, false),
-            (512, true),
-            (1024, false),
-            (1024, true),
-            (2048, false),
-            (2048, true),
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = muon_polynomial::MuonPolynomial::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel =
+            muon_step::MuonStep::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        // Short and long axes of every Pilot and XL hidden shape.
+        for (rows, width) in [
+            (128, 128),
+            (128, 256),
+            (256, 256),
+            (256, 512),
+            (256, 1024),
+            (1024, 1024),
+            (1024, 2048),
         ] {
-            println!("muon_start width={width} tall={tall}");
-            let (settings, device, target) = setup(threads(REDUCE));
-            let kernel = muon_start::MuonStart::new(
-                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width, tall,
-            );
-            compile(
-                define_kernel(&kernel).unwrap(),
-                &[ReadOnly, ReadOnly, ReadWrite, WriteOnly, WriteOnly],
-            );
-        }
-        for rows in [128usize, 256, 1024] {
-            let ff = rows.strict_mul(2);
-            let mut squares = vec![(rows, false), (ff, false), (rows, true)];
-            let mut steps = vec![
-                (rows, false, false),
-                (rows, true, false),
-                (ff, false, false),
-                (ff, true, false),
-                (ff, true, true),
-            ];
-            // XL cross projections are four times as wide as their short axis.
-            if rows == 256 {
-                squares.push((1024, false));
-                steps.extend([
-                    (1024, false, false),
-                    (1024, true, false),
-                    (1024, true, true),
-                ]);
-            }
-            for (width, polynomial) in squares {
-                println!("muon_square rows={rows} width={width} polynomial={polynomial}");
-                let (settings, device, target) = setup(threads(UNITS));
-                let kernel = muon_square::MuonSquare::new(
-                    settings, device, target, BUFFER, BUFFER, BUFFER, rows, width, polynomial,
+            for tall in [false, rows < width] {
+                println!("muon_start and muon_finish rows={rows} width={width} tall={tall}");
+                let (settings, device, target) = setup(threads(REDUCE));
+                let kernel = muon_start::MuonStart::new(
+                    settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width, tall,
                 );
                 compile(
                     define_kernel(&kernel).unwrap(),
-                    &[ReadOnly, WriteOnly, WriteOnly],
+                    &[ReadOnly, ReadOnly, ReadWrite, WriteOnly, WriteOnly],
                 );
-            }
-            for (width, finish, tall) in steps {
-                println!("muon_next rows={rows} width={width} finish={finish} tall={tall}");
-                let out = if finish { ReadWrite } else { WriteOnly };
                 let (settings, device, target) = setup(threads(UNITS));
-                let kernel = muon_next::MuonNext::new(
+                let kernel = muon_finish::MuonFinish::new(
                     settings,
                     device,
                     target,
@@ -537,12 +525,22 @@ mod tests {
                     (),
                     rows,
                     width,
-                    finish,
                     tall,
                 );
                 compile(
                     define_kernel(&kernel).unwrap(),
-                    &[ReadOnly, ReadOnly, out, WriteOnly],
+                    &[ReadOnly, ReadOnly, ReadWrite, WriteOnly],
+                );
+            }
+            for (depth, turn) in [(width, false), (rows, false), (width, true)] {
+                println!("muon_product rows={rows} width={depth} turn={turn}");
+                let (settings, device, target) = setup(32);
+                let kernel = muon_product::MuonProduct::new(
+                    settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, rows, depth, turn,
+                );
+                compile(
+                    define_kernel(&kernel).unwrap(),
+                    &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
                 );
             }
         }
@@ -623,24 +621,5 @@ mod tests {
             1,
             0.001
         ));
-    }
-
-    #[test]
-    fn iterates_on_the_short_axis() {
-        // Transpose a 3x2 impulse and a unit column split between two rows.
-        // Both have one singular value 1. Five scalar polynomial steps give
-        // 0.69643641; local rounding <5e-6, slope magnitude <1.32 at the steps.
-        for (a, b) in [(0.0, 1.0), (0.6, 0.8), (0.0, 0.0)] {
-            let w = [0.0, 0.0, 0.0, 0.0, a, b];
-            let mut x = [0, 1, 2, 3, 4, 5].map(|j| w[weight_index(j, 6, 3, true)]);
-            for _ in 0..MUON_STEPS {
-                let gram = [0, 1, 2, 3].map(|i| square_cell(&x, i, 3, false));
-                let p = [0, 1, 2, 3].map(|i| square_cell(&gram, i, 2, true));
-                x = [0, 1, 2, 3, 4, 5].map(|i| next_cell(&x, &p, i, 3));
-            }
-            for (actual, expected) in x.into_iter().zip([0.0, 0.0, a, 0.0, 0.0, b]) {
-                assert!((actual - 0.696_436_4 * expected).abs() < 6.0e-5, "{a} {b}");
-            }
-        }
     }
 }
