@@ -134,6 +134,22 @@ On any failure (producer, limits, storage or interruption), reject the run. Neve
 use pending files; retry from verified input in fresh space. No crash durability
 or protection against hostile filesystem changes.
 
+The last report line covers only games kept in this run:
+
+- `starts` counts distinct split keys. `top` is the most common key's share
+  of games. `effective` is the number of equally common keys with the same
+  entropy: `exp(-sum(f ln f))` for key shares `f`, or zero without games.
+- `positions_10`, `positions_20` and `positions_40` count distinct board
+  hashes over games reaching that ply, counting from the emitted start.
+- `overlap_20` and `overlap_40` estimate how often a test game's board at
+  that ply appeared anywhere in train, including starts and final boards.
+  Count matches over sampled test games at each ply within this run only.
+  Both measures use Zobrist hashes; overlap samples hashes divisible by 16
+  (limit 67,108,864 sampled train positions, 512 MiB). Empty ratios read `0/0`.
+- `mate_white` and `mate_black` count mates delivered by each side.
+  `draw_rule` counts forced draws detected by `game::ending`; `unfinished`
+  counts remaining games regardless of the recorded result.
+
 **Check before reuse.** At publication, keep a trusted private copy of
 `ready/hashes` separately. Before use, even without the archive, run inside
 `ready` under the same shell rules with the approved variables and `trusted`

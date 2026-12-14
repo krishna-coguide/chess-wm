@@ -9,6 +9,9 @@ use std::path::Path;
 const SEEN_KEYS: u64 = 536_870_912;
 
 const FRAME_BYTES: usize = 262_144;
+const POSITIONS: usize = 67_108_864;
+const SAMPLE: u64 = 16;
+const CHECKPOINTS: [usize; 3] = [OPENING_PLIES, 20, 40];
 const GAMES: usize = 4_194_304;
 const OPENING_PLIES: usize = 10;
 
@@ -251,6 +254,91 @@ pub(crate) fn read_keys(path: &Path) -> io::Result<Vec<u64>> {
     return Ok(keys);
 }
 
+// Replay only kept lines, so a cut also resets the history used for endings.
+fn variety(sets: &[Vec<String>; 3]) -> io::Result<String> {
+    let mut starts = Vec::new();
+    let mut train = Vec::new();
+    let mut positions = [Vec::new(), Vec::new(), Vec::new()];
+    let mut overlap = [(0usize, 0usize); 2];
+    let (mut white, mut black, mut draw, mut unfinished) = (0usize, 0usize, 0usize, 0usize);
+    for (set, lines) in Set::ALL.into_iter().zip(sets) {
+        starts.try_reserve(lines.len())?;
+        for line in lines {
+            let (mut game, moves, start) = match line.split_once('\t') {
+                Some((fen, moves)) => (game::from_fen(fen).unwrap(), moves, 0),
+                None => (game::initial(), line.as_str(), OPENING_PLIES),
+            };
+            let mut tokens = moves.split(' ');
+            let start = tokens.clone().take(start).count();
+            loop {
+                let ply = game.events.len();
+                let key = game.board.zobrist_hash();
+                let sampled = key.is_multiple_of(SAMPLE);
+                if set == Set::Train && sampled {
+                    if train.len() == POSITIONS {
+                        return Err(ErrorKind::OutOfMemory.into());
+                    }
+                    train.try_reserve(1)?;
+                    train.push(key);
+                }
+                if ply == start {
+                    starts.push(split_key(&game));
+                }
+                if let Some(i) = CHECKPOINTS.iter().position(|&p| p == ply) {
+                    positions[i].try_reserve(1)?;
+                    positions[i].push(key);
+                    if set == Set::Test && i > 0 && sampled {
+                        let (hits, total) = &mut overlap[i.strict_sub(1)];
+                        *total = total.strict_add(1);
+                        *hits = hits.strict_add(usize::from(train.binary_search(&key).is_ok()));
+                    }
+                }
+                let Some(token) = tokens.next() else {
+                    break;
+                };
+                let mv = game::parse_uci(&game, token).unwrap();
+                game::play(&mut game, mv).unwrap();
+            }
+            let count = match game::ending(&game) {
+                Some(game::Outcome::Win { .. }) if game.events.last().unwrap().black => &mut black,
+                Some(game::Outcome::Win { .. }) => &mut white,
+                Some(game::Outcome::Draw(_)) => &mut draw,
+                None => &mut unfinished,
+            };
+            *count = count.strict_add(1);
+        }
+        if set == Set::Train {
+            train.sort_unstable();
+        }
+    }
+    starts.sort_unstable();
+    let games = starts.len();
+    let (mut distinct, mut top, mut entropy) = (0usize, 0usize, 0.0);
+    for group in starts.chunk_by(|a, b| a == b) {
+        distinct = distinct.strict_add(1);
+        top = top.max(group.len());
+        let share = group.len() as f64 / games as f64;
+        entropy -= share * share.ln();
+    }
+    let effective = if games == 0 { 0.0 } else { entropy.exp() };
+    let mut report = format!("starts {distinct} top {top}/{games} effective {effective:.2}");
+    for (ply, mut keys) in CHECKPOINTS.into_iter().zip(positions) {
+        let reached = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        write!(report, " positions_{ply} {}/{reached}", keys.len()).expect("writing to a string");
+    }
+    for (ply, (hits, sampled)) in CHECKPOINTS[1..].iter().zip(overlap) {
+        write!(report, " overlap_{ply} {hits}/{sampled}").expect("writing to a string");
+    }
+    write!(
+        report,
+        " mate_white {white} mate_black {black} draw_rule {draw} unfinished {unfinished}"
+    )
+    .expect("writing to a string");
+    return Ok(report);
+}
+
 pub(crate) fn read_games(
     input: &mut impl BufRead,
     form: Form,
@@ -335,8 +423,9 @@ pub(crate) fn read_games(
         keys.sort_unstable();
         keys.dedup();
     }
+    let variety = variety(&sets)?;
     let funnel = format!(
-        "frames {frames} skipped_variant {variant} skipped_start {starts} skipped_moves {illegal} skipped_length {length} duplicates {duplicates} seen {seen}"
+        "frames {frames} skipped_variant {variant} skipped_start {starts} skipped_moves {illegal} skipped_length {length} duplicates {duplicates} seen {seen}\n{variety}"
     );
     return Ok((sets, funnel, keys));
 }
@@ -371,7 +460,7 @@ mod tests {
         );
         assert!(validation.is_empty() && test.is_empty());
         assert_eq!(
-            funnel,
+            funnel.lines().next().unwrap(),
             "frames 8 skipped_variant 1 skipped_start 1 skipped_moves 1 skipped_length 1 duplicates 1 seen 0"
         );
     }
@@ -456,13 +545,34 @@ mod tests {
             let (sets, report, next) =
                 read_games(&mut input.as_bytes(), Form::Lines, &keys, !cut).unwrap();
             assert!(sets.iter().all(Vec::is_empty) && next.is_empty(), "{cut}");
-            assert!(report.ends_with("seen 1"), "{report}");
+            assert!(
+                report.contains("seen 1\nstarts 0 top 0/0 effective 0.00"),
+                "{report}"
+            );
         }
         let input = format!("{input}b1c3 b8c6 c3b1 c6b8 g1f3 g8f6 f3g1 f6g8 c2c4 e7e5 {REST}\n");
         let ([_, validation, _], _, keys) =
             read_games(&mut input.as_bytes(), Form::Lines, &[], true).unwrap();
         assert_eq!(validation.len(), 1);
         assert_eq!(keys.len(), 2);
+    }
+
+    #[test]
+    fn report_counts() {
+        let train = "rnbqkbnr/pppp1ppp/8/4p3/P7/8/1PPPPPPP/RNBQKBNR w KQkq - 0 2";
+        let test = "rnbqkbnr/ppppp1pp/5p2/8/P7/8/1PPPPPPP/RNBQKBNR w KQkq - 0 2";
+        let rest = "b1c3 b8c6 g1f3 g8h6 d2d3 d7d6 c1e3 c8e6 a1b1 a8b8 h2h3 h6f7 \
+            f1e2 f8e7 e1g1 e8g8 f3h4 h7h6";
+        let input = format!(
+            "{train}\tf2f3 b8c6 g2g4 d8h4\n{train}\te2e4 f7f6 {rest}\n\
+             {test}\te2e4 e7e5 {rest}\n{test}\td2d4 d7d5\n"
+        );
+        let (_, report, _) = read_games(&mut input.as_bytes(), Form::Lines, &[], false).unwrap();
+        assert_eq!(
+            report.lines().last().unwrap(),
+            "starts 2 top 2/4 effective 2.00 positions_10 1/2 positions_20 1/2 positions_40 0/0 \
+             overlap_20 1/1 overlap_40 0/0 mate_white 0 mate_black 1 draw_rule 0 unfinished 3"
+        );
     }
 
     #[test]
