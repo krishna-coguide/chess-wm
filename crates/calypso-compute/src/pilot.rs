@@ -342,13 +342,7 @@ impl Dispatch {
         let block =
             |d: &mut Self, weights: &Block<Projection>, x: &TensorHandle, map| -> io::Result<_> {
                 let (norm, inv) = d.norm(x, &weights.read.gain, rows)?;
-                let mut project = |w| {
-                    let out = d.project(&norm, w, rows)?;
-                    d.cast(&out)
-                };
-                let q = project(&weights.read.q)?;
-                let k = project(&weights.read.k)?;
-                let v = project(&weights.read.v)?;
+                let (q, k, v) = d.project_read(&norm, &weights.read, rows)?;
                 let a = d.dot(&heads, &q, &k, KEYS)?;
                 let next = d.normalize(&bank_heads, &model.shift, &a, map)?;
                 let joined = d.empty::<f32>(n)?;
