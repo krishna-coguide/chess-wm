@@ -86,8 +86,8 @@ fn forward() {
         }
         // Disjoint row and column contrasts select one old cell
         // through the odd transpose and its neighbor's right factor.
-        let (heads, a, e) = paired(d);
-        let (m, _) = d.transport(&heads, &a, &e, 0).unwrap();
+        let (_, a, e) = paired(d);
+        let (m, _) = d.transport(&a, &e, 0).unwrap();
         d.read_totals().unwrap();
         let values = d.read_values(&m).unwrap();
         let mut expected = vec![0.0f32; KEYS * maps::WIDTH];
@@ -146,7 +146,7 @@ fn check_bank(d: &mut Dispatch) {
     }
     let v = d.upload(v).unwrap();
     let [route_y, _, sc, a] = d.board_route(&shift, &qk, &qk, &v, &e, 2).unwrap();
-    let next = d.route_map(&compact, &a, &sc, e, 2).unwrap();
+    let next = d.route_map(&a, &sc, e, 2).unwrap();
     let (y, saved) = d.board_map(&shift, &qk, &qk, &v, &next.e, 2).unwrap();
     let h = d.upload(h).unwrap();
     let b = d.zeros(n / 4).unwrap();
@@ -207,7 +207,7 @@ fn check_policy(d: &mut Dispatch) {
 
 fn check_maps(d: &mut Dispatch) {
     let (heads, a, e) = paired(d);
-    let (_, transport) = d.transport(&heads, &a, &e, 0).unwrap();
+    let (_, transport) = d.transport(&a, &e, 0).unwrap();
     let n = KEYS * maps::WIDTH;
     let mut t = vec![0.0f32; n];
     let mut h = vec![0.0f32; n];
