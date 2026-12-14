@@ -189,6 +189,8 @@ let
       cat status lag > .status
       copy .status "$remote/status"
     fi
+    # The trainer replaces loss.live at each save; copy a snapshot.
+    if cp loss.live .live 2>/dev/null; then copy .live "$remote/live/loss.csv"; fi
   '';
 
   service = {

@@ -745,7 +745,7 @@ number of committed lines), a `kept` marker for the first save of a UTC
 day, and these CSVs:
 
 ```text
-loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped
+loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move
 heldout.csv  attempt,stage,source,games,moves,loss_per_move,fast_loss_per_move,score_ms,illegal_mass,illegal_top,fast_illegal_mass,fast_illegal_top
 ```
 
@@ -756,11 +756,16 @@ no illegal columns. Each loss segment starts after the preceding save.
 In `loss.csv`, `stage` and `file` list each file the update read,
 space-separated in first-read order, the stage with its game count
 (`S1:50 S2:6` with `train-0003.uci train-0000.uci`).
-`skipped=1` leaves loss and gradient norm empty. Time feed, passes and
+`pool_loss_per_move` splits the update's loss by pool, by ascending stage
+(`S1:2.1034 S2:2.3511`), from the same per-move losses; saves before it
+have no such column.
+`skipped=1` leaves losses and gradient norm empty. Time feed, passes and
 optimizer separately; the last update row's `save_ms` covers scoring
 through state sync. Each save logs mean milliseconds per attempt for that
 segment, from game feed through the checked update. Use wall time for
-end-to-end rates.
+end-to-end rates. Each update row not sealed in a save at once is also
+appended to `run/loss.live`, which holds only the header after each save
+and at start; the trainer never reads it.
 
 **Decay copy (lead only).** In a new private root, copy the list and the
 latest complete `run/saves/<attempt>/` including `state`, `cursor` and both
@@ -869,7 +874,8 @@ Two timers run every ten minutes, even with training stopped. A new save
 also starts an upload at once: saves appear by rename, and
 `calypso-xl-upload.path` watches `run/saves`. The upload timer retries
 failed copies, uploads a save sealed while another upload ran, and
-refreshes `status`. Prefetch
+refreshes `status` and `live/loss.csv` (a copy of `run/loss.live`, so
+per-update loss arrives within about ten minutes). Prefetch
 waits for `env` and `run.list`. Add one approved stage at a time: write
 `run.list.new` with the unchanged old text followed by the stage block,
 then `mv run.list.new run.list`. Keep a private copy for recovery.

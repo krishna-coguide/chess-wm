@@ -17,7 +17,7 @@ const DAY: u64 = 24 * HOUR;
 const WINDOW: usize = 100;
 const RISES: u64 = 3;
 const WARMUP: u64 = 1 << 21;
-const LOSS: &str = "attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped";
+const LOSS: &str = "attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move";
 
 struct Entry {
     stage: u64,
@@ -127,13 +127,13 @@ struct Open {
 }
 
 // The update being filled and the pools it reads. `next` runs ahead of the
-// committed cursors by the games in `games`; `files` counts them per listed
-// file in first-read order.
+// committed cursors by the games in `games`, each with its stage; `files`
+// counts them per listed file in first-read order.
 struct Pools {
     shares: Vec<u32>,
     next: Vec<Cursor>,
     open: Vec<Open>,
-    games: Vec<Record>,
+    games: Vec<(u64, Record)>,
     moves: usize,
     files: Vec<(usize, u64)>,
 }
@@ -262,15 +262,25 @@ fn read_fill(
             None => pools.files.push((c.file, 1)),
         }
         pools.moves = pools.moves.strict_add(n);
-        pools.games.push(game);
+        pools.games.push((stage, game));
     }
 }
 
+// Each game's stage and real moves, in packed order.
+type Order = Vec<(u64, usize)>;
+
 // Whole games in draw order, split into passes of at most `roots` real moves,
-// each sorted shortest first as read_batch does.
-fn split(games: Vec<Record>, roots: usize) -> io::Result<Vec<Batch>> {
+// each sorted shortest first as read_batch does, and their Order. The sort
+// moves each Record but not its decisions buffer, so the buffer address names
+// the game; sorting only the Records keeps the packed order, and so the
+// update, as it was.
+fn split(games: Vec<(u64, Record)>, roots: usize) -> io::Result<(Vec<Batch>, Order)> {
+    let stages = games
+        .iter()
+        .map(|(stage, game)| (game.decisions.as_ptr(), *stage))
+        .collect::<Vec<_>>();
     let mut passes: Vec<(Vec<Record>, usize)> = Vec::new();
-    for game in games {
+    for (_, game) in games {
         let n = game.decisions.len();
         match passes.last_mut() {
             Some((pass, moves)) if moves.strict_add(n) <= roots => {
@@ -280,13 +290,51 @@ fn split(games: Vec<Record>, roots: usize) -> io::Result<Vec<Batch>> {
             _ => passes.push((vec![game], n)),
         }
     }
-    return passes
+    let mut order = Vec::new();
+    let batches = passes
         .into_iter()
         .filter_map(|(mut pass, moves)| {
             pass.sort_unstable_by_key(|game| game.decisions.len());
+            order.extend(pass.iter().map(|game| {
+                let key = game.decisions.as_ptr();
+                let (_, stage) = stages
+                    .iter()
+                    .find(|(p, _)| *p == key)
+                    .expect("a split game");
+                (*stage, game.decisions.len())
+            }));
             pack(pass, moves).transpose()
         })
-        .collect();
+        .collect::<io::Result<_>>()?;
+    return Ok((batches, order));
+}
+
+// Each pool's mean loss per move, by ascending stage, from per-move losses
+// in packed order (`S1:2.1034 S2:2.3511`).
+fn pool_losses(games: &[(u64, usize)], losses: &[f32]) -> String {
+    let mut pools: Vec<(u64, f64, u32)> = Vec::new();
+    let mut start = 0usize;
+    for &(stage, n) in games {
+        let end = start.strict_add(n);
+        let sum = losses[start..end]
+            .iter()
+            .map(|&x| f64::from(x))
+            .sum::<f64>();
+        start = end;
+        let n = u32::try_from(n).expect("an update's moves fit in u32");
+        match pools.iter_mut().find(|(s, ..)| *s == stage) {
+            Some((_, total, count)) => {
+                *total += sum;
+                *count = count.strict_add(n);
+            }
+            None => pools.push((stage, sum, n)),
+        }
+    }
+    pools.sort_unstable_by_key(|&(stage, ..)| stage);
+    let means = pools
+        .iter()
+        .map(|&(stage, sum, n)| format!("S{stage}:{:.4}", sum / f64::from(n)));
+    return means.collect::<Vec<_>>().join(" ");
 }
 
 // Stages without every held-out file usable, and whether a later train file
@@ -326,6 +374,18 @@ fn write_file(
     write(&mut out)?;
     out.flush()?;
     return out.get_ref().sync_all();
+}
+
+// The rows since the last save, for upload only: the trainer never reads
+// them, and a resume redoes them.
+fn write_live(path: &Path) -> io::Result<BufWriter<File>> {
+    if path.try_exists()? {
+        fs::remove_file(path)?;
+    }
+    let mut out = BufWriter::new(File::create_new(path)?);
+    writeln!(out, "{LOSS}")?;
+    out.flush()?;
+    return Ok(out);
 }
 
 fn write_status(text: &str) -> io::Result<()> {
@@ -432,6 +492,7 @@ pub fn read_write_run(
 ) -> io::Result<String> {
     let saves = Path::new("saves");
     let staging = Path::new("saves/.staging");
+    let rows_since_save = Path::new("loss.live");
     if !saves.try_exists()? {
         fs::create_dir(saves)?;
     }
@@ -518,6 +579,7 @@ pub fn read_write_run(
         files: Vec::new(),
     };
     let mut rows = Vec::new();
+    let mut live = write_live(rows_since_save)?;
     let mut work_ms = 0.0;
     let mut recent = VecDeque::new();
     let mut saved_step = step;
@@ -545,7 +607,7 @@ pub fn read_write_run(
         if matches!(fill, Fill::Full) {
             let games = u64::try_from(pools.games.len()).expect("game count fits");
             let moves = u64::try_from(pools.moves).expect("move count fits");
-            let passes = split(std::mem::take(&mut pools.games), roots)?;
+            let (passes, order) = split(std::mem::take(&mut pools.games), roots)?;
             let (scale, last) = factor(
                 p.moves.strict_add(p.skipped_moves).strict_add(moves),
                 state.step.strict_sub(step),
@@ -558,12 +620,16 @@ pub fn read_write_run(
             let outcome = d.read_accumulation(&state, &model, passes, attempt, depth)?;
             let passed = clock();
             let skipped = u8::from(outcome.is_none());
-            let (loss, norm) = if let Some((gradient, mean, norm)) = outcome {
+            let (loss, norm, pool_loss) = if let Some((gradient, mean, norm, losses)) = outcome {
                 drop(model);
                 model = d.read_update(&mut state, gradient, scale, multiplier)?;
                 p.trained = p.trained.strict_add(games);
                 p.moves = p.moves.strict_add(moves);
-                (mean.to_string(), norm.to_string())
+                (
+                    mean.to_string(),
+                    norm.to_string(),
+                    pool_losses(&order, &losses),
+                )
             } else {
                 p.skips = p.skips.strict_add(1);
                 p.skipped = p.skipped.strict_add(games);
@@ -571,7 +637,7 @@ pub fn read_write_run(
                 if veto(&mut p.vetoes, passed) {
                     halt = Some("stopped: veto limit");
                 }
-                (String::new(), String::new())
+                (String::new(), String::new(), String::new())
             };
             p.cursors = pools.next.clone();
             memory(attempt == newest.unwrap_or(0).strict_add(1))?;
@@ -596,7 +662,7 @@ pub fn read_write_run(
             );
             pools.files.clear();
             pools.moves = 0;
-            rows.push((row, skipped));
+            rows.push((row, skipped, pool_loss));
             if recent.len() == WINDOW {
                 recent.pop_front();
             }
@@ -704,21 +770,28 @@ pub fn read_write_run(
             let n = rows.len();
             write_file(&staging.join("loss.csv"), |out| {
                 writeln!(out, "{LOSS}")?;
-                for (i, (row, skipped)) in (1..).zip(rows.drain(..)) {
+                for (i, (row, skipped, pool_loss)) in (1..).zip(rows.drain(..)) {
                     let ms = if i == n { elapsed } else { 0 };
-                    writeln!(out, "{row},{ms},{skipped}")?;
+                    writeln!(out, "{row},{ms},{skipped},{pool_loss}")?;
                 }
                 Ok(())
             })?;
             File::open(staging)?.sync_all()?;
             fs::rename(staging, saves.join(format!("{attempt:010}")))?;
             File::open(saves)?.sync_all()?;
+            live = write_live(rows_since_save)?;
             let mean = work_ms / f64::from(u32::try_from(n).expect("attempt count fits"));
             report(format!(
                 "saved attempt={attempt} mean_ms_per_update={mean:.3}{gap}"
             ));
             work_ms = 0.0;
             timer = now;
+        }
+        // Every update that waits, stops or completes the run seals a save
+        // that drains `rows`, so a row left is this update's, unsaved.
+        if let Some((row, skipped, pool_loss)) = rows.last() {
+            writeln!(live, "{row},0,{skipped},{pool_loss}")?;
+            live.flush()?;
         }
         let short = complete && !stop && matches!(until, RunLimit::Decay(_));
         let mode = match (halt, complete, stop, waiting) {
@@ -811,6 +884,31 @@ mod tests {
         }
     }
 
+    // Each save and each start leave only the header; appended rows follow it.
+    #[test]
+    fn live_rows() {
+        let path = std::env::temp_dir().join(format!("live_rows-{}", std::process::id()));
+        for prior in [None, Some("header\n1,old\n")] {
+            if let Some(text) = prior {
+                write_file(&path, |out| out.write_all(text.as_bytes())).unwrap();
+            }
+            let mut live = write_live(&path).unwrap();
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!("{LOSS}\n"),
+                "{prior:?}"
+            );
+            writeln!(live, "2,new").unwrap();
+            live.flush().unwrap();
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!("{LOSS}\n2,new\n"),
+                "{prior:?}"
+            );
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
     #[test]
     fn pool_weights() {
         for (pools, kept) in [
@@ -831,13 +929,30 @@ mod tests {
     #[test]
     fn whole_passes() {
         let mut input = "e2e4 e7e5 g1f3\ne2e4 e7e5\nd2d4 d7d5\nd2d4 d7d5 c2c4\n".as_bytes();
-        let games = (0..4)
-            .map(|_| read_game(&mut input).unwrap().unwrap())
+        let games = (1..5)
+            .map(|stage| (stage, read_game(&mut input).unwrap().unwrap()))
             .collect();
-        let passes = split(games, 5).unwrap();
+        let (passes, order) = split(games, 5).unwrap();
         let sizes = passes.iter().map(|b| (b.games, b.targets.len()));
         assert_eq!(sizes.collect::<Vec<_>>(), [(2, 5), (2, 5)]);
         assert_eq!(passes[0].bounds[..4], [0, 2, 0, 2]);
+        assert_eq!(order, [(2, 2), (1, 3), (3, 2), (4, 3)]);
+    }
+
+    #[test]
+    fn losses_by_pool() {
+        for (games, losses, expected) in [
+            (
+                &[(2, 2), (1, 3)][..],
+                &[1.0, 2.0, 3.0, 4.0, 5.0][..],
+                "S1:4.0000 S2:1.5000",
+            ),
+            (&[(1, 1), (1, 2)], &[0.5, 1.0, 2.0], "S1:1.1667"),
+            (&[(10, 1), (2, 1)], &[1.0, 2.0], "S2:2.0000 S10:1.0000"),
+            (&[], &[], ""),
+        ] {
+            assert_eq!(pool_losses(games, losses), expected, "{games:?}");
+        }
     }
 
     // Two pools at equal weight, four real moves (two games) per update. S2
@@ -902,7 +1017,7 @@ mod tests {
                         pools
                             .games
                             .drain(..)
-                            .map(|g| (*attempt, format!("{:?}", g.events))),
+                            .map(|(_, g)| (*attempt, format!("{:?}", g.events))),
                     );
                     p.cursors = pools.next.clone();
                     (pools.moves, pools.files) = (0, Vec::new());
