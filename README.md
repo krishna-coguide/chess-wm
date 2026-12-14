@@ -8,7 +8,7 @@ There is no trained player. The `chess-wm` binary only starts, logs and stops.
 ```text
  crates/chess-wm/     the composition root (main.rs -> lib.rs::run)
  crates/game/         checked replay, decision inputs and legal move selection
- crates/game-records/ private monthly selection and whole-game replay
+ crates/game-records/ private engine game conversion and whole-game replay
  crates/calypso-compute/
                       CubeCL kernels and opt-in Pilot scoring and training
  libs/                every direct dependency, a git submodule at a release tag
@@ -45,49 +45,58 @@ nix build              # the package, built with stable Rust
 ## Private game records
 
 Get separate lead approval before obtaining or processing real data. Use one
-intact recent Lichess rated standard monthly export (2025 onward). Keep
-source, work, reports and records private outside Git. Moves can identify
-players. Match accounts only in memory for this run. No unprotected swap,
-tracing, raw diagnostic capture or competing writers.
+[Stockfish fishtest PGN](https://huggingface.co/datasets/official-stockfish/fishtest_pgns)
+(dataset card: LGPL-3.0, revision `a11434f5ccdc5b7ad9ce4266b5cf6aa1dc4e29d0`).
+Record its path and compressed SHA-256 (`lfs.oid` from the tree API at that
+revision) in a private manifest. Use standard chess only: check the matching
+test `.json` at that revision and exclude `args.book` containing `FRC` or
+`960` (case insensitive). Keep source, work, reports and records private
+outside Git. No unprotected swap, tracing, raw diagnostics or competing writers.
 
-- Ordinary `Rated Blitz game`, standard start, `180+2`, `Normal` finish.
-  Both pregame ratings 2400–4000, distinct named seats (case ignored),
-  no unknowns, BOT title, tournament or setup. Titles and rating changes cannot qualify
-  a seat. Only the [ordered export subset](crates/game-records/src/archive.rs):
-  headers, blank line, one movetext line, blank line, all LF terminated.
-- Require matching UTC dates and valid time, 2–599 plies (possible
-  source cutoff at 600), exact legal SAN throughout and matching results
-  consistent with `game::ending`. Resignation or agreement can end live play.
-  Each seat's first displayed clock must be 180 seconds, then 2 through its
-  previous reading plus 2, even on a live last ply. Only a forced final ply
-  uses 0 through previous instead. Compression and rounding can show +3;
-  we reject it. A low final clock on a source draw at 100 reversible plies
-  can also fail: local automatic draw at 150, not 100 (mate first).
-- Count and skip whole bad games, never salvage prefixes. Count matching
-  copies once by case-sensitive Site key. Broken framing or a candidate key
-  conflicting with another candidate or a recognized rejected claim aborts.
-- Each seat needs ≥20 distinct such games across ≥7 UTC start days in days
-  1–14, either color. Freeze that evidence regardless of archive order. Only
-  later games passing both seats supply targets: days 15–24 train, 25–26
-  validation, 27–end test. For identical complete moves regardless of result,
-  keep all distinct games in the earliest eligible set only. Sort by move line.
+Use `records prepare <pgn|san|lines> <seen-keys> [10]` with LF-terminated input:
 
-Yield is unknown. Active players and normal finishes are favored. No proof of
-official non-provisional status or unaided human play. Don't pool months or assume unseen
-players, positions or families. See [source limits](docs/calypso/learning.md#sources-and-limits).
+- `pgn`: tag lines, an optional blank line, then movetext through a result token
+  (including `*`) and a blank line or EOF. Missing frames or broken framing
+  abort the run. Append `0 1` to four-field PGN starts.
+- `san`: one game per line from the standard start, numbered SAN (`1.e4 e5`
+  or `1. e4 e5`), optional result including `0.5-0.5`.
+- `lines`: one game per line in the reader's UCI form below, with or without FEN.
+  Both line forms require at least one valid game before checking earlier keys.
 
-**Prepare one month (rules v1).** Build from the worktree with
+The [converter](crates/game-records/src/archive.rs) applies these rules:
+
+- Count and skip whole games for a variant other than Standard or normal,
+  invalid start, failed move replay or length outside 2–599 plies. Omit the
+  standard initial FEN. Ignore SAN comments, check suffixes and results;
+  keep adjudicated and unfinished games that replay.
+- Optional `10` requires input without FEN. After full replay, skip games
+  shorter than 12 plies; write the rest from the FEN after ten plies,
+  discarding earlier history. This does not change the set.
+- Supply concatenated `keys` files from earlier runs, or `/dev/null` for
+  the first. Limit: 536,870,912 little-endian u64 values (4 GiB). Hash the
+  complete canonical line and the emitted line without LF using FNV-1a 64.
+  Drop a game if either hash was seen earlier. Within the run deduplicate
+  by full hash then emitted hash; order by emitted hash. Write their sorted
+  unique union for kept games to `keys`. If every valid game was seen,
+  preparation succeeds with empty sets and empty `keys`. Hash collisions
+  can cost games (about 0.001 expected false drops over 170 million games).
+- Split by supplied start or, without FEN, the position after ten plies
+  (final position if shorter). Hash the first four canonical FEN fields,
+  writing `-` for en passant unless a legal capture exists. Take the high
+  64 bits of the FNV-1a 64 hash times 100: 0 validation, 1 test, otherwise
+  train (98/1/1 target shares, not quotas). Never train on test. Equal keys
+  stay together, but other positions can overlap. See [source limits](docs/calypso/learning.md#sources-and-limits).
+
+**Prepare one file.** Build from the worktree with
 `nix develop -c cargo build --locked --release -p game-records --example records`.
-Record the exact code revision privately. Check for Bash, GNU grep, cmp and
-coreutils supporting the `mv` options below, and zstd with `--no-pass-through`;
-don't assume the dev shell supplies them all. Budget 24 GiB available RAM
-including decoder (not a guarantee) and ≥5 GiB extra disk above safety margins
-after input. Limits: 64 KiB each for headers with separator and movetext line
-including LF, 134,217,728 rejected keys, 1,048,576 candidates before deduplication.
+Record the exact code revision privately. Check for Bash, GNU grep, cmp,
+gzip and coreutils supporting the `mv` options below. Allow space for all
+outputs and memory for all retained lines: at most 4,194,304 games before
+deduplication, with a 256 KiB input frame or line budget.
 
-In a private directory on one filesystem with immutable `source.zst` and no
+In a private directory on one filesystem with immutable `source.pgn.gz` and no
 `ready`, supply trusted variables: `tool` absolute path to `target/release/examples/records`,
-`month` as YYYY-MM and `digest` the published lowercase SHA-256 for that month.
+`path` the manifest path and `digest` the published lowercase SHA-256.
 Use standalone noninteractive Bash with no inherited traps, never sourced or
 conditional (`if`, `&&`, `||` can disable error handling). Check exit status.
 
@@ -98,17 +107,17 @@ set -euo pipefail
 umask 077
 ulimit -c 0
 [[ $digest =~ ^[0-9a-f]{64}$ ]]
-printf '%s  source.zst\n' "$digest" | sha256sum --check --strict --status
+printf '%s  source.pgn.gz\n' "$digest" | sha256sum --check --strict --status
 stage=$(mktemp -d ./pending.XXXXXXXX)
 (
   cd "$stage"
-  zstd -dc --no-pass-through < ../source.zst | "$tool" prepare "$month" > report
+  gzip -dc < ../source.pgn.gz | "$tool" prepare pgn /dev/null > report
   head -n 3 report > expected
   "$tool" check | cmp -s expected -
   cat report
-  printf 'v1 %s %s\n' "$month" "$digest" > source
-  sha256sum source report train.uci validation.uci test.uci > hashes
-  sha256sum source report train.uci validation.uci test.uci | cmp -s hashes -
+  printf 'a11434f5ccdc5b7ad9ce4266b5cf6aa1dc4e29d0 %s %s\n' "$path" "$digest" > source
+  sha256sum source report keys train.uci validation.uci test.uci > hashes
+  sha256sum source report keys train.uci validation.uci test.uci | cmp -s hashes -
   ok=$(grep -c ' ok$' expected)
   test "$ok" = 3
   rm -- expected
@@ -116,15 +125,30 @@ stage=$(mktemp -d ./pending.XXXXXXXX)
 mv -T --no-copy --update=none-fail "$stage" ready
 ```
 
-`prepare` streams decompressed input into `read_write_month`; `check` calls
+`prepare` streams decompressed input into `read_write_games`; `check` calls
 `read_sets` to replay; `cmp` compares counts. Each set reports
 filename, games, decisions and status. Check the arithmetic: frames equal
-all first rejections plus duplicates, early and the three later counts;
-`later_both` equals omitted plus all saved games. Empty sets report `shortfall`
-even with successful tool exit. Never relax selection. On any failure (including
-producer, limits, storage, interruption or shortfall), reject the run. Never
+skips plus duplicates plus seen plus saved games. Empty sets report `shortfall`
+even with successful tool exit. For this one-file recipe reject a shortfall.
+On any failure (producer, limits, storage or interruption), reject the run. Never
 use pending files; retry from verified input in fresh space. No crash durability
 or protection against hostile filesystem changes.
+
+The last report line covers only games kept in this run:
+
+- `starts` counts distinct split keys. `top` is the most common key's share
+  of games. `effective` is the number of equally common keys with the same
+  entropy: `exp(-sum(f ln f))` for key shares `f`, or zero without games.
+- `positions_10`, `positions_20` and `positions_40` count distinct board
+  hashes over games reaching that ply, counting from the emitted start.
+- `overlap_20` and `overlap_40` estimate how often a test game's board at
+  that ply appeared anywhere in train, including starts and final boards.
+  Count matches over sampled test games at each ply within this run only.
+  Both measures use Zobrist hashes; overlap samples hashes divisible by 16
+  (limit 67,108,864 sampled train positions, 512 MiB). Empty ratios read `0/0`.
+- `mate_white` and `mate_black` count mates delivered by each side.
+  `draw_rule` counts forced draws detected by `game::ending`; `unfinished`
+  counts remaining games regardless of the recorded result.
 
 **Check before reuse.** At publication, keep a trusted private copy of
 `ready/hashes` separately. Before use, even without the archive, run inside
@@ -138,8 +162,8 @@ set -euo pipefail
 umask 077
 ulimit -c 0
 cmp -s hashes "$trusted"
-printf 'v1 %s %s\n' "$month" "$digest" | cmp -s source -
-sha256sum source report train.uci validation.uci test.uci | cmp -s hashes -
+printf 'a11434f5ccdc5b7ad9ce4266b5cf6aa1dc4e29d0 %s %s\n' "$path" "$digest" | cmp -s source -
+sha256sum source report keys train.uci validation.uci test.uci | cmp -s hashes -
 expected=$(mktemp ../expected.XXXXXXXX)
 head -n 3 report > "$expected"
 "$tool" check | cmp -s "$expected" -
@@ -158,6 +182,370 @@ For every ply `t` from zero, including forced and last moves, use only
 `record.decisions[t].rows` (current and up to three previous boards in mover
 frame, actual side). The mover-frame `target` is for loss only. No future
 length, other games, metadata or legal hints. See [one decision](docs/calypso/player.md#one-decision).
+
+### Stream one stage
+
+Use the [engine curriculum](docs/calypso/learning.md#engine-curriculum) in order.
+Keep a private, approved `list` and a separate trusted copy. Append only;
+never edit a sealed row. One LF line per batch, single spaces, no header:
+
+```text
+NNNNN Sx source URL SHA256 bytes offset count form cut
+```
+
+Start at `00001`, no gaps. Use decimal byte and row counts (no padding),
+`offset` rows skipped, then `count` rows in file order **before** filtering;
+`0 0` means the whole file for PGN only. Count CSV rows after its header.
+Use `-` for no cut. Download a split file again for each range; keep splits
+within one tier. Pin these Hugging Face datasets (repository, revision, path):
+
+```text
+fishtest pgn   -  official-stockfish/fishtest_pgns       a11434f5ccdc5b7ad9ce4266b5cf6aa1dc4e29d0 YY-MM-DD/id/id.pgn.gz
+laion    lines -  laion/strategic_game_chess              2895b6e29b40eaa88d5eb603d29aafc90058b740 chess_game_NNNN.parquet
+lc0      lines -  groloch/lc0_games                      86f5088085f16a94192bae1de4dce29a366c3fc1 data/train-NNNNN-of-00050.parquet
+pawn     lines 10 thomas-schweich/pawn-stockfish-100m    7836c4977e5cb878c0d50d559d9662bdf0004598 train/tier/data-NNNNN-of-MMMMM.parquet
+noise    san   10 Zual/chessGPT                          566de15e297d53b6b138a157312520201e69382a chess_games_with_5noise.csv
+```
+
+- Page `https://huggingface.co/api/datasets/REPO/tree/REV?recursive=true`
+  with `curl -q -fsS -o page -w '%header{link}'`, following `rel="next"`
+  within that tree to exhaustion. Take `.path`, `.size`, `.lfs.oid` (not
+  `.oid` or `.xetHash`) via `jq`, sorted by path in the C locale. Use
+  `https://huggingface.co/datasets/REPO/resolve/REV/PATH`; skip files
+  without a published SHA-256. For fishtest, sample every k-th file by
+  directory date then id. Fetch its matching `id.json` at the same revision;
+  check `git hash-object` against that Git blob's tree `.oid` and require
+  `jq -e '.args.book | test("FRC|960";"i") | not'` before listing the PGN.
+- For `tcec pgn -` take `TCEC-everything-compact.zip` from the
+  [S29-final release](https://github.com/TCEC-Chess/tcecgames/releases/tag/S29-final).
+  Record the asset's `browser_download_url`, `size` and `digest` (remove
+  `sha256:`) from `https://api.github.com/repos/TCEC-Chess/tcecgames/releases/tags/S29-final`.
+  Keep only traditional competition games. Leave uncertain licences or
+  origins out pending lead review.
+
+Use the one-file shell rules and release tool above. Also require Linux
+`flock`, `curl`, `jq`, `unzip`, GNU awk, sed and findutils, OpenSSL, zstd
+and the dev shell's DuckDB. Record versions. In a dedicated private directory
+with `list` through the current stage and an initially empty `batches/`, save
+both following blocks together as `stream` and export `tool`. Run through
+the **last** approved row number, e.g. `bash stream 00008` for rows 1–8.
+To work serially, advance by just one row per invocation. Review every exit
+and report. Confirm the current stage before appending the next.
+
+The directory lock excludes other writers. Fetch up to two files ahead.
+Prepare strictly in list order: include **every** earlier row's checked keys,
+even while it finishes. Allow eight concurrent replays and compressions;
+only the parent seals, in order. On a failed check discard that batch **and
+all later work** because its keys informed their decisions. Never skip over
+an unsealed row. After failure or interruption wait for children to stop,
+verify the approved list and retained manifests, then repeat the command:
+it keeps the sealed prefix, removes unsealed scratch and starts there.
+
+Before each fetch `space` charges all outstanding batches again against
+`df -B1`: keep over 100 GiB available and usage below 90% even after rounding.
+Allow each download plus 11 GiB (4 GiB earlier keys, 4.2M games × 1,500 bytes
+for plain, compressed and new keys, plus slack). For mixing allow 750 bytes
+per game for compressed parts and outputs together, 6 GiB for a split or
+overlap run and seeds, plus 2 GiB per concurrent replay. These are
+[sample-based estimates](docs/calypso/learning.md#conversion-cost), not bounds.
+Reprice if measured sizes exceed them. Budget RAM for earlier keys, retained
+lines and position samples, or three simultaneous in-memory shuffles of about
+1 GB each plus compressors. Limit the run to 24 CPUs, including children.
+
+```bash
+exec 3>&2 2>/dev/null
+trap 'echo "Private stream failed" >&3' ERR
+set -euo pipefail
+umask 077
+ulimit -c 0
+export LC_ALL=C
+exec 9<.
+flock -n 9
+
+space() {
+  local used free
+  df -B1 --output=used,avail . | tail -1 | (
+    read -r used free
+    (( free - $1 > 100 * 1024**3 && 100 * (used + $1) <= 89 * (used + free) ))
+  )
+}
+
+# Match the entire sealed prefix to the list before using any keys.
+shopt -s nullglob
+sealed=(batches/[0-9]*)
+shopt -u nullglob
+mapfile -t rows < list
+keys=()
+for i in "${!rows[@]}"; do
+  read -r id stage src url sha bytes off n form cut <<< "${rows[i]}"
+  printf -v want '%05d' "$((i+1))"
+  [[ $id == "$want" && $stage =~ ^S[0-4]$ ]]
+  dir=batches/$id-$stage-$src
+  dirs[i]=$dir
+  if (( i >= ${#sealed[@]} )); then continue; fi
+  [[ ${sealed[i]} == "$dir" ]]
+  read -r line < "$dir/source"
+  [[ $line == "${rows[i]}" ]]
+  keys+=("$dir/keys")
+done
+(( ${#keys[@]} == ${#sealed[@]} ))
+verify() {
+  if (( ${#keys[@]} )); then
+    gawk 'BEGIN {split("keys source report", names)}
+          FNR <= 3 {if ($2 != names[FNR]) exit 1; print $1 "  " gensub(/SHA256SUMS$/,$2,1,FILENAME)}
+          ENDFILE {if (FNR < 3) exit 1}' "${keys[@]/%keys/SHA256SUMS}" |
+      sha256sum --check --strict --status
+  fi
+}
+verify
+
+if [[ $1 =~ ^[0-9]{5}$ ]]; then
+  first=${#keys[@]}
+  end=$((10#$1))
+  (( end > 0 && end <= ${#rows[@]} ))
+  if (( end <= first )); then exit 0; fi
+  rm -rf -- batches/pending.*
+  tmp=$(mktemp -d batches/pending.XXXXXXXX)
+  trap 'wait; rm -rf -- "$tmp"' EXIT
+  mkdir "$tmp/downloads"
+  ahead=2 behind=8 reserved=0
+  for ((step=first; step<end+ahead+behind; step++)); do
+    # Only the parent can publish, in order, after each check succeeds.
+    j=$((step-ahead-behind))
+    if (( j >= first )); then
+      wait "${finish[j]}"
+      mv -T --no-copy --update=none-fail "$tmp/$j" "${dirs[j]}"
+      keys[j]=${dirs[j]}/keys
+      reserved=$((reserved-price[j]))
+    fi
+    if (( step < end )); then
+      read -r id stage src url sha bytes off n form cut <<< "${rows[step]}"
+      [[ ! -e $stage && $sha =~ ^[a-f0-9]{64}$ && $bytes =~ ^[1-9][0-9]*$ ]]
+      price[step]=$((bytes + 11 * 1024**3))
+      reserved=$((reserved+price[step]))
+      space "$reserved"
+      (
+        cd "$tmp/downloads"
+        curl -q -fsSL --max-filesize "$bytes" -o "$step" "$url"
+        printf '%s  %s\n' "$sha" "$step" | sha256sum --check --strict --status
+      ) &
+      fetch[step]=$!
+    fi
+    i=$((step-ahead))
+    if (( i < first || i >= end )); then continue; fi
+    wait "${fetch[i]}"
+    read -r id stage src url sha bytes off n form cut <<< "${rows[i]}"
+    mkdir "$tmp/$i"
+    mv "$tmp/downloads/$i" "$tmp/$i/input"
+    verify
+    cat "${keys[@]}" </dev/null > "$tmp/$i/seen"
+    (
+      cd "$tmp/$i"
+      printf '%s\n' "${rows[i]}" > source
+      case $src in
+        fishtest) decode=(gzip -dc input) ;;
+        tcec) decode=(unzip -p input TCEC-everything-compet-traditional.pgn) ;;
+        noise)
+          csv() { tail -n +2 input | sed -n "$((off+1)),$((off+n))p" | tr -d ';\r'; }
+          decode=(csv) ;;
+        laion|lc0|pawn)
+          case $src in
+            laion) moves="array_to_string(Moves,' ')"; reason="'keep'" ;;
+            pawn) moves="array_to_string(uci,' ')"
+                  reason="CASE WHEN outcome_token <> 1973 THEN 'keep' ELSE 'cap' END" ;;
+            lc0) moves=moves
+                 reason="CASE WHEN variant IS DISTINCT FROM 'normal' THEN 'variant'
+                       WHEN coalesce(start_fen,'') <> '' THEN 'start'
+                       WHEN len(string_split(moves,' ')) = 450 THEN 'cap'
+                       ELSE 'keep' END" ;;
+          esac
+          query="SET threads=1; CREATE VIEW games AS SELECT $moves AS line, $reason AS reason
+               FROM read_parquet('input') LIMIT $n OFFSET $off;"
+          counts="$query SELECT reason,count(*) FROM games GROUP BY reason ORDER BY reason;"
+          printf '%s\n' "$counts" >> source
+          duckdb -init /dev/null -csv -c "$counts" >> source
+          decode=(duckdb -init /dev/null -c "$query COPY (SELECT line FROM games WHERE reason='keep')
+                  TO '/dev/stdout' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '')") ;;
+        *) false ;;
+      esac
+      args=("$form" "$PWD/seen")
+      if [[ $cut != - ]]; then args+=("$cut"); fi
+      "${decode[@]}" | "$tool" prepare "${args[@]}" > report
+      rm -- input seen
+      sha256sum keys source report > SHA256SUMS
+    )
+    keys+=("$tmp/$i/keys")
+    (
+      cd "$tmp/$i"
+      head -n 3 report > expected
+      "$tool" check | cmp -s expected -
+      rm -- expected
+      zstd -q -T1 --rm *.uci
+      sha256sum *.uci.zst >> SHA256SUMS
+      sha256sum --check --strict --status SHA256SUMS
+    ) &
+    finish[i]=$!
+  done
+  exit 0
+fi
+```
+
+`source` records the row and, for Parquet, the filter counts (`cap` means
+PAWN's length-limit token 1973 or exactly 450 plies for Lc0; unlisted
+reasons count as zero). For Lc0, exclude variants first, then supplied
+starts, then the cap; don't filter by result. Check `keep` against `frames`.
+For CSV check `frames` against `count`. Empty sets and an all-`seen` batch
+are valid. Stop and report broken files, any unexplained count difference,
+`seen` above 1% or skip or duplicate rates over twice the sample. Don't
+move past a missing or changed seal. Keep `keys`, `source`, `report` and
+`SHA256SUMS` even if approved to retire set files after a stage is secure.
+
+### Mix a stage
+
+Confirm [source totals and shares](docs/calypso/learning.md#engine-curriculum)
+before mixing. Use `bash stream S1` for stage one, and similarly through S4.
+Split intact train lines round-robin per batch into approximately million-game
+parts. Compress scratch pieces serially, then shuffle three parts at once.
+Replay up to eight files concurrently with separate scratch directories.
+For each output use 32 MiB of AES-256-CTR keystream with zero IV and key
+SHA-256 of `stage/name` (e.g. `S1/train-0000`, no LF). Keep the same tool
+versions, sort order and part count for repeatability.
+
+```bash
+# Mix only the last stage, after sealing its entire approved list.
+[[ $1 == "$stage" && ${#keys[@]} == ${#rows[@]} ]]
+if [[ -d $stage ]]; then exit 0; fi
+rm -rf -- "pending-$stage"
+batches=(batches/*-"$stage"-*)
+games=$(gawk 'FNR<=3 {g+=$2} END {print g}' "${batches[@]/%//report}")
+parts=$(((games+999999)/1000000))
+checks=8
+space "$((games * 750 + (6 + 2 * checks) * 1024**3))"
+mkdir "pending-$stage"
+(
+  cd "pending-$stage"
+  mkdir work
+  for b in ../batches/*-"$stage"-*; do
+    (cd "$b"; sha256sum keys source report *.uci.zst | cmp -s SHA256SUMS -)
+    src=${b##*-}
+    gawk -v s="$src" 'NR<=3 {sub(/\.uci$/,"",$1); print s,$1,$2,$3}' "$b/report" >> work/before
+    tail -2 "$b/report" >> "work/funnel-$src"
+    zstdcat "$b/train.uci.zst" | split -d -a 4 -n r/"$parts" - work/plain-
+    for plain in work/plain-*; do
+      part=train-${plain##*-}
+      mkdir -p "work/$part"
+      gawk -v s="$src" '{p+=NF-(index($0,"\t") ? 6 : 0)} END {print s,NR,p+0}' \
+        "$plain" >> "work/$part.counts"
+      zstd -q -c -T4 "$plain" >> "work/$part/$src.zst"
+      rm -- "$plain"
+    done
+  done
+
+  shuffle() {
+    local file=$1 hash
+    shift
+    hash=$(printf '%s' "$stage/$file" | sha256sum)
+    head -c 32M /dev/zero | openssl enc -aes-256-ctr -nosalt -K "${hash%% *}" \
+      -iv 00000000000000000000000000000000 > "work/$file.seed"
+    zstdcat "$@" | shuf --random-source="work/$file.seed" | zstd -q -T4 > "$file.uci.zst"
+    rm -- "work/$file.seed"
+  }
+  export stage
+  export -f shuffle
+  printf '%s\n' work/train-*.counts | xargs -P 3 -n 1 bash -c '
+    set -euo pipefail
+    part=${1%.counts}
+    shuffle "${part#work/}" "$part"/*.zst' _
+
+  for f in work/funnel-*; do
+    src=${f#work/funnel-}
+    for set in validation test; do
+      gawk -v s="$src" -v t="$set" '$1==s && $2==t {g+=$3;p+=$4} END {print s,g,p}' \
+        work/before > "work/$set-$src.counts"
+      shuffle "$set-$src" ../batches/*-"$stage"-"$src"/"$set.uci.zst"
+    done
+  done
+
+  export tool
+  printf '%s\n' *.uci.zst | xargs -P "$checks" -n 1 bash -c '
+    set -euo pipefail
+    mkdir "work/$1"
+    cd "work/$1"
+    touch train.uci validation.uci test.uci
+    zstdcat "../../$1" > "${1%%-*}.uci"
+    "$tool" check > "../$1.replay"
+    rm -- *.uci' _
+  for path in *.uci.zst; do
+    name=${path%.uci.zst}
+    sha=$(sha256sum "$path")
+    gawk -v file="$path" -v sha="${sha%% *}" -v set="${name%%-*}" '
+      NR==FNR {if ($1==set".uci") {games=$2; plies=$3}; next}
+      {g[$1]+=$2; p[$1]+=$3; G+=$2; P+=$3}
+      END {
+        if (G!=games || P!=plies) exit 1
+        printf "file %s %s %d %d", file,sha,G,P
+        PROCINFO["sorted_in"]="@ind_str_asc"
+        for (s in g) {
+          printf " %s %d %d", s,g[s],p[s]
+          print s,set,g[s],p[s] >> "work/after"
+        }
+        print ""
+      }' "work/$path.replay" "work/$name.counts" >> work/totals
+  done
+  for side in before after; do
+    gawk '{k=$1" "$2; g[k]+=$3; p[k]+=$4}
+          END {for(k in g) print k,g[k],p[k]}' "work/$side" | sort > "work/$side.sum"
+  done
+  cmp -s work/before.sum work/after.sum
+  sed 's/^/set /' work/after.sum >> work/totals
+  gawk '{g+=$3; if ($1~/^(laion|lc0|tcec)$/) n+=$3; if ($1~/^(noise|pawn)$/) m+=$3}
+        END {printf "shares normal %.4f mistakes %.4f\n", n/g,m/g}' work/after.sum >> work/totals
+  for f in work/funnel-*; do
+    src=${f#work/funnel-}
+    gawk -v s="$src" '
+      NR==FNR {if ($1==s) {g+=$3;p+=$4}; next}
+      {for (i=($1=="frames" ? 1 : 17); i<=NF; i+=2) a[$i]+=$(i+1)}
+      END {printf "source %s %d %d",s,g,p; for (k in a) printf " %s %d",k,a[k]; print ""}' \
+      work/after.sum "$f" >> work/totals
+    (
+      cd work
+      zstdcat ../train-0000.uci.zst "../validation-$src.uci.zst" "../test-$src.uci.zst" |
+        "$tool" prepare lines /dev/null > sample
+      gawk -v s="$src" 'NR==5 {print "overlap",s,"vs train-0000 only",$13,$14,$15,$16}' sample >> totals
+      rm -- *.uci keys
+    )
+  done
+  mv work/totals report
+  rm -r -- work
+)
+mv -T --no-copy --update=none-fail "pending-$stage" "$stage"
+```
+
+Each file is decompressed and replayed as its named set, with two empty
+siblings (`shortfall` is expected). Match each file's games and decisions,
+then compare totals before and after per source **and** set. The last output
+is `report`. One single-spaced row per stored file:
+
+```text
+file basename sha256 games plies source games plies [source games plies]...
+```
+
+The digest covers the stored `.zst`; plies are `records check` decisions.
+Read `train-NNNN.uci.zst` in order from 0000. Keep `validation-SOURCE.uci.zst`
+and `test-SOURCE.uci.zst` separate. Compare `shares` to the table. For each
+source, `overlap` uses its held-out sets against **train-0000 only**, not
+all training files or other stages. Each stage reports sampled numbers;
+also compute one full count for S1. Expect common lines at ply 20: report
+that overlap without stopping. Stop for review if any source exceeds 15%
+at ply 40. Repeated positions all enter or all miss, so the estimate can
+vary sharply.
+In one LAION batch 65/157 sampled test positions matched at ply 20, but
+40 hits came from one position. An exhaustive comparison found 404/2,813.
+
+Keep trusted reports separately; verify each stored file against the report
+before reuse. Only with separate approval, copy the stage privately, verify
+remote sizes and SHA-256, then copy `report` last to mark completion. Stop
+on any difference from a complete remote stage. Never publish records.
 
 ## Pilot scoring
 

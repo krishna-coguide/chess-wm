@@ -13,6 +13,7 @@ Public sources checked 13 December 2026.
 
 [Calypso research library](README.md) ·
 [What a game teaches](#what-a-game-teaches) · [Sources and limits](#sources-and-limits) ·
+[Engine curriculum](#engine-curriculum) · [Conversion cost](#conversion-cost) ·
 [Rules and exceptions](#rules-and-exceptions) · [Knowing the opponent](#knowing-the-opponent)
 
 ## What a game teaches
@@ -73,29 +74,48 @@ The same observations support separate questions without changing its view:
 [analysis] --------------------> [estimated alternatives]
 ```
 
-**Which games count?** For human learning, both players must have established
-high strength in their own pool and time control. Exclude weak or uncertain
-seats even for behavior. Pre-game ratings and quality checks select games;
-they are not inputs. Ratings cannot certify quality or rule out bots and
-hidden assistance. Selection costs examples and variety. Neither usable
-yield nor transfer to unfamiliar opposition is known.
+**Which games count?** Train only on engine play. A book may supply a
+starting position, even one taken from a human game. Don't guess the missing
+moves. Require legal replay from the recorded start. Keep unfinished and
+adjudicated games that replay: the moves are targets, not the final score,
+the engine analysis or a claim that the last board is terminal.
 
-Require a complete legal history from the standard start or a supplied
-opening position, not an isolated board, a guessed opening or a line with
-missing moves. Reject inconsistent records. Resignation or adjudication can
-end a game before mate; a recording cut short supplies no draw label. Imposed
-opening moves are not evidence of voluntary expert choice.
+Use these records privately with attribution; don't redistribute the data or
+infer permission to release weights. Retain source credits, notices, licences,
+revisions and a record of filtering, cutting and conversion to UCI. Dataset
+card tags aren't independent confirmation of upstream rights. Sources
+checked 14 December 2026:
 
-- **Human records.** [Lichess open database](https://database.lichess.org/)
-  (header, Chess games, Known issues) offers monthly standard rated exports
-  under Creative Commons CC0, including commercial reuse, and flags erroneous
-  results on 12 March 2021. That dedication concerns the exports, not everything
-  on the site. [CC0 1.0, Other Information](https://creativecommons.org/publicdomain/zero/1.0/)
-  leaves third-party privacy and publicity rights intact. Removing names does
-  not guarantee anonymity: [McIlroy-Young et al., v1, §4.3, Table 2](https://arxiv.org/html/2208.01366v1)
-  matched players using 100 query and 100 reference games each, not one game.
-  Keep records private. Without separately authorized identity checks,
-  overlap between training and test players remains unknown.
+- [Stockfish fishtest](https://huggingface.co/datasets/official-stockfish/fishtest_pgns)
+  (LGPL-3.0): long time control tests. Start at the supplied position.
+  Tests often pair colours; the book can deliberately favour one side.
+  Advancing by date also changes books and adjudication, not just strength.
+- [LAION strategic game chess](https://huggingface.co/datasets/laion/strategic_game_chess)
+  ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)): Stockfish
+  self-play from move one, including added openings of unknown length.
+- [Leela Chess Zero matches via groloch](https://huggingface.co/datasets/groloch/lc0_games)
+  (mirror tag: [ODbL 1.0](https://opendatacommons.org/licenses/odbl/);
+  no explicit licence found in the [match directory](https://storage.lczero.org/files/match_pgns/)):
+  another engine family, many draws, no reliable date order. Exclude variants,
+  given starts and games of exactly 450 plies, a likely cap that also catches
+  some real endings.
+- [Thomas Schweich's PAWN Stockfish 100M](https://huggingface.co/datasets/thomas-schweich/pawn-stockfish-100m)
+  ([PAWN](https://github.com/thomas-schweich/PAWN), CC BY 4.0): sampled
+  Stockfish 18 choices at increasing node budgets. Drop rows marked as
+  reaching the ply limit, not every game of that length.
+- [Zual chessGPT](https://huggingface.co/datasets/Zual/chessGPT) (MIT tag):
+  Stockfish self-play with random legal moves substituted 5% of the time.
+- [TCEC Chess S29-final](https://github.com/TCEC-Chess/tcecgames/releases/tag/S29-final)
+  ([PGNs](https://github.com/TCEC-Chess/tcecgames/blob/3dd69a40b3cf6ccc74144df7411ef4e8e2140286/README.md)
+  under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)):
+  traditional competition games from top engines, including book moves.
+
+**What can't they teach?** Human play. A prediction describes choices in
+these selected games, not a person's likely reply or the best response.
+Even a mistake that gets punished is itself a training target, and the
+reply may be weak. Check both colours separately in play, including whether
+XL takes mate in one and avoids offering it.
+
 - **Engine analysis.** Running unmodified Stockfish differs from distributing
   its binaries, which brings license and corresponding source obligations.
   The license covers output only if its content itself constitutes a covered
@@ -115,11 +135,109 @@ opening moves are not evidence of voluntary expert choice.
   mark changes and include the license or its link
   ([CC BY 4.0, §3](https://creativecommons.org/licenses/by/4.0/legalcode.en)).
 
-A million generated games averaging 100 searched moves each (counting each
-side separately) cost **100 million searches** at one call per move before
-retries or audits. If both sides always choose the same moves in the same
-situations, restarting can repeat one game. Varying choices may cover more
-positions without teaching anything about different human opponents.
+## Engine curriculum
+
+```text
+[earlier tests + cheap mistakes] --> [later tests + higher node budgets]
+[normal openings] ---------------------------------------------------->
+```
+
+**How much play?** [XL's target](performance.md#counting-useful-work) is
+10,000 real decisions/s. Count both sides: one ply is one decision. Of
+24.5 billion plies, reserve about 2% for validation and test. Training once
+on the rest takes `24.5 × 0.98 / 0.864` ≈ 27.8 days **if** the target holds.
+Read the stages in order. Stop training when XL reaches about 2500 Elo
+against Stockfish set to `UCI_Elo 2500`, not after a fixed time. If XL needs
+more data after S4, add stages of new games. Never train on test games.
+
+Initial budget by stage, including held-out sets. Games in millions; normal
+and mistakes are shares of games, not plies or rates of incorrect play.
+
+```text
+stage  plies  fishtest dates    fish  LAION    Lc0  PAWN nodes noise  TCEC  games normal mistakes
+S1     2.45B  2018-05..2019-12  7.43   2.58   2.70  3.07     1  0.30     -  16.08    33%      21%
+S2     5.39B  2020-01..2021-12 18.82   5.67   6.74  4.04   128  0.15     -  35.42    35%      12%
+S3     6.86B  2022-01..2023-12 24.43   7.22   9.08  4.73   256  0.15     -  45.61    36%      11%
+S4     9.80B  2024-01..2026-12 35.67  10.83  15.85  1.69   256     - 0.033  64.07    42%       3%
+```
+
+- **Normal:** LAION, Lc0 and TCEC teach play from move one. They show
+  mainstream, book-like choices, not necessarily free engine choices.
+- **Mistakes:** PAWN and noise enter after ten plies. Replay those moves,
+  then use the resulting FEN as the start. This avoids teaching sampled
+  openings but loses those ten plies of history, including repetitions.
+  It isn't a loss mask. Both players' remaining moves are targets.
+- Plan on mean plies of 151 for fishtest, 190 LAION, 136 Lc0, 145 TCEC,
+  97 noise and 143.8/133.5/116.1 for the three PAWN tiers after cutting.
+  Replace means with measured yields. Keep the ply budget, not the game
+  count. Fishtest fills the remaining plies, with up to one file extra.
+
+[Stream](../../README.md#stream-one-stage) in that order of stages. Start
+with fishtest strides around 6/13/13/14 respectively, adjusting for measured
+yield with approval. Use `nodes_0001`, `nodes_0128` and `nodes_0256`
+under PAWN's `train/` in the indicated stages. For noise take data rows
+1–300,000, then 300,001–450,000 and 450,001–600,000. Never repeat a game.
+
+Before mixing, sum each source's train plies. If over 2% short of its
+budget (98% of games × mean plies), add the next rows or files from that
+source and window. Stop for fresh approval if the window runs out, a
+source differs by over 10% from plan, normal games fall below 25% or
+mistakes are missing from S1–S3. Review the real S1 report and common
+opening replies and obtain lead approval before S2. The ramp is a
+hypothesis, not an Elo measurement.
+
+### Conversion cost
+
+```text
+[download] --> [one ordered prepare] --> [parallel replay] --> [mixed files]
+```
+
+**Could conversion keep up with XL's target?** In a small six-source trial, yes.
+On 14 December 2026 on a Linux x86-64 development machine (Xeon Platinum
+8488C, release build, DuckDB 1.5.2), two May 2018 tests, TCEC, 10,000 noise
+rows, LAION shard 0070, the first 500,000 Lc0 rows and the last 2,000-row
+one-node PAWN shard yielded 753,850 games and 112,572,422 plies. Counting
+one deliberate repeated batch (all valid games dropped), serial download,
+preparation, replay and compression took 654 s. The largest process reached
+590 MiB. Outputs averaged 750 bytes/game plain and 274 compressed; LAION
+averaged 948 and 345. Allow for larger files, accumulated keys and skips.
+
+- LAION and Lc0 prepared about 7,600 and 11,100 input games/s, including
+  decoding and output, but one `records check` replayed only about 1,090
+  and 1,590 kept games/s respectively. Hence eight concurrent finishes;
+  only preparation must follow the global duplicate order.
+- Mean kept plies were 189.5 LAION, 135.6 Lc0, 144.7 TCEC, 96.9 noise and
+  139.0 PAWN. The two early tests averaged just **119.4** (88 duplicates in
+  20,165 frames, 0.44%). At that yield S1 would need about 9.4M fishtest
+  games rather than 7.43M, enough to require a new decision. Two tests
+  don't establish a window mean.
+- Fetching two files ahead while checking earlier batches took 404 s in all
+  (279,000 plies/s). All eight batch manifests matched the serial run byte
+  for byte. Each run fetched 1.84 GB. From launch to the start of `prepare`,
+  including verification and counts, the serial LAION and Lc0 batches read
+  about 56 and 97 MB/s respectively.
+- Mixing into four training files took another 270 s including replay of
+  all 16 outputs and six overlap checks. All per-source and per-set counts
+  matched. With 24 CPUs available, sampled peak process RSS summed to about
+  1 GB during conversion and 0.71 GB during mixing. Additional disk use
+  peaked around 1.91 GB and 0.97 GB respectively in those samples.
+
+What if that overlapped rate held? Hours below cover the batches, **not**
+the stage mix, review or copying. These are scale estimates, not deadlines:
+the trial had more UCI than PGN, almost no previous keys and smaller files.
+
+```text
+stage             S1    S2    S3    S4
+fetch, GB         43    63    76    70
+convert, hours   2.4   5.4   6.8   9.8
+```
+
+Downloads assume about 0.89/0.77/0.97/1.17 kB per fishtest game (early
+sample, then each window's compressed archive bytes over estimated game
+counts). Charge whole files including repeated downloads across stages:
+2/4/4/7 LAION shards at 525 MB, 1/3/4/6 Lc0 at 1.34 GB, 54/68/72/27 PAWN
+at 620 MB, 360 MB noise each in S1–S3 and 27 MB TCEC in S4. Recalculate
+from the actual list and accepted plies, including any extra files.
 
 ## Rules and exceptions
 
