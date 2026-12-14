@@ -250,4 +250,11 @@ in
   systemd.services.calypso-xl-upload = job upload { };
   systemd.timers.calypso-xl-prefetch = timer;
   systemd.timers.calypso-xl-upload = timer;
+  # Saves appear by rename from saves/.staging, so a new save starts an
+  # upload at once. The timer retries failed copies, uploads a save sealed
+  # while another upload ran, and refreshes status.
+  systemd.paths.calypso-xl-upload = {
+    wantedBy = [ "multi-user.target" ];
+    pathConfig.PathChanged = "${root}/run/saves";
+  };
 }
