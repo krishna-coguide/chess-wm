@@ -1,5 +1,5 @@
 use crate::KEYS;
-use crate::expansion::{invalid, widen};
+use crate::expansion::{invalid, narrow, widen};
 use cubecl::prelude::*;
 
 const CHANNELS: usize = 64;
@@ -170,6 +170,197 @@ pub(crate) fn attn_history(layout: &[u32], raw: &mut [f32], bad: &mut [u32]) {
     }
 }
 
+// Traverse a row (Y, dQ) or a column (dV, dK) of normalized A or dS.
+// Only the new dQ or dK subtotal gets the score scale, never a carried sum.
+#[cube]
+fn weighted(
+    coefficients: &[f32],
+    edge: usize,
+    stride: usize,
+    values: &[u16],
+    first: usize,
+    width: usize,
+    length: usize,
+    prior: f32,
+    bad: &mut [u32],
+    #[comptime] scaled: bool,
+) -> f32 {
+    let mut failed = false;
+    let mut sum = 0.0f32;
+    for i in 0..length {
+        let coefficient = coefficients[edge + i * stride];
+        let weight = widen(narrow(coefficient));
+        let value = widen(values[first + i * width]);
+        failed = failed || invalid(coefficient) || invalid(weight) || invalid(value);
+        sum += weight * value;
+    }
+    if comptime!(scaled) {
+        sum /= 8.0;
+    }
+    let result = prior + sum;
+    bad[ABSOLUTE_POS] = select(failed || invalid(result), 1u32, 0u32);
+    return result;
+}
+
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_read(
+    layout: &[u32],
+    coefficients: &[f32],
+    right: &[u16],
+    result: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] scaled: bool,
+) {
+    let cell = ABSOLUTE_POS;
+    if cell < bad.len() {
+        let width = usize::cast_from(layout[0]) * CHANNELS;
+        let p = query_slot(layout, cell / width);
+        let start = key_base(layout, p);
+        let length = visible(layout.len() == 1, p, start);
+        let pitch = coefficients.len() / (result.len() / CHANNELS);
+        if length <= pitch {
+            result[cell] = weighted(
+                coefficients,
+                cell / CHANNELS * pitch,
+                1usize,
+                right,
+                start * width + cell % width,
+                width,
+                length,
+                0.0f32,
+                bad,
+                scaled,
+            );
+        } else {
+            bad[cell] = 1u32;
+        }
+    }
+}
+
+// A and Z both stay in FP32 for the correction, even when A rounds to
+// different probabilities in the value product. No reads from padding.
+#[cube]
+fn feedback(a: &[f32], z: &mut [f32], length: usize) -> u32 {
+    let mut failed = length == 0 || length > z.len();
+    if !failed {
+        let mut mean = 0.0f32;
+        for i in 0..length {
+            mean += a[i] * z[i];
+        }
+        failed = invalid(mean);
+        for i in 0..length {
+            let difference = z[i] - mean;
+            let ds = a[i] * difference;
+            failed = failed || invalid(difference) || invalid(ds);
+            z[i] = ds;
+        }
+        let mut i = length;
+        while i < z.len() {
+            z[i] = 0.0;
+            i += 1;
+        }
+    }
+    return select(failed, 1u32, 0u32);
+}
+
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_backward(layout: &[u32], a: &[f32], z: &mut [f32], bad: &mut [u32]) {
+    let u = ABSOLUTE_POS;
+    if u < bad.len() {
+        let p = query_slot(layout, u / usize::cast_from(layout[0]));
+        let length = visible(layout.len() == 1, p, key_base(layout, p));
+        let pitch = z.len() / bad.len();
+        let start = u * pitch;
+        bad[u] = feedback(
+            &a[start..start + pitch],
+            &mut z[start..start + pitch],
+            length,
+        );
+    }
+}
+
+#[cube]
+fn displacement(ds: &[f32], heads: usize, cell: usize, prior: f32) -> f32 {
+    let head = cell / OFFSETS;
+    let offset = cell % OFFSETS;
+    let mut sum = prior;
+    for row in 0..ds.len() / (heads * KEYS) {
+        let square = row % KEYS;
+        let rank = square / 8 + offset / 15;
+        let file = square % 8 + offset % 15;
+        if rank >= 7 && file >= 7 && rank < 15 && file < 15 {
+            let key = (rank - 7) * 8 + (file - 7);
+            sum += ds[(row * heads + head) * KEYS + key];
+        }
+    }
+    return sum;
+}
+
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_displacement(ds: &[f32], grad: &mut [f32], bad: &mut [u32]) {
+    let cell = ABSOLUTE_POS;
+    if cell < bad.len() {
+        let sum = displacement(ds, grad.len() / OFFSETS, cell, grad[cell]);
+        grad[cell] = sum;
+        bad[cell] = select(invalid(sum), 1u32, 0u32);
+    }
+}
+
+// Clip both ends of [key, game end) before converting to local question rows.
+#[cube]
+fn reader_boundary(p: usize, first: usize, count: usize, questions: usize) -> usize {
+    let lower = select(p < first, first, p);
+    let end = first + count;
+    return (select(lower > end, end, lower) - first) * questions;
+}
+
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_keys(
+    layout: &[u32],
+    coefficients: &[f32],
+    left: &[u16],
+    total: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] scaled: bool,
+) {
+    let cell = ABSOLUTE_POS;
+    if cell < bad.len() {
+        let heads = usize::cast_from(layout[0]);
+        let width = heads * CHANNELS;
+        let key = cell / width;
+        let start = key_base(layout, key);
+        let mut first = start;
+        let mut end = start + KEYS;
+        if layout.len() > 1 {
+            let questions = usize::cast_from(layout[1]);
+            let base = usize::cast_from(layout[2]);
+            let count = usize::cast_from(layout[3]);
+            let limit = usize::cast_from(layout[5 + 2 * key]);
+            first = reader_boundary(key, base, count, questions);
+            end = reader_boundary(limit, base, count, questions);
+        }
+        if first < end {
+            let pitch = coefficients.len() / (left.len() / CHANNELS);
+            let head = cell / CHANNELS % heads;
+            let edge = (first * heads + head) * pitch + relative(key, start);
+            total[cell] = weighted(
+                coefficients,
+                edge,
+                heads * pitch,
+                left,
+                first * width + cell % width,
+                width,
+                end - first,
+                total[cell],
+                bad,
+                scaled,
+            );
+        } else {
+            bad[cell] = select(invalid(total[cell]), 1u32, 0u32);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +426,100 @@ mod tests {
         for mut scores in [[0.0, f32::NAN], [f32::MAX, -f32::MAX]] {
             assert_eq!(softmax(&mut scores), 1, "{scores:?}");
         }
+    }
+
+    #[test]
+    fn score_feedback() {
+        // All numerators fit in 24 bits; rounding A to BF16 instead gives ±1/512.
+        let a = [1023.0 / 2048.0, 1025.0 / 2048.0, f32::NAN];
+        let mut z = [1.0, 129.0 / 128.0, f32::NAN];
+        let delta = 1_048_575.0f32 / 536_870_912.0;
+        assert_eq!(feedback(&a, &mut z, 2), 0);
+        assert_eq!(z.map(f32::to_bits), [-delta, delta, 0.0].map(f32::to_bits));
+        for mut z in [[f32::NAN, 0.0], [f32::MAX, -f32::MAX]] {
+            assert_eq!(feedback(&[1.0, 0.0], &mut z, 2), 1, "{z:?}");
+        }
+
+        // Only a1's dY and h8's V overlap, in head zero. All other Z are zero.
+        let mut ds = [0.0; KEYS * 4 * KEYS];
+        ds[63] = 1.0;
+        let uniform = [1.0 / 64.0; KEYS];
+        assert_eq!(feedback(&uniform, &mut ds[0..KEYS], KEYS), 0);
+        for (offset, expected) in [(224, 63.0f32), (112, -1.0), (0, 0.0)] {
+            let sum = displacement(&ds, 4, offset, 0.0);
+            assert_eq!(sum.to_bits(), (expected / 4096.0).to_bits(), "{offset}");
+        }
+        // f3 -> e5 in head one, with a previous contribution to the same cell.
+        ds[(21 * 4 + 1) * KEYS + 36] = z[1];
+        let sum = displacement(&ds, 4, 366, delta);
+        assert_eq!(sum.to_bits(), (2.0 * delta).to_bits());
+    }
+
+    #[test]
+    fn later_readers() {
+        // Games [0,3), [3,4). Expected half-open ranges of local questions.
+        for (base, count, questions, key, limit, expected) in [
+            (0, 2, 64, 0, 3, (0, 128)),
+            (0, 2, 64, 1, 3, (64, 128)),
+            (0, 2, 64, 2, 3, (128, 128)),
+            (2, 1, 64, 0, 3, (0, 64)),
+            (2, 1, 1, 2, 3, (0, 1)),
+            (2, 1, 64, 3, 4, (64, 64)),
+            (3, 1, 64, 0, 3, (0, 0)),
+            (3, 1, 64, 3, 4, (0, 64)),
+        ] {
+            let first = reader_boundary(key, base, count, questions);
+            let end = reader_boundary(limit, base, count, questions);
+            assert_eq!((first, end), expected, "{base} {questions} {key}");
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn lowers_reads_to_sm120() {
+        use crate::test_support::{BUFFER, compile, setup};
+        use BufferIOAttr::{ReadOnly, ReadWrite, WriteOnly};
+
+        for scaled in [false, true] {
+            let (settings, device, target) = setup(64);
+            let read = attn_read::AttnRead::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, scaled,
+            );
+            println!("attn_read scaled={scaled}");
+            compile(
+                define_kernel(&read).unwrap(),
+                &[ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+            );
+
+            let (settings, device, target) = setup(64);
+            let keys = attn_keys::AttnKeys::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, scaled,
+            );
+            println!("attn_keys scaled={scaled}");
+            compile(
+                define_kernel(&keys).unwrap(),
+                &[ReadOnly, ReadOnly, ReadOnly, ReadWrite, WriteOnly],
+            );
+        }
+        let (settings, device, target) = setup(64);
+        let backward = attn_backward::AttnBackward::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        println!("attn_backward units=64");
+        compile(
+            define_kernel(&backward).unwrap(),
+            &[ReadOnly, ReadOnly, ReadWrite, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(64);
+        let displacement = attn_displacement::AttnDisplacement::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER,
+        );
+        println!("attn_displacement units=64");
+        compile(
+            define_kernel(&displacement).unwrap(),
+            &[ReadOnly, ReadWrite, WriteOnly],
+        );
     }
 
     #[cfg(feature = "cuda")]
