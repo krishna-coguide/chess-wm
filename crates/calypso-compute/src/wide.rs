@@ -106,7 +106,7 @@ pub(crate) fn tile(
             }
         }
     }
-    // Count lanes, not repeated loads: at most 2^26 failures across all tiles.
+    // Count failing lanes: at most 32 per plane.
     let total = count(
         select(final_check(&sums, 0usize), 1u32, 0u32),
         32usize,

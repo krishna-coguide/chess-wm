@@ -7,7 +7,7 @@ use crate::expansion::{
 use crate::rows::{
     ff_add, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
 };
-use crate::wide::{ff_wide, ff_wide_staged};
+use crate::wide::ff_wide_staged;
 use cubecl::bytes::Bytes;
 use cubecl::features::{MmaConfig, ScaledMmaConfig};
 use cubecl::future::block_on;
@@ -660,8 +660,7 @@ impl Dispatch {
     }
 
     // Whole 128-column tiles take the staged product (rows may tail); dW
-    // takes whole 64x64 tiles. Both keep the direct kernel's ascending K16
-    // recurrence and plane statuses.
+    // takes whole 64x64 tiles. Every Pilot and XL projection qualifies.
     pub(crate) fn wide(
         &mut self,
         w: &Projection,
@@ -673,22 +672,29 @@ impl Dispatch {
     ) -> io::Result<()> {
         let cols = if dx || dw { w.i } else { w.o };
         let rows = out.shape()[0] / cols;
-        let cubes = rows.div_ceil(16).strict_mul(cols / 32);
-        let bad = self.bad(cubes)?;
-        let c = &self.client;
-        let (l, r, y, b) = (arg(left), arg(right), arg(out), arg(&bad));
-        let (i, o) = (w.i, w.o);
-        let units = CubeDim::new_1d(128);
-        if dw && rows.is_multiple_of(64) && cols.is_multiple_of(64) {
-            let tiles = grid((rows / 64).strict_mul(cols / 64))?;
-            ff_wide_staged::launch(c, tiles, units, l, r, y, b, i, o, false, true, 64, 2);
+        let (tiles, size, stages) = if dw && rows.is_multiple_of(64) && cols.is_multiple_of(64) {
+            ((rows / 64).strict_mul(cols / 64), 64, 2)
         } else if !dw && cols.is_multiple_of(128) {
-            let tiles = grid(rows.div_ceil(128).strict_mul(cols / 128))?;
-            ff_wide_staged::launch(c, tiles, units, l, r, y, b, i, o, dx, false, 128, 3);
+            (rows.div_ceil(128).strict_mul(cols / 128), 128, 3)
         } else {
-            let units = CubeDim::new_1d(32);
-            ff_wide::launch(c, grid(cubes)?, units, l, r, y, b, i, o, dx, dw);
-        }
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        let bad = self.bad(rows.div_ceil(16).strict_mul(cols / 32))?;
+        ff_wide_staged::launch(
+            &self.client,
+            grid(tiles)?,
+            CubeDim::new_1d(128),
+            arg(left),
+            arg(right),
+            arg(out),
+            arg(&bad),
+            w.i,
+            w.o,
+            dx,
+            dw,
+            size,
+            stages,
+        );
         return Ok(());
     }
 
