@@ -223,9 +223,9 @@ Worker and reviewer are roles inside the orchestrator skill.
   private games. The [operator](README.md#private-game-records) owns source
   verification, decompression, publication and integrity checks before reuse.
 - [crates/calypso-compute](crates/calypso-compute/src/lib.rs) owns the CubeCL
-  score row and private kernels for feedforward expansion and both gradients,
-  not device selection or task lifetime. [Check all three products](docs/calypso/performance.md#what-cubecl-supplies)
-  alongside centering. `nix build` packages only `chess-wm` without tests.
+  score row and private [feedforward kernels and gradients](docs/calypso/performance.md#what-cubecl-supplies),
+  including shared projections, normalization and skips. The application owns
+  device selection and task lifetime. `nix build` packages only `chess-wm` without tests.
   To check all members on stable,
   run `nix develop .#stable -c cargo test --locked --workspace`.
 - A new crate is a directory under `crates/`; the workspace takes every one.
@@ -286,14 +286,18 @@ An agent keeps the dev shell it started in, so a bare `cargo` in another
 worktree uses the wrong toolchain after a `flake.lock` change. Run a lane's
 checks through its own flake: `nix develop -c just` from the lane root.
 
-On x86_64-linux with pinned submodules and a local Nix sandbox, prepare
-[Calypso](docs/calypso/performance.md#what-cubecl-supplies) without a GPU, driver or toolkit:
+The optional [SM120 check](docs/calypso/performance.md#what-cubecl-supplies) requires prior acceptance of the
+[NVIDIA CUDA 12.8.1 license](https://docs.nvidia.com/cuda/archive/12.8.1/eula/index.html)
+for local NVIDIA GPU targeting. Nix supplies `libdevice.10.bc` from the unfree
+`cuda_nvcc` 12.8.93 via `CUDA_PATH` for the linked tests; it does not run nvcc.
+Don't distribute the SDK, package or PTX. Use x86_64-linux, pinned submodules
+and a local Nix sandbox. No GPU, driver or host toolkit is needed:
 `nix build --no-write-lock-file --no-link --print-out-paths -L --cores 4 .#calypso-sm120`.
 This stable package opts into `calypso-compute/cuda`; `just` and default builds don't.
-It verifies pinned Tracel LLVM and runs linked tests. Require `tests::lowers_scores_to_sm120`
-to pass and inspect `share/center_scores.ptx` under the printed path. With all inputs
+It verifies pinned Tracel LLVM and runs linked tests. Inspect all emitted PTX
+under `share/` at the printed path against the logs. With all inputs
 resident, repeat with `--offline --rebuild`; require identical output and no fetches.
-A cache hit alone cannot prove a local build. Review licenses before redistribution.
+A cache hit alone proves nothing about local builds. Device checks need separate approval.
 
 ## Testing and validation
 

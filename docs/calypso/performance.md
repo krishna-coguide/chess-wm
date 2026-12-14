@@ -136,8 +136,10 @@ values = 32 / 128 KiB. All D/64 head maps of 64² entries together cost
 the same. Single precision (FP32) costs twice that.
 
 - Main has N = 9 / 39, v = 3 / 4. Full training saves per block:
-  input, middle residual, QKV, attention output, pre-activation and FP32
-  probabilities = `1+1+3+1+2+2 = 10U`. Rebuild normalized inputs and FF
+  input, middle residual, QKV, attention output, FP32 pre-activation z and
+  FP32 probabilities = `1+1+3+1+4+2 = 12U`, plus 64 FP32 inverse RMS values
+  for FF (256 bytes). Compared with 10U using BF16 z, the extra 2U alone
+  adds 4.5 / 9.75 GiB over N calls at full B. Rebuild normalized inputs and FF
   activation. Across banks save each one's own updates: BF16 map states,
   centered probabilities and first transport products, plus FP32 tanh
   including initialization: `(v+1)+2v+2(v+1) = 5v+3` units.
@@ -156,17 +158,17 @@ the same. Single precision (FP32) costs twice that.
 
 | Main working budget per root | Pilot B → GiB | XL B → GiB |
 |---|---:|---:|
-| Full `(10N+5v+3+32)U` | 8,192 → 35 | 1,024 → 55.625 |
+| Full `(12N+5v+3+32)U + 256N` bytes | 8,192 → 39.518 | 1,024 → 65.385 |
 | Replay `(N+v+1+48)U` | 32,768 → 61 | 4,096 → 46 |
 | Serve `16U+8HL`, L = 128 | 65,536 → 40 | 16,384 → 36 |
 | Serve, L = 512 | 65,536 → 64 | 16,384 → 48 |
 
-For example, XL full uses `445·128 KiB·1024`; doubling B alone breaks
-capacity at **111.25 GiB**. Pilot at L = 512 needs 512 KiB of scratch
+Doubling XL full B alone breaks capacity at **130.77 GiB**.
+Pilot at L = 512 needs 512 KiB of scratch
 and states plus 512 KiB of caches per game. Even one write and one read
 of just the explicit full saves at the first training sizes cost
-`2B(10N+5v+3)U` = 54 / 103.25 GiB logically. At rated bandwidth if all
-went to device memory, that's 36.3 / 69.4 ms, concerning against the XL
+`2B((12N+5v+3)U + 256N)` = 63.04 / 122.77 GiB logically. At rated bandwidth
+if all went to device memory, that's 42.4 / 82.5 ms, concerning against the XL
 budget. Not a lower bound on elapsed time: caches, extra reads and
 compute overlap all matter.
 
@@ -182,7 +184,7 @@ conservative for a frozen player that needs no optimizer.
 Proposed extra slack: 8 GiB for device context, fragmentation, queues,
 recorded graphs and partial sums. Proposed ceiling: 90% of observed
 available memory **before** model allocation. XL full thus needs about
-65.41 GiB including slack, not 55.625. No fit is proven. Each allocation,
+75.16 GiB including slack, not 65.385. No fit is proven. Each allocation,
 coexisting graph buffers, page churn, sparse targets, split reductions
 and update workspace after reverse must fit actual peaks. An overrun
 invalidates the budget, not the definition of B.
@@ -336,38 +338,73 @@ subtracts the mean over 64 keys for one board query and head. It handles
 [direct gradient contribution](player.md#where-feedback-goes) with the same
 FP32 operation. One row is 256 bytes: two passes, then a finite-result check.
 
-**What else compiles?** The private [FF expansion](../../crates/calypso-compute/src/expansion.rs)
-kernels cover only the eligible board projection from D to 2D, before GELU.
-They take contiguous BF16 bits in `u16`: X `[B,64,D]`, W `[2D,D]` and
-incoming gradient G `[B,64,2D]`. Use 1 through 32,768 / 4,096 real roots,
-no padding. The [three directions](#three-directions) produce FP32 results:
+**What else compiles?** The private [row kernels](../../crates/calypso-compute/src/rows.rs)
+and projections cover one [FF call and its gradients](player.md#where-feedback-goes).
+Board rows M = 64B for 1 through 32,768 / 4,096 real roots; time rows M = 1
+through 2²¹ / 2¹⁸ real slots. Slice longer histories contiguously, never truncate.
+At C = D or H, FF products including gradients cost `24MC²` useful FLOPs.
+Use this order and round to nearest even at BF16 boundaries:
 
-- `Y = XWᵀ` packs rows of X and W. `dX = GW` packs rows of G and columns
-  of W. Both weight layouts read the original tile and share its scale.
-- `dW = GᵀX` packs each channel across a board, recomputing the signed
-  rotation in FP32 after the scan. Both G packs use Philox4x32-10 for stochastic
-  rounding, up to seven 23-bit draws per value. Replay needs stable occurrence IDs.
-- Balance the two outer exponents. Apply the reciprocals separately after
-  each full dot product for Y and dX. For dW start each board from zero
-  and rescale **before** adding it. Sum contiguous ranges of boards,
-  then merge `min(B,8)` partial matrices in order. At the full-save probes
-  that's 4 / 64 MiB to write and read back. Still sum across groups and
-  tied calls before the update. Don't divide by visits.
+1. `ff_norm` takes the actual BF16 skip X₁, saves FP32 inverse RMS a and
+   applies FP32 learned gain before rounding. Project C → 2C to FP32 z.
+   `ff_gelu` evaluates the Gaussian formula (CubeCL approximates erf) and
+   emits BF16 activation. Project 2C → C to FP32. `ff_skip` adds X₁ once
+   in FP32 and rounds to BF16 X₂.
+2. Keep dX₂ in FP32. `ff_cast` rounds it once for both down gradients.
+   `ff_gelu_backward` takes FP32 down dX and the **same z**, emitting BF16
+   for both up gradients. FP32 up dX feeds `ff_gain` and `ff_norm_backward`
+   using X₁ and a. `ff_add` adds untouched dX₂ to the indirect path in FP32.
+   Sum groups and tied calls at fixed weights and gain. Don't divide by visits.
+
+One batch of board rows `BU = 2MC` bytes is 256 / 128 MiB in BF16 at full size;
+replay batches quadruple it. Save `4BU` for z and `4M` bytes for a per retained
+call. The [full budget](#what-lives-at-once) releases normalized inputs and
+activation (`3BU`) after forward and pays to regenerate them identically for
+up and down dW. Narrow at producers, not via extra FP32 writes and reads.
+Logical bytes per element: skip 8, GELU and cast 6, reverse GELU 10, add 12,
+plus status. No partial norm or partial maximum suffices.
+
+**Shared projections.** Use contiguous row-major BF16 bits (`u16`) for X `[M,I]`,
+W `[O,I]` and G `[M,O]`; all [three directions](#three-directions) return FP32.
+Attention can use the same entries: separate square Q,K,V,O at D or H;
+cross Q D→H, K,V H→H and O H→D. Normalize each source once. Apply tags or
+rotations after FP32 projection; join heads in BF16 before O and its skip.
+Sum shared readers before K,V reverse and merge input paths with `ff_add`
+before reversing a shared norm.
+
+- [Native](../../crates/calypso-compute/src/expansion.rs) only on [eligible boards](#native-precision).
+  `ff_scan` then `ff_inputs`, `ff_gradients` or `ff_weights` read unchanged originals.
+  Each pack costs 9/16 bytes per value per orientation. Keep both weight layouts
+  until update; release other packs after their product. Both G packs use
+  Philox4x32-10 (up to seven 23-bit draws per value). Replay seed, step, board
+  occurrence, visit 0–3 and matrix ID `6·block + index`: number distinct eligible
+  blocks from zero in model order and Q,K,V,O,up,down from zero within each.
+  Direction, width and logical position also distinguish draws.
+- `ff_factors` supplies two balanced reciprocals per board. `ff_product` applies
+  them separately after each full Y or dX dot. For dW, rescale each zero-seeded
+  board subtotal **before** adding it. `ff_merge` sums contiguous ranges in order;
+  write then read `4·min(B,8)·I·O` bytes of partials (4 / 64 MiB per FF matrix at
+  both probes), then release them.
+- [Wide](../../crates/calypso-compute/src/wide.rs) for spatial, last finish, time and
+  cross only. `ff_wide` takes X,W for forward, G,W for dX or G,X for dW.
+  Never set both `dx` and `dw`. Guard tails. For R×N outputs and depth K,
+  logical BF16 reads cost `2K(RN/32 + ceil(R/16)·N)` bytes: 12 / 24 GiB per
+  board FF projection per direction at full batches, four times that at replay.
+  Write `4RN` bytes plus status. This isn't measured device traffic.
 
 Run `nix develop -c cargo test --locked -p calypso-compute --lib`.
-This runs host cases and checks the kernel definitions for centering
-subtraction and scaled products, not tile execution.
+The two-row host check supplies known product, transcendental and BF16
+boundaries; it doesn't execute the block.
 For PTX run the stable [driverless build and offline repeat](../../AGENTS.md#development-environment).
-Require `lowers_scores_to_sm120`, `lowers_packs_to_sm120` and
-`lowers_products_to_sm120`. Match each logged case, entry and shared byte
-count to its code under `share/`: `center_scores.ptx` and 18 `ff_*.ptx`
-(two each for scan, inputs, gradients, weights and totals, one each for
-factors and merge, six products). Inspect every body, not just the names.
-CubeCL emitted PTX 8.7 for `sm_120a`. Trace packed values and scales through
-the scaled 16×8×64 instruction to FP32 stores for all three products at both sizes.
-Verify rescaling order and barriers. Check shared offsets against reserved bytes.
-With inputs resident, one local build took 272 s (four cores requested,
-3.8 GiB sampled drop in free space). The offline rebuild matched byte for byte.
+Require the `lowers_*_to_sm120` tests for scores, packs, products, wide, GELU and
+rows. Match logged cases, entries and shared bytes to `share/`. The FF check
+emitted PTX 8.7 for `sm_120a`: `center_scores.ptx` and 33 `ff_*.ptx` (12 scan,
+packing, factors, merge and totals; seven native and six wide products; eight
+row kernels). These are representative shapes, not every specialization.
+Trace scaled 16×8×64 and BF16 16×8×16 products to FP32 stores, reductions,
+barriers and rounding. With inputs resident this local build took 301 s
+(four cores requested); its offline rebuild matched. The earlier expansion-only
+build took 272 s with a 3.8 GiB sampled drop in free space.
 
 In the PTX for `center_scores`,
 each thread guards a complete row, sums 64 keys in order, scales by 1/64 and subtracts
@@ -380,11 +417,20 @@ Copy S (with displacement, no map bias) for SC or map feedback G for GC; keep bo
 Check device limits, exact U32 scalar count and wide byte and grid products:
 `B·h × 1 × 1` cubes of 64 threads. Serving with all heads can reach 2³⁰ scalars, 2³² bytes.
 
-For expansion also check shapes, draw IDs, aligned disjoint buffers and
-shared memory before launch. Keep originals unchanged through packing. Preserve
-all invalid counts from scans, products and merges, separate from underflow
-and clipping. A zero placeholder can hide a failed partial in a finite sum.
-Reject all dependent results on any invalid count or missing status.
+For FF check exact lengths, eligibility, direction flags, draw IDs, aligned
+disjoint buffers, shared memory and flattened x grids. Checked indexing alone
+isn't validation: up to 2³⁰ elements need 2³² FP32 bytes. No fallback.
+Keep each stage's status until confirmed. One `u32` invalid count per:
+
+- 128-thread row cube (one row for either norm, one channel for gain,
+  otherwise 128 elements); check square overflow before taking a reciprocal;
+- native scan (board or matrix), native product or merge plane, or wide
+  16×32 output tile. Packing records underflow and clipping separately in
+  two contiguous fields, one entry per warp in each.
+
+Fold with `ff_totals` (one field, two for packing; ≤2³⁰ events per field).
+Reject all dependents on any invalid count, failed stage or missing status.
+A zero placeholder can hide a failed partial in a finite sum.
 
 The app must own the client and order work across threads. Before acceptance or reuse,
 read or `sync_buffers` outputs and mutated state; reject failed or nonfinite batches.
