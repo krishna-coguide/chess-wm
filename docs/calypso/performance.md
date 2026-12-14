@@ -372,7 +372,8 @@ With inputs resident, one local build took 272 s (four cores requested,
 In the PTX for `center_scores`,
 each thread guards a complete row, sums 64 keys in order, scales by 1/64 and subtracts
 in FP32. Adjacent threads start 256 bytes apart. PTX isn't execution evidence.
-The application does not launch these kernels.
+The ignored GPU test covers only `center_scores` on synthetic boards, not
+expansion. The application does not launch these kernels.
 
 Before launch the application must validate exclusive contiguous FP32 scratch
 `[B,h,64,64]`: B > 0 roots, h = 4 / 16 heads initially or four on a route.

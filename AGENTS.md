@@ -295,6 +295,18 @@ to pass and inspect `share/center_scores.ptx` under the printed path. With all i
 resident, repeat with `--offline --rebuild`; require identical output and no fetches.
 A cache hit alone cannot prove a local build. Review licenses before redistribution.
 
+The build installs `libexec/calypso-compute-tests` under the printed path.
+Run it with `--exact scores_live_tests::centers_on_sm120` and require one
+ignored test, not zero matches. This confirms preparation, not GPU execution.
+
+Only with separate approval, verify the reviewed build and its full Nix closure
+on one isolated full RTX PRO 6000 Blackwell Server Edition. Enable just that
+ignored test in two fresh processes under external deadlines. In each run,
+trace all four launches to completion on the verified card. Require exact finite
+answers for synthetic Pilot and XL scores and direct feedback. Check the drain
+and shutdown message, clean exit and device release independently. Stop on
+failure or missing evidence.
+
 ## Testing and validation
 
 Test rules: [conventions §10](docs/conventions.md#10-tests). The gate, from
@@ -367,6 +379,9 @@ pre-existing debt and identify anything not checked.
   one bishop or knight against a bare king, or only bishops besides kings
   with all bishops on the same square color. Retire this limit once full
   dead-position detection is verified.
+- An isolated score test cannot establish runtime safety or successful internal
+  joins. Before production use, require separate review of dependency safety
+  and proof that the application owns, stops and joins its work.
 
 Add an entry when you find a debt the code cannot fix today, with the
 condition that retires it.

@@ -72,6 +72,7 @@ rustPlatform.buildRustPackage {
     patchelf --print-interpreter "$testbin"
     patchelf --print-needed "$testbin"
     patchelf --print-rpath "$testbin"
+    export testbin
   '';
   installPhase = ''
     runHook preInstall
@@ -81,6 +82,8 @@ rustPlatform.buildRustPackage {
       install -Dm644 "$dir/nvptx.ptx" "$out/share/''${dir##*/}.ptx"
       test -s "$out/share/''${dir##*/}.ptx"
     done
+    install -Dm755 "$testbin" "$out/libexec/calypso-compute-tests"
+    test -s "$out/libexec/calypso-compute-tests"
     runHook postInstall
   '';
 }
