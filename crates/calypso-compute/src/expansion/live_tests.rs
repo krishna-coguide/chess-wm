@@ -43,11 +43,12 @@ fn producer_scans_on_sm120() {
         let n = BOARDS * TILE * WIDTH;
         let values = |stream| {
             let mut v: Vec<f32> = random(n, stream).iter().map(|x| x * 0.37).collect();
-            // A NaN, an infinity and a BF16 overflow in board 1; board 2 is huge.
+            // A NaN, an infinity and a BF16 overflow in board 1. Board 2 nears
+            // the BF16 maximum, so its rotated groups overflow.
             v[TILE * WIDTH + 5] = f32::NAN;
             v[TILE * WIDTH + 17 * WIDTH + 9] = f32::INFINITY;
             v[TILE * WIDTH + 40 * WIDTH + 200] = f32::MAX;
-            v[2 * TILE * WIDTH..].iter_mut().for_each(|x| *x *= 1e36);
+            v[2 * TILE * WIDTH..].iter_mut().for_each(|x| *x *= 5e37);
             v
         };
         let mut trial = Trial::new(client.clone());
@@ -241,6 +242,7 @@ fn producer_scans_on_sm120() {
                 "failures {index}"
             );
         }
+        assert!(trial.read::<u32>(&cast[1].1)[2] > 0, "rotated overflow");
     });
 }
 
