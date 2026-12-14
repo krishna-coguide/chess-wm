@@ -10,7 +10,7 @@ There is no trained player. The `chess-wm` binary only starts, logs and stops.
  crates/game/         checked replay, decision inputs and legal move selection
  crates/game-records/ private engine game conversion and whole-game replay
  crates/calypso-compute/
-                      CubeCL kernels and opt-in Pilot scoring
+                      CubeCL kernels and opt-in Pilot scoring and training
  libs/                every direct dependency, a git submodule at a release tag
  nix/                 the dev shells' tools: Prime Agent, the Firecrawl CLI
  skills/              agent skills: planner, orchestrator, orchestration-lead, ...
@@ -570,6 +570,49 @@ count, total loss in nats and mean per decision across all 20,480 move choices.
 Require the approved device at CUDA index zero, matching PCI address, finite
 results, successful drain and shutdown, clean diagnostics, exit and device
 release. Reject the run on failure or missing evidence.
+
+## Pilot training
+
+With separate approval, run the [step check](AGENTS.md#development-environment)
+first. Use the same device, deadlines, privacy and exit checks as for
+[scoring](#pilot-scoring). Freeze and privately hash the exact build and
+both samples together. Use 4,096 games from `train.uci` in the same order
+on each pass and 64 disjoint games from `validation.uci` for scoring only.
+Do not train on validation or read `test.uci`.
+
+Run each command in a **new empty directory** on private persistent storage
+outside Git (`umask 077`, `ulimit -c 0`). Use absolute paths. First run:
+
+```bash
+"$out/bin/train" start "$sample" "$reserved"
+```
+
+This scores both windows before training and after two complete passes.
+Require clean shutdown and exit, verify `checkpoint` and `loss.csv`, then
+sync and publish the whole directory by same-filesystem rename without
+replacement (`mv -T --no-copy --update=none-fail`). Sync the parent as
+well. Pin this generation with the trusted private hashes. Recheck those
+hashes before continuing from that immutable directory in a fresh process:
+
+```bash
+"$out/bin/train" resume "$sample" "$reserved" "$prior"
+```
+
+Resume checks the pass-two training count and mean (absolute difference
+at most 0.00001 nats), then trains passes three and four. Verify and publish
+as above. The pass-four checkpoint is final. On any failure, discard the
+unpublished directory and keep the last verified generation. Never reuse
+partial files.
+
+Each CSV row gives `pass,step,visits,roots,loss,reserved_loss`. Updates use
+one or three visits and leave the final column blank. Comparison rows use
+three visits on the first 64 training games and on validation. Standard
+output gives both decision counts and mean losses. Check consecutive updates
+across both files, both depths trained, equal comparison counts per window
+and all finite results. Require strictly lower training loss at pass four
+than at pass zero; do not select the best pass. Record elapsed time, batch
+fill and peak host and device memory. This [training check](docs/calypso/performance.md#what-cubecl-supplies)
+measures neither playing strength nor generalization.
 
 ## Skills
 
