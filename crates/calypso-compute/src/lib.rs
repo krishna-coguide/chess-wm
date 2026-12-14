@@ -13,7 +13,7 @@ mod pilot;
 #[cfg(feature = "cuda")]
 mod policy;
 #[cfg(feature = "cuda")]
-pub use pilot::read_score;
+pub use pilot::{read_score, read_write_training};
 
 #[cfg(test)]
 mod test_support;

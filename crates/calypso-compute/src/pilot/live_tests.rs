@@ -1,0 +1,321 @@
+use super::*;
+use crate::test_support;
+use cubecl::future::block_on;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+fn check(run: impl FnOnce(&mut Dispatch) + std::panic::UnwindSafe) {
+    test_support::on_cuda(|client| {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut d = Dispatch::new(&client).unwrap();
+            run(&mut d);
+        }));
+        block_on(client.sync()).expect("drain CUDA stream");
+        if let Err(payload) = result {
+            resume_unwind(payload);
+        }
+    });
+}
+
+fn cell(h: usize, i: usize, j: usize) -> usize {
+    return i.strict_mul(D).strict_add(h.strict_mul(KEYS)).strict_add(j);
+}
+
+fn paired(d: &mut Dispatch) -> (TensorHandle, TensorHandle, TensorHandle) {
+    let mut a = vec![1.0f32 / 64.0; KEYS * D];
+    for (h, i, j) in [(0, 0usize, 2usize), (1, 4, 6)] {
+        let x = i.strict_add(1);
+        let y = j.strict_add(1);
+        a[cell(h, i, j)] += 1.0 / 128.0;
+        a[cell(h, x, y)] += 1.0 / 128.0;
+        a[cell(h, i, y)] -= 1.0 / 128.0;
+        a[cell(h, x, j)] -= 1.0 / 128.0;
+    }
+    let mut e = vec![0u16; KEYS * D];
+    e[cell(1, 2, 6)] = 0x3f80;
+    let heads = d.upload(vec![4u32]).unwrap();
+    let a = d.upload(a).unwrap();
+    let e = d.upload(e).unwrap();
+    return (heads, a, e);
+}
+
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn forward() {
+    check(|d| {
+        let layout = layout();
+        let offsets = d.upload(layout.offsets.clone()).unwrap();
+        let master = d.read_initial(&layout, &offsets, SEED).unwrap();
+        let model = d.read_model(&layout, &master).unwrap();
+        for visits in [1, MAIN] {
+            // Two companion slots precede the four-ply game. Its
+            // first three inputs agree, including the changed target.
+            let [a, b, c] = [
+                "e2e4 e7e5 g1f3 b8c6\nd2d4 d7d5\n",
+                "e2e4 e7e5 f1c4 g8f6\nd2d4 d7d5\n",
+                "e2e4 e7e5 g1f3 b8c6\ng1f3 g8f6\n",
+            ]
+            .map(|line| {
+                let batch = read_batch(&mut line.as_bytes(), &mut None, 2)
+                    .unwrap()
+                    .unwrap();
+                let Forward { logits, .. } = d.forward(&model, batch, visits).unwrap();
+                d.read_totals().unwrap();
+                let scores = d.read_values(&logits).unwrap();
+                assert!(scores.iter().all(|x| x.is_finite()));
+                scores
+            });
+            let reveal = MOVE_COUNT.strict_mul(5);
+            for i in MOVE_COUNT.strict_mul(2)..reveal {
+                assert_eq!(a[i].to_bits(), b[i].to_bits(), "{visits} {i}");
+                assert_eq!(a[i].to_bits(), c[i].to_bits(), "{visits} {i}");
+            }
+            assert!(
+                (reveal..a.len()).any(|i| a[i].to_bits() != b[i].to_bits()),
+                "{visits}"
+            );
+        }
+
+        // Disjoint row and column contrasts select one old cell
+        // through the odd transpose and its neighbor's right factor.
+        let (heads, a, e) = paired(d);
+        let (m, _) = d.transport(&heads, &a, &e).unwrap();
+        d.read_totals().unwrap();
+        let values = d.read_values(&m).unwrap();
+        let mut expected = vec![0.0f32; KEYS * D];
+        for (i, j, sign) in [(4, 0, 1.0f32), (4, 1, -1.0), (5, 0, -1.0), (5, 1, 1.0)] {
+            expected[cell(1, i, j)] = sign / 16_384.0;
+        }
+        for (x, y) in values.into_iter().zip(expected) {
+            assert_eq!((x - y).abs().to_bits(), 0, "{x} {y}");
+        }
+
+        let last = u32::try_from(MOVE_COUNT.strict_sub(1)).unwrap();
+        let targets = d.upload(vec![last; 2]).unwrap();
+        let mut scores = vec![16_777_216.0f32; MOVE_COUNT];
+        scores.extend(vec![0.0; MOVE_COUNT]);
+        scores[MOVE_COUNT] = 10_000.0;
+        scores[MOVE_COUNT.strict_mul(2).strict_sub(1)] = -10_000.0;
+        let logits = d.upload(scores).unwrap();
+        let losses = d.loss(&logits, &targets).unwrap();
+        d.read_totals().unwrap();
+        let losses = d.read_values(&losses).unwrap();
+        // The uniform sum is exact. Allow two FP32 ulps for ln(20480).
+        let expected = 9.927_204f32;
+        assert!((losses[0] - expected).abs() <= 2.0 * (expected.next_up() - expected));
+        assert_eq!(losses[1].to_bits(), 20_000.0f32.to_bits());
+        let poison = d.upload(vec![f32::NAN; MOVE_COUNT * 2]).unwrap();
+        d.loss(&poison, &targets).unwrap();
+        assert_eq!(d.read_totals().unwrap_err().kind(), ErrorKind::InvalidData);
+    });
+}
+
+fn check_policy(d: &mut Dispatch) {
+    // Orthogonal U and W give uniform scores. The last origin and last
+    // suffix carry 2 and 1 in different channels on both boards.
+    let n = KEYS * policy::WIDTH;
+    let mut row = vec![0u16; n];
+    row[63 * policy::WIDTH] = 0x4000;
+    row[n.strict_sub(1)] = 0x3f80;
+    let uw = d.upload(row.repeat(2)).unwrap();
+    let targets = d.upload(vec![20_479u32, 0]).unwrap();
+    let scores = d.zeros(2 * MOVE_COUNT).unwrap();
+    d.loss(&scores, &targets).unwrap();
+    let duw = d.policy_backward(&targets, &scores, &uw).unwrap();
+    d.read_totals().unwrap();
+    let values = d.read_values(&duw).unwrap();
+    // BF16 rounding of (1/20480 - indicator)/16.
+    let positive = 205.0f32 / 67_108_864.0;
+    for (row, g) in values.chunks(n).zip([-1.0 / 16.0, positive]) {
+        assert_eq!(row[63].to_bits(), positive.to_bits());
+        assert_eq!(row[63 * policy::WIDTH + 63].to_bits(), g.to_bits());
+        assert_eq!(row[63 * policy::WIDTH + 320].to_bits(), (2.0 * g).to_bits());
+    }
+}
+
+fn check_maps(d: &mut Dispatch) {
+    let (heads, a, e) = paired(d);
+    let (_, transport) = d.transport(&heads, &a, &e).unwrap();
+    let n = KEYS * D;
+    let mut t = vec![0.0f32; n];
+    let mut h = vec![0.0f32; n];
+    let mut b = vec![0.0f32; n];
+    // H = future + Buse/2. In head 1 only L[4,0] = 1 survives.
+    for (head, q, k, future) in [(1, 4, 0usize, 3.0), (2, 9, 9, 1.0)] {
+        h[cell(head, q, k)] = future;
+        h[cell(head, q, k.strict_add(1))] = 1.0;
+        b[cell(head, q, k)] = 2.0;
+        b[cell(head, q, k.strict_add(1))] = -2.0;
+    }
+    let probe = cell(2, 9, 9);
+    t[probe] = 0.462_117_16;
+    let t = d.upload(t).unwrap();
+    let h = d.upload(h).unwrap();
+    let b = d.upload(b).unwrap();
+    let z = d.zeros(n).unwrap();
+    d.map_backward(&heads, &a, &z, &b, &t, &h, &transport)
+        .unwrap();
+    d.read_totals().unwrap();
+    let ds = d.read_values(&z).unwrap();
+    let de = d.read_values(&h).unwrap();
+    // Partner and own dR impulses give B=(3/128)(125/128)(63/8192).
+    // The own dS subtracts 1/32; odd J transposes into row 2, not 6.
+    let scale = 134_217_728.0f32;
+    for (actual, units) in [
+        (ds[cell(0, 0, 2)], 23_625.0f32),
+        (ds[cell(1, 4, 6)], -4_170_679.0),
+        (de[cell(1, 4, 6)], 23_625.0 / 2.0),
+        (de[cell(1, 2, 6)], 8066.0),
+        (de[cell(1, 2, 7)], -8190.0),
+        (de[cell(1, 6, 2)], 2.0),
+    ] {
+        assert_eq!(actual.to_bits(), (units / scale).to_bits(), "{units}");
+    }
+    assert_eq!(de[probe].to_bits(), 1.0f32.to_bits());
+    let prep = d.zeros(n).unwrap();
+    d.prepare_backward(&t, &h, &prep).unwrap();
+    d.read_totals().unwrap();
+    // Both paths use tanh(.5) without carry rounding. Allow a few FP32
+    // operations for the derivative and centering in the uniform head.
+    for value in [ds[probe], d.read_values(&prep).unwrap()[probe]] {
+        assert!(
+            (value - (63.0 / 64.0) * 0.786_447_7).abs() <= 2e-6,
+            "{value}"
+        );
+    }
+}
+
+fn check_update(d: &mut Dispatch) {
+    let layout = layout();
+    let offsets = d.upload(layout.offsets.clone()).unwrap();
+    let n = layout.values;
+    let adam = n.strict_sub(layout.adam);
+    let mut state = Training {
+        layout,
+        offsets,
+        step: 0,
+        master: d.zeros(n).unwrap(),
+        first: d.zeros(n).unwrap(),
+        second: d.zeros(adam).unwrap(),
+    };
+    // Global clip maps (3,4) to (.6,.8) across the last tall matrix
+    // W[511,17] and the displacement tail. Then advance with zero gradient.
+    let hidden = 1_965_841;
+    let tail = n.strict_sub(1);
+    let mut g = vec![0.0f32; n];
+    g[hidden] = 3.0;
+    g[tail] = 4.0;
+    for (step, m, first, second, w, weight) in [
+        (1, 0.03, 0.08, 0.032, -0.031_517_115, -0.001f32),
+        (2, 0.0285, 0.072, 0.0304, -0.063_034_23, -0.001_678_647_7),
+    ] {
+        let gradient = d.upload(g).unwrap();
+        d.read_update(&mut state, &gradient).unwrap();
+        assert_eq!(state.step, step);
+        // Same moment and Adam bounds as update::tests. The polynomial's
+        // 6e-5 impulse tolerance times .002 sqrt(512) is <3e-6 per update.
+        let eps = 4.0 * f32::EPSILON;
+        let tolerance = if step == 1 { 3e-6 } else { 6e-6 };
+        for (tensor, i, x, tx, y, ty) in [
+            (
+                &state.master,
+                hidden,
+                w,
+                tolerance,
+                weight,
+                4.0 * eps * weight.abs(),
+            ),
+            (&state.first, hidden, m, eps * m, first, eps * first),
+        ] {
+            let values = d.read_values(tensor).unwrap();
+            assert!((values[i] - x).abs() <= tx, "{step} {x}");
+            assert!((values[tail] - y).abs() <= ty, "{step} {y}");
+            assert!((0..tail).all(|j| j == i || values[j].abs().to_bits() == 0));
+        }
+        let values = d.read_values(&state.second).unwrap();
+        let last = adam.strict_sub(1);
+        assert!((values[last] - second).abs() <= eps * second, "{step}");
+        assert!(values[..last].iter().all(|x| x.abs().to_bits() == 0));
+        g = vec![0.0f32; n];
+    }
+    g[tail] = f32::NAN;
+    let gradient = d.upload(g).unwrap();
+    let error = d.read_update(&mut state, &gradient).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(state.step, 2);
+}
+
+fn check_training(d: &mut Dispatch) {
+    let layout = layout();
+    let offsets = d.upload(layout.offsets.clone()).unwrap();
+    let n = layout.values;
+    let master = d.read_initial(&layout, &offsets, SEED).unwrap();
+    let mut model = d.read_model(&layout, &master).unwrap();
+    let batch = || {
+        let mut input = "e2e4 e7e5 g1f3 b8c6\nd2d4 d7d5\n".as_bytes();
+        read_batch(&mut input, &mut None, 2).unwrap().unwrap()
+    };
+    // Independent pre-clip probe. Do not split the real train_step's
+    // terminal check or read intermediate results while an update is pending.
+    let saved = d.forward(&model, batch(), MAIN).unwrap();
+    d.loss(&saved.logits, &saved.targets).unwrap();
+    let slab = d.zeros(n).unwrap();
+    d.sync_writes().unwrap();
+    let grad = d.gradients(&layout, &slab).unwrap();
+    let calls = d.reverse(&layout, &model, &grad, saved, 1).unwrap();
+    d.merge_tied(&slab, &grad, &calls).unwrap();
+    d.read_totals().unwrap();
+    // Logical groups 37..53 are route and use. Read them independently
+    // of the physical spans chosen for the merge.
+    let (groups, _) = layout.offsets.as_chunks::<2>();
+    for (i, pair) in (37..).zip(&groups[37..53]) {
+        let [start, n] = pair.map(|x| usize::try_from(x).unwrap());
+        let [a, b, c, actual] = [&calls[0], &calls[1], &calls[2], &slab].map(|parent| {
+            let view = d.view::<f32>(parent, start, n).unwrap();
+            d.read_values(&view).unwrap()
+        });
+        for j in 0..actual.len() {
+            let sum = (a[j] + b[j]) + c[j];
+            assert_eq!(actual[j].to_bits(), sum.to_bits(), "{i} {j}");
+        }
+    }
+    let mut before = d.read_values(&master).unwrap();
+    let mut state = Training {
+        second: d.zeros(n.strict_sub(layout.adam)).unwrap(),
+        first: d.zeros(n).unwrap(),
+        layout,
+        offsets,
+        master,
+        step: 0,
+    };
+    for expected in [MAIN, 1] {
+        let (next, depth, mean) = d.train_step(&mut state, model, batch()).unwrap();
+        model = next;
+        assert_eq!(depth, expected);
+        assert!(mean.is_finite());
+        let after = d.read_values(&state.master).unwrap();
+        // Feature, start event, final gain, policy, route Q and use Q.
+        let (groups, _) = state.layout.offsets.as_chunks::<2>();
+        for group in [0, 3, 11, 12, 39, 47] {
+            let [start, len] = groups[group].map(|x| usize::try_from(x).unwrap());
+            let len = if group == 3 { dispatch::H } else { len };
+            assert!(
+                (start..start.strict_add(len)).any(|i| before[i].to_bits() != after[i].to_bits()),
+                "{group} {depth}"
+            );
+        }
+        before = after;
+    }
+}
+
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn step() {
+    check(|d| {
+        block::live_tests::check_history(d);
+        check_policy(d);
+        check_maps(d);
+        check_training(d);
+        // Last: intentionally poison a candidate. Nothing may reuse it.
+        check_update(d);
+    });
+}
