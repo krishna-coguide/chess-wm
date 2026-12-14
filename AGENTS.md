@@ -215,17 +215,20 @@ Worker and reviewer are roles inside the orchestrator skill.
 - Logs are `env_logger` lines on stderr: time, level, target, message,
   key-values. The level is `info`; `RUST_LOG` overrides it.
 - [crates/game](crates/game/src/lib.rs) owns checked replay, endings, draw
-  claims and legal move selection. Build a `Game` with `initial` and advance
-  it only with `play`. For [one decision](docs/calypso/player.md#one-decision),
-  read `Game::events` and `square_rows` before calling `play` for the target.
+  claims and legal move selection. Build a `Game` with `initial` or `from_fen`
+  and advance it only with `play`. For
+  [one decision](docs/calypso/player.md#one-decision), read `Game::events`
+  and `square_rows` before calling `play` for the target.
   Callers decide whether to claim a draw and supply any external result.
 - [crates/game-records](crates/game-records/src/lib.rs) selects and replays
   private games. The [operator](README.md#private-game-records) owns source
   verification, decompression, publication and integrity checks before reuse.
 - [crates/calypso-compute](crates/calypso-compute/src/lib.rs) owns the CubeCL
   score row and private [feedforward and attention kernels and gradients](docs/calypso/performance.md#what-cubecl-supplies),
-  including shared projections, normalization and skips. The application owns
-  device selection and task lifetime. `nix build` packages only `chess-wm` without tests.
+  including shared projections, normalization and skips. For [Pilot scoring](README.md#pilot-scoring)
+  the finite `train` example owns CUDA selection, drain and shutdown; `read_score`
+  owns initial scoring and `read_write_training` owns [training and restart](README.md#pilot-training).
+  Default builds omit the CUDA path. `nix build` packages only `chess-wm` without tests.
   To check all members on stable,
   run `nix develop .#stable -c cargo test --locked --workspace`.
 - A new crate is a directory under `crates/`; the workspace takes every one.
@@ -310,7 +313,7 @@ A cache hit alone proves nothing about local builds. Device checks need separate
 The build installs `libexec/calypso-compute-tests` under the printed path.
 Its wrapper sets `CUDA_PATH` to the same pinned input for runtime compilation.
 Run it with `--list`. For `scores_live_tests::centers_on_sm120` and each
-expansion and attention test below, run `--exact NAME` separately and require one
+expansion, attention and Pilot test below, run `--exact NAME` separately and require one
 ignored test, not zero matches. This confirms preparation, not GPU execution.
 
 Only with separate approval, verify the reviewed build and its full Nix closure
@@ -336,6 +339,21 @@ Pilot time case, including all gradients and status checks.
 With separate approval, check `attention::live_tests::attention_on_sm120`
 the same way. Require both Pilot cases (board and cross), including
 feedback and status checks.
+
+With separate approval, check `pilot::live_tests::forward` the same way
+before scoring. Require raw prefix agreement at both depths, paired map
+transport, stable loss and rejection of nonfinite scores. In Pilot, always
+trim both ends of a slab view relative to the original handle's used size:
+CubeCL's allocator can already have trimmed trailing alignment padding.
+Check every written range before overwriting it; one final status read
+must validate all groups before publishing an evaluation.
+
+With separate approval, run `pilot::live_tests::step` the same way before
+training. Require the split history, map and policy gradients, ordered tied
+sums, both exits, optimizer states and nonfinite veto. One update includes
+refreshing working weights and packs **before** its sole status check.
+On failure discard the candidate; never retry it in place. Verify restart
+and lower loss separately using the [two private runs](README.md#pilot-training).
 
 ## Testing and validation
 

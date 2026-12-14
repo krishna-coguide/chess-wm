@@ -2,15 +2,15 @@
 
 A Rust 2024 workspace for a chess world model. The
 [game library](crates/game/src/lib.rs) replays standard chess from the initial
-position and selects legal moves from supplied scores. There is no trained
-player. The `chess-wm` binary only starts, logs and stops.
+position or a supplied FEN and selects legal moves from supplied scores.
+There is no trained player. The `chess-wm` binary only starts, logs and stops.
 
 ```text
  crates/chess-wm/     the composition root (main.rs -> lib.rs::run)
  crates/game/         checked replay, decision inputs and legal move selection
  crates/game-records/ private monthly selection and whole-game replay
  crates/calypso-compute/
-                      centers board scores and their gradients over keys
+                      CubeCL kernels and opt-in Pilot scoring and training
  libs/                every direct dependency, a git submodule at a release tag
  nix/                 the dev shells' tools: Prime Agent, the Firecrawl CLI
  skills/              agent skills: planner, orchestrator, orchestration-lead, ...
@@ -146,13 +146,85 @@ head -n 3 report > "$expected"
 rm -- "$expected"
 ```
 
-Read one game per LF line (absolute UCI, single spaces) with
-[`game_records::read_game`](crates/game-records/src/lib.rs). Discard on error.
+[`game_records::read_game`](crates/game-records/src/lib.rs) reads one game per
+LF-terminated line (up to 3,691 bytes including LF). Use `UCI_MOVES` for the
+standard start or `FEN<TAB>UCI_MOVES` with one ASCII tab. The FEN must match
+owlchess's six-field standard chess rendering, with fullmove number 1–49,710
+to leave room for replay. History starts there. Give 2–599 lowercase absolute
+UCI plies separated by single ASCII spaces (promotion suffix `q`, `r`, `b` or
+`n`). No padding, comments or results. Discard on error.
 For every ply `t` from zero, including forced and last moves, use only
 `&record.events[..t]` (absolute history after implicit start) and
 `record.decisions[t].rows` (current and up to three previous boards in mover
 frame, actual side). The mover-frame `target` is for loss only. No future
 length, other games, metadata or legal hints. See [one decision](docs/calypso/player.md#one-decision).
+
+## Pilot scoring
+
+With separate approval, use the [SM120 package and device checks](AGENTS.md#development-environment)
+on one isolated full RTX PRO 6000 Blackwell Server Edition. This is a finite
+score run, not training. Use the lead's verified, frozen Stockfish self-play
+samples outside Git: 4,096 whole training games and 64 different games from
+validation, in the one-game-per-line UCI format above. Leave test untouched.
+Check private hashes before reuse; the scorer cannot prove provenance.
+
+Use a clean, private working directory and environment, warnings enabled,
+no optional CubeCL logging, unprotected swap or core dumps. With `out` the
+verified package path, run separately under external deadlines:
+
+```bash
+"$out/bin/train" score sample.uci
+"$out/bin/train" score reserved.uci
+```
+
+Each run scores the first 64 games at three visits. It prints the decision
+count, total loss in nats and mean per decision across all 20,480 move choices.
+Require the approved device at CUDA index zero, matching PCI address, finite
+results, successful drain and shutdown, clean diagnostics, exit and device
+release. Reject the run on failure or missing evidence.
+
+## Pilot training
+
+With separate approval, run the [step check](AGENTS.md#development-environment)
+first. Use the same device, deadlines, privacy and exit checks as for
+[scoring](#pilot-scoring). Freeze and privately hash the exact build and
+both samples together. Use 4,096 games from `train.uci` in the same order
+on each pass and 64 disjoint games from `validation.uci` for scoring only.
+Do not train on validation or read `test.uci`.
+
+Run each command in a **new empty directory** on private persistent storage
+outside Git (`umask 077`, `ulimit -c 0`). Use absolute paths. First run:
+
+```bash
+"$out/bin/train" start "$sample" "$reserved"
+```
+
+This scores both windows before training and after two complete passes.
+Require clean shutdown and exit, verify `checkpoint` and `loss.csv`, then
+sync and publish the whole directory by same-filesystem rename without
+replacement (`mv -T --no-copy --update=none-fail`). Sync the parent as
+well. Pin this generation with the trusted private hashes. Recheck those
+hashes before continuing from that immutable directory in a fresh process:
+
+```bash
+"$out/bin/train" resume "$sample" "$reserved" "$prior"
+```
+
+Resume checks the pass-two training count and mean (absolute difference
+at most 0.00001 nats), then trains passes three and four. Verify and publish
+as above. The pass-four checkpoint is final. On any failure, discard the
+unpublished directory and keep the last verified generation. Never reuse
+partial files.
+
+Each CSV row gives `pass,step,visits,roots,loss,reserved_loss`. Updates use
+one or three visits and leave the final column blank. Comparison rows use
+three visits on the first 64 training games and on validation. Standard
+output gives both decision counts and mean losses. Check consecutive updates
+across both files, both depths trained, equal comparison counts per window
+and all finite results. Require strictly lower training loss at pass four
+than at pass zero; do not select the best pass. Record elapsed time, batch
+fill and peak host and device memory. This [training check](docs/calypso/performance.md#what-cubecl-supplies)
+measures neither playing strength nor generalization.
 
 ## Skills
 

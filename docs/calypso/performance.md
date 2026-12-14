@@ -382,8 +382,8 @@ cross Q D→H, K,V H→H and O H→D.
   board subtotal **before** adding it. `ff_merge` sums contiguous ranges in order;
   write then read `4·min(B,8)·I·O` bytes of partials (4 / 64 MiB per FF matrix at
   both probes), then release them.
-- [Wide](../../crates/calypso-compute/src/wide.rs) for spatial, last finish, time and
-  cross only. `ff_wide` takes X,W for forward, G,W for dX or G,X for dW.
+- [Wide](../../crates/calypso-compute/src/wide.rs) for padded features, spatial, last finish,
+  time, cross and policy. `ff_wide` takes X,W for forward, G,W for dX or G,X for dW.
   Never set both `dx` and `dw`. Guard tails. For R×N outputs and depth K,
   logical BF16 reads cost `2K(RN/32 + ceil(R/16)·N)` bytes: 12 / 24 GiB per
   board FF projection per direction at full batches, four times that at replay.
@@ -470,10 +470,53 @@ passed 27 tests and ignored five. The [attention trial](../../crates/calypso-com
 would check synthetic Pilot board feedback, cross tags, rotations, hidden
 keys and accumulated value gradients, not a full block or XL execution.
 
+The Pilot check now compiles every specialization used by scoring and
+training, including both directions of feedback, all map and policy kernels,
+and each optimizer shape. Match every logged entry to a nonempty PTX file in
+`share/`. Keep the original `center_scores.ptx` name. Recheck the set when a
+launch changes: the earlier sample missed a slice copy that failed LLVM
+verification in both `prepare` and `route`. The [map kernels](../../crates/calypso-compute/src/maps.rs)
+copy fresh scores one key at a time before centering the write.
+
 In the PTX for `center_scores`,
 each thread guards a complete row, sums 64 keys in order, scales by 1/64 and subtracts
 in FP32. Adjacent threads start 256 bytes apart. PTX isn't execution evidence.
-The application does not launch these kernels.
+The `chess-wm` application does not launch these kernels.
+
+**Pilot forward.** The optional [score command](../../README.md#pilot-scoring)
+uses [the Pilot dispatcher](../../crates/calypso-compute/src/pilot.rs) on up to
+8,192 decisions per batch. It initializes one FP32 slab with Philox seed zero,
+unit gains, zero shifts and uniform draws within ±√(3/input width) for
+projections and ±0.02 for embeddings. A single cast covers hidden and policy
+matrices; only the working feature matrix and inputs pad 55 columns to 64.
+The [paired maps](player.md#revising-relationships) use fresh centered scores
+for the write and biased scores for the read. The entire raw move row shares
+one normalization. After checking writes and all folded status fields,
+the host sums per-decision FP32 losses in FP64 for reporting only. One
+checked status request can still entail multiple device copies. The ignored
+`pilot::live_tests::forward` probes both exits, map transport and extreme
+scores; it does not establish throughput, fit or learning.
+
+**Pilot training.** The [two runs](../../README.md#pilot-training) use one
+Philox draw per update (seed zero; separate keys for initialization, exit
+and gradients). One third of draws select one visit, the rest three.
+Reverse the full history and [every visit](player.md#where-feedback-goes).
+Sum the tied calls in reverse order before computing one global norm and
+clipping at 1. The [update](../../crates/calypso-compute/src/pilot/update.rs)
+batches 40 hidden matrices by six shapes for Muon (rate 0.01) and runs one
+AdamW pass (0.001) over all other weights. Neither uses weight decay.
+Rebuild working weights and packs before checking the complete update.
+The [checkpoint](../../crates/calypso-compute/src/pilot/checkpoint.rs)
+uses a 24-byte header and 24,711,216 bytes of FP32 masters and optimizer
+state, not packed copies. Resume uses the next update number.
+
+At 8,192 main-depth decisions, budget 55 GiB of device payload for this
+implementation, distinct from the earlier design estimate: 27 GiB for nine
+board saves, 5.75 GiB for map saves, up to 5.75 GiB for other saves and
+model storage, and 16 GiB for temporary work plus rounding up. Keep 8 GiB
+extra and stay within 90% of measured free memory. Measure actual peaks,
+including allocator and pinned host memory. Neither the estimate nor the
+synthetic `pilot::live_tests::step` proves fit, restart or learning.
 
 **What would the ignored GPU tests prove?** After the separate score check,
 the [expansion trials](../../crates/calypso-compute/src/expansion/live_tests.rs)

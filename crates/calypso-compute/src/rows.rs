@@ -23,10 +23,10 @@ fn gelu_backward(z: f32, g: f32, e: f32, b: f32) -> f32 {
     return g * (probability(e) + z * (b * DENSITY));
 }
 
-// All board and time widths divide into whole cubes, at most 2^30 elements.
+// Every lane participates, even a masked tail. One total per cube.
 #[cube]
-fn report(failed: bool, bad: &mut [u32]) {
-    let total = count(select(failed, 1u32, 0u32), UNITS, UNITS);
+pub(crate) fn report(failed: bool, bad: &mut [u32], #[comptime] units: usize) {
+    let total = count(select(failed, 1u32, 0u32), units, units);
     if UNIT_POS == 0 {
         bad[CUBE_POS] = total;
     }
@@ -41,9 +41,9 @@ fn write_bf16(value: f32, rejected: bool, out: &mut [u16], i: usize) -> bool {
 }
 
 #[cube]
-fn store(value: f32, rejected: bool, out: &mut [u16], bad: &mut [u32]) {
+pub(crate) fn store(value: f32, rejected: bool, out: &mut [u16], bad: &mut [u32]) {
     let failed = write_bf16(value, rejected, out, ABSOLUTE_POS);
-    report(failed, bad);
+    report(failed, bad, UNITS);
 }
 
 #[cube(launch, no_contraction)]
@@ -76,9 +76,9 @@ fn sum(values: &[f32]) -> f32 {
 
 // Only unit zero reads the original slots. Broadcast after its ordered fold.
 #[cube]
-fn cube_sum(partial: f32) -> f32 {
-    let mut slots = Shared::<[f32]>::new_slice(UNITS);
-    slots[ABSOLUTE_POS % UNITS] = partial;
+pub(crate) fn cube_sum(partial: f32, #[comptime] units: usize) -> f32 {
+    let mut slots = Shared::<[f32]>::new_slice(units);
+    slots[ABSOLUTE_POS % units] = partial;
     sync_cube();
     if UNIT_POS == 0 {
         let total = sum(slots.as_slice());
@@ -115,7 +115,7 @@ pub(crate) fn ff_norm(x: &[u16], gain: &[f32], y: &mut [u16], inv: &mut [f32], b
         let value = widen(x[start + step * UNITS + unit]);
         squares += value * value;
     }
-    let total = cube_sum(squares);
+    let total = cube_sum(squares, UNITS);
     let rejected = invalid(total);
     let a = inverse_rms(total, f32::cast_from(width));
     if UNIT_POS == 0 {
@@ -129,7 +129,7 @@ pub(crate) fn ff_norm(x: &[u16], gain: &[f32], y: &mut [u16], inv: &mut [f32], b
         let overflow = write_bf16(value, rejected, y, i);
         failed = failed || overflow;
     }
-    report(failed, bad);
+    report(failed, bad, UNITS);
 }
 
 #[cube(launch, no_contraction)]
@@ -151,7 +151,7 @@ pub(crate) fn ff_norm_backward(
         let i = start + c;
         dot += scaled(widen(x[i]), a, dy[i] * gain[c]);
     }
-    let mean = cube_sum(dot) / f32::cast_from(width);
+    let mean = cube_sum(dot, UNITS) / f32::cast_from(width);
     let mut failed = invalid(mean);
     for step in 0..width / UNITS {
         let c = step * UNITS + unit;
@@ -160,7 +160,7 @@ pub(crate) fn ff_norm_backward(
         dx[i] = value;
         failed = failed || invalid(value);
     }
-    report(failed, bad);
+    report(failed, bad, UNITS);
 }
 
 // One cube per channel. Each lane visits disjoint rows, including a short tail.
@@ -173,11 +173,15 @@ pub(crate) fn ff_gain(x: &[u16], inv: &[f32], dy: &[f32], dgain: &mut [f32], bad
         dot += scaled(widen(x[i]), inv[row], dy[i]);
         row += UNITS;
     }
-    let total = cube_sum(dot);
+    let total = cube_sum(dot, UNITS);
     if UNIT_POS == 0 {
         dgain[CUBE_POS] = total;
     }
-    report(invalid(dot) || (UNIT_POS == 0 && invalid(total)), bad);
+    report(
+        invalid(dot) || (UNIT_POS == 0 && invalid(total)),
+        bad,
+        UNITS,
+    );
 }
 
 #[cube]
@@ -196,7 +200,7 @@ pub(crate) fn ff_add(left: &[f32], right: &[f32], out: &mut [f32], bad: &mut [u3
     let i = ABSOLUTE_POS;
     let value = add(left[i], right[i]);
     out[i] = value;
-    report(invalid(value), bad);
+    report(invalid(value), bad, UNITS);
 }
 
 #[cube(launch, no_contraction)]

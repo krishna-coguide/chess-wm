@@ -38,7 +38,7 @@ board. Even choosing a [numerical scale](performance.md#three-directions) using 
 
 **Training** minimizes the average negative log probability of the played
 move: low probability costs more. [Each prediction](player.md#one-decision) sees every prior move
-from the standard start, piece snapshots and the side to move. No identity,
+from the recorded start, piece snapshots and the side to move. No identity,
 rating, style, clocks, result, check flag, rights or legal list.
 **Raw** scores include impossible moves in the probability total.
 **Inference** uses fixed weights. At play an independent rules check handles
@@ -80,9 +80,10 @@ they are not inputs. Ratings cannot certify quality or rule out bots and
 hidden assistance. Selection costs examples and variety. Neither usable
 yield nor transfer to unfamiliar opposition is known.
 
-Require a complete legal history, not an isolated board, a guessed opening or
-a line with missing moves. Reject inconsistent records. Resignation can end a
-real game before mate; a recording cut short supplies no draw label. Imposed
+Require a complete legal history from the standard start or a supplied
+opening position, not an isolated board, a guessed opening or a line with
+missing moves. Reject inconsistent records. Resignation or adjudication can
+end a game before mate; a recording cut short supplies no draw label. Imposed
 opening moves are not evidence of voluntary expert choice.
 
 - **Human records.** [Lichess open database](https://database.lichess.org/)

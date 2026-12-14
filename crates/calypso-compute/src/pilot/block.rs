@@ -1,0 +1,633 @@
+use super::dispatch::{Dispatch, H, Projection, arg, grid, input, threads};
+use super::model::{Block, Model, Read};
+use crate::KEYS;
+use crate::attention::{
+    CHANNELS, attn_backward, attn_displacement, attn_dot, attn_history, attn_keys, attn_read,
+};
+use crate::position::{attn_rotate, attn_tag, attn_tags};
+use cubecl::prelude::*;
+use cubecl::std::tensor::TensorHandle;
+use std::io;
+
+const UNITS: usize = 64;
+
+// read_batch sorts intact games by length. Budget b·R·P ≤ 64M against
+// the longest game, then trim P to the visible prefixes of this slab.
+fn slab(slots: &[[u32; 2]], questions: usize, first: usize) -> (usize, usize) {
+    let &[start, end] = slots.last().expect("nonempty Pilot batch");
+    let longest = usize::try_from(end.strict_sub(start)).expect("Pilot indices fit in usize");
+    let mut width = slots.len().strict_mul(KEYS) / questions.strict_mul(longest);
+    if questions == 1 {
+        // Time has at least 64 available slots per slab. Two BF16 rows
+        // together keep the next query start aligned to 512 bytes.
+        width = width.strict_sub(width % 2);
+    }
+    let count = width.min(slots.len().strict_sub(first));
+    let pitch = (first..)
+        .zip(&slots[first..first.strict_add(count)])
+        .map(|(p, &[start, _])| {
+            p.strict_add(1)
+                .strict_sub(usize::try_from(start).expect("Pilot indices fit in usize"))
+        })
+        .max()
+        .expect("at least one query fits");
+    return (count, pitch);
+}
+
+fn timeline(bounds: &[u32], questions: usize, first: usize, count: usize) -> Vec<u32> {
+    let mut layout = [H / CHANNELS, questions, first, count]
+        .map(|x| u32::try_from(x).expect("Pilot indices fit in u32"))
+        .to_vec();
+    layout.extend_from_slice(bounds);
+    return layout;
+}
+
+pub(crate) struct SavedRead {
+    pub(crate) x: TensorHandle,
+    pub(crate) inv: TensorHandle,
+    pub(crate) q: TensorHandle,
+    pub(crate) k: TensorHandle,
+    pub(crate) v: TensorHandle,
+    pub(crate) joined: TensorHandle,
+}
+
+pub(crate) struct Feed {
+    pub(crate) middle: TensorHandle,
+    pub(crate) inv: TensorHandle,
+    pub(crate) z: TensorHandle,
+}
+
+pub(crate) struct Board {
+    pub(crate) read: SavedRead,
+    pub(crate) ff: Feed,
+    pub(crate) a: TensorHandle,
+}
+
+pub(crate) struct Feedback {
+    direct: TensorHandle,
+    dy: TensorHandle,
+    pub(crate) z: TensorHandle,
+}
+
+pub(crate) struct History {
+    time: SavedRead,
+    ff: Feed,
+    past: TensorHandle,
+    inv: TensorHandle,
+    cross: SavedRead,
+}
+
+impl Dispatch {
+    pub(crate) fn owners(&mut self, n: usize) -> io::Result<(CubeCount, CubeDim, TensorHandle)> {
+        return Ok((
+            grid(n.div_ceil(UNITS))?,
+            CubeDim::new_1d(threads(UNITS)),
+            self.bad(n)?,
+        ));
+    }
+
+    fn rotate(&mut self, layout: &TensorHandle, x: &TensorHandle, inverse: bool) -> io::Result<()> {
+        let (grid, units, bad) = self.owners(x.shape()[0] / 2)?;
+        self.write(x);
+        attn_rotate::launch(
+            &self.client,
+            grid,
+            units,
+            arg(layout),
+            arg(x),
+            arg(&bad),
+            inverse,
+        );
+        return Ok(());
+    }
+
+    pub(crate) fn dot(
+        &mut self,
+        layout: &TensorHandle,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        pitch: usize,
+    ) -> io::Result<TensorHandle> {
+        let rows = q.shape()[0] / CHANNELS;
+        let scores = self.empty::<f32>(rows.strict_mul(pitch))?;
+        let (grid, units, bad) = self.owners(rows)?;
+        attn_dot::launch(
+            &self.client,
+            grid,
+            units,
+            arg(layout),
+            arg(q),
+            arg(k),
+            arg(&scores),
+            arg(&bad),
+        );
+        return Ok(scores);
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        layout: &TensorHandle,
+        a: &TensorHandle,
+        v: &TensorHandle,
+        out: &TensorHandle,
+        scaled: bool,
+    ) -> io::Result<()> {
+        let (grid, units, bad) = self.owners(out.shape()[0])?;
+        attn_read::launch(
+            &self.client,
+            grid,
+            units,
+            arg(layout),
+            arg(a),
+            arg(v),
+            arg(out),
+            arg(&bad),
+            scaled,
+        );
+        return Ok(());
+    }
+
+    // Caller has checked any previous write to the accumulation buffer.
+    pub(crate) fn keys(
+        &mut self,
+        layout: &TensorHandle,
+        a: &TensorHandle,
+        left: &TensorHandle,
+        total: &TensorHandle,
+        scaled: bool,
+    ) -> io::Result<()> {
+        let (grid, units, bad) = self.owners(total.shape()[0])?;
+        self.write(total);
+        attn_keys::launch(
+            &self.client,
+            grid,
+            units,
+            arg(layout),
+            arg(a),
+            arg(left),
+            arg(total),
+            arg(&bad),
+            scaled,
+        );
+        return Ok(());
+    }
+
+    pub(crate) fn backward(
+        &mut self,
+        layout: &TensorHandle,
+        a: &TensorHandle,
+        z: &TensorHandle,
+        rows: usize,
+    ) -> io::Result<()> {
+        self.sync_writes()?;
+        let (grid, units, bad) = self.owners(rows)?;
+        self.write(z);
+        attn_backward::launch(
+            &self.client,
+            grid,
+            units,
+            arg(layout),
+            arg(a),
+            input::<f32>(z, a.shape()[0])?,
+            arg(&bad),
+        );
+        return Ok(());
+    }
+
+    fn read_slabs(
+        &mut self,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        v: &TensorHandle,
+        bounds: &[u32],
+        questions: usize,
+        feedback: Option<(&TensorHandle, &TensorHandle, &TensorHandle)>,
+    ) -> io::Result<TensorHandle> {
+        let (slots, _) = bounds.as_chunks::<2>();
+        let stride = questions.strict_mul(H);
+        let result = self.empty::<f32>(slots.len().strict_mul(stride))?;
+        let mut first = 0usize;
+        while first < slots.len() {
+            let (count, pitch) = slab(slots, questions, first);
+            let layout = self.upload(timeline(bounds, questions, first, count))?;
+            let start = first.strict_mul(stride);
+            let n = count.strict_mul(stride);
+            let left = self.view::<u16>(q, start, n)?;
+            let out = self.view::<f32>(&result, start, n)?;
+            let a = self.dot(&layout, &left, k, pitch)?;
+            self.sync_writes()?;
+            let (grid, units, bad) = self.owners(n / CHANNELS)?;
+            self.write(&a);
+            attn_history::launch(&self.client, grid, units, arg(&layout), arg(&a), arg(&bad));
+            if let Some((dy, dk, dv)) = feedback {
+                let dy = self.view::<u16>(dy, start, n)?;
+                let ds = self.dot(&layout, &dy, v, pitch)?;
+                self.backward(&layout, &a, &ds, n / CHANNELS)?;
+                self.write(&out);
+                self.read(&layout, &ds, k, &out, true)?;
+                self.keys(&layout, &ds, &left, dk, true)?;
+                self.keys(&layout, &a, &dy, dv, false)?;
+            } else {
+                self.write(&out);
+                self.read(&layout, &a, v, &out, false)?;
+            }
+            first = first.strict_add(count);
+        }
+        return Ok(result);
+    }
+
+    pub(crate) fn read_history(
+        &mut self,
+        model: &Model<Projection>,
+        board: &TensorHandle,
+        time: &TensorHandle,
+        absolute: &TensorHandle,
+        bounds: &[u32],
+    ) -> io::Result<(TensorHandle, History)> {
+        let m = bounds.len() / 2;
+        let bank = self.upload(timeline(bounds, 1, 0, m))?;
+        let read = |d: &mut Self,
+                    weights: &Read<Projection>,
+                    x: &TensorHandle,
+                    past: Option<&TensorHandle>|
+         -> io::Result<_> {
+            let questions = if past.is_some() { KEYS } else { 1 };
+            let rows = m.strict_mul(questions);
+            let (norm, inv) = d.norm(x, &weights.gain, rows)?;
+            let q = d.project(&norm, &weights.q, rows)?;
+            let (kv, layout) = if let Some(t) = past {
+                d.sync_writes()?;
+                let (grid, units, bad) = d.owners(rows.strict_mul(H))?;
+                d.write(&q);
+                attn_tag::launch(
+                    &d.client,
+                    grid,
+                    units,
+                    input::<u32>(absolute, rows)?,
+                    input::<f32>(&model.tags, KEYS * H)?,
+                    arg(&q),
+                    arg(&bad),
+                );
+                (t, d.upload(timeline(bounds, questions, 0, m))?)
+            } else {
+                (&norm, bank.clone())
+            };
+            let k = d.project(kv, &weights.k, m)?;
+            let v = d.project(kv, &weights.v, m)?;
+            d.sync_writes()?;
+            d.rotate(&layout, &q, false)?;
+            d.rotate(&bank, &k, false)?;
+            let q = d.cast(&q)?;
+            let k = d.cast(&k)?;
+            let v = d.cast(&v)?;
+            let joined = d.read_slabs(&q, &k, &v, bounds, questions, None)?;
+            let joined = d.cast(&joined)?;
+            let update = d.project(&joined, &weights.o, rows)?;
+            Ok((
+                d.skip(x, &update)?,
+                SavedRead {
+                    x: x.clone(),
+                    inv,
+                    q,
+                    k,
+                    v,
+                    joined,
+                },
+            ))
+        };
+        let (middle, time) = read(self, &model.time.read, time, None)?;
+        let (past, ff_inv, z) = self.feed_forward(
+            &middle,
+            &model.time.gain,
+            &model.time.up,
+            &model.time.down,
+            m,
+        )?;
+        let (source, inv) = self.norm(&past, &model.history_gain, m)?;
+        let (combined, cross) = read(self, &model.cross, board, Some(&source))?;
+        self.sync_writes()?;
+        let ff = Feed {
+            middle,
+            inv: ff_inv,
+            z,
+        };
+        return Ok((
+            combined,
+            History {
+                time,
+                ff,
+                past,
+                inv,
+                cross,
+            },
+        ));
+    }
+
+    fn feed_backward(
+        &mut self,
+        w: &Block<Projection>,
+        grad: &Block<TensorHandle>,
+        ff: &Feed,
+        incoming: &TensorHandle,
+        step: u32,
+        visit: usize,
+    ) -> io::Result<TensorHandle> {
+        let g = self.cast(incoming)?;
+        let activation = self.gelu(&ff.z)?;
+        let da = self.project_backward(&activation, &w.down, &g, &grad.down, step, visit)?;
+        let dz = self.gelu_backward(&ff.z, &da)?;
+        self.sync_writes()?;
+        let (norm, _) = self.norm(&ff.middle, &w.gain, ff.inv.shape()[0])?;
+        let dn = self.project_backward(&norm, &w.up, &dz, &grad.up, step, visit)?;
+        let branch = self.norm_backward(&ff.middle, &w.gain, &ff.inv, &dn, Some(&grad.gain))?;
+        let direct = self.sum(incoming, &branch)?;
+        self.sync_writes()?;
+        return Ok(direct);
+    }
+
+    fn output_backward(
+        &mut self,
+        w: &Read<Projection>,
+        grad: &Read<TensorHandle>,
+        read: &SavedRead,
+        direct: &TensorHandle,
+        step: u32,
+        visit: usize,
+    ) -> io::Result<TensorHandle> {
+        let g = self.cast(direct)?;
+        let dy = self.project_backward(&read.joined, &w.o, &g, &grad.o, step, visit)?;
+        return self.cast(&dy);
+    }
+
+    // The projections share normalized rows. Join their input gradients
+    // in FP32 before reversing the one normalization and gain.
+    fn source_backward(
+        &mut self,
+        x: &TensorHandle,
+        inv: &TensorHandle,
+        gain: &TensorHandle,
+        dgain: &TensorHandle,
+        products: &[(&TensorHandle, &Projection, &TensorHandle)],
+        step: u32,
+        visit: usize,
+    ) -> io::Result<TensorHandle> {
+        let (norm, _) = self.norm(x, gain, inv.shape()[0])?;
+        let project = |d: &mut Self, (dy, w, dw)| {
+            let g = d.cast(dy)?;
+            d.project_backward(&norm, w, &g, dw, step, visit)
+        };
+        let mut dn = project(self, products[0])?;
+        for &product in &products[1..] {
+            let next = project(self, product)?;
+            dn = self.sum(&dn, &next)?;
+        }
+        let dx = self.norm_backward(x, gain, inv, &dn, Some(dgain))?;
+        self.sync_writes()?;
+        return Ok(dx);
+    }
+
+    fn self_backward(
+        &mut self,
+        w: &Read<Projection>,
+        grad: &Read<TensorHandle>,
+        read: &SavedRead,
+        direct: &TensorHandle,
+        dq: &TensorHandle,
+        dk: &TensorHandle,
+        dv: &TensorHandle,
+        step: u32,
+        visit: usize,
+    ) -> io::Result<TensorHandle> {
+        let branch = self.source_backward(
+            &read.x,
+            &read.inv,
+            &w.gain,
+            &grad.gain,
+            &[
+                (dq, &w.q, &grad.q),
+                (dk, &w.k, &grad.k),
+                (dv, &w.v, &grad.v),
+            ],
+            step,
+            visit,
+        )?;
+        return self.sum(direct, &branch);
+    }
+
+    // The route adds its map term to Z before the ordinary softmax reverse.
+    pub(crate) fn board_feedback(
+        &mut self,
+        heads: &TensorHandle,
+        w: &Block<Projection>,
+        grad: &Block<TensorHandle>,
+        board: &Board,
+        incoming: &TensorHandle,
+        step: u32,
+        visit: usize,
+    ) -> io::Result<Feedback> {
+        let direct = self.feed_backward(w, grad, &board.ff, incoming, step, visit)?;
+        let dy = self.output_backward(&w.read, &grad.read, &board.read, &direct, step, visit)?;
+        let z = self.dot(heads, &dy, &board.read.v, KEYS)?;
+        return Ok(Feedback { direct, dy, z });
+    }
+
+    // Z now holds complete dS, including the direct score write. The shared
+    // displacement gathers it before any BF16 cast or factor of 1/8.
+    pub(crate) fn board_backward(
+        &mut self,
+        heads: &TensorHandle,
+        w: &Block<Projection>,
+        grad: &Block<TensorHandle>,
+        board: &Board,
+        feedback: &Feedback,
+        shift: &TensorHandle,
+        step: u32,
+        visit: usize,
+    ) -> io::Result<TensorHandle> {
+        let read = &board.read;
+        let ds = &feedback.z;
+        let n = read.q.shape()[0];
+        let dk = self.zeros(n)?;
+        let dv = self.zeros(n)?;
+        self.sync_writes()?;
+        let (grid, units, bad) = self.owners(shift.shape()[0])?;
+        self.write(shift);
+        attn_displacement::launch(
+            &self.client,
+            grid,
+            units,
+            input::<f32>(ds, n)?,
+            arg(shift),
+            arg(&bad),
+        );
+        let dq = self.empty::<f32>(n)?;
+        self.read(heads, ds, &read.k, &dq, true)?;
+        self.keys(heads, ds, &read.q, &dk, true)?;
+        self.keys(heads, &board.a, &feedback.dy, &dv, false)?;
+        self.sync_writes()?;
+        return self.self_backward(
+            &w.read,
+            &grad.read,
+            read,
+            &feedback.direct,
+            &dq,
+            &dk,
+            &dv,
+            step,
+            visit,
+        );
+    }
+
+    fn slab_feedback(
+        &mut self,
+        read: &SavedRead,
+        dy: &TensorHandle,
+        bounds: &[u32],
+        questions: usize,
+    ) -> io::Result<(TensorHandle, TensorHandle, TensorHandle)> {
+        // These totals belong to the full bank, not to a slab. A later
+        // reader still contributes to a key before its own slab start.
+        let m = bounds.len() / 2;
+        let dk = self.zeros(m.strict_mul(H))?;
+        let dv = self.zeros(m.strict_mul(H))?;
+        let dq = self.read_slabs(
+            &read.q,
+            &read.k,
+            &read.v,
+            bounds,
+            questions,
+            Some((dy, &dk, &dv)),
+        )?;
+        self.sync_writes()?;
+        let bank = self.upload(timeline(bounds, 1, 0, m))?;
+        let layout = if questions == 1 {
+            bank.clone()
+        } else {
+            self.upload(timeline(bounds, questions, 0, m))?
+        };
+        self.rotate(&layout, &dq, true)?;
+        self.rotate(&bank, &dk, true)?;
+        return Ok((dq, dk, dv));
+    }
+
+    pub(crate) fn history_backward(
+        &mut self,
+        model: &Model<Projection>,
+        grad: &Model<TensorHandle>,
+        history: &History,
+        absolute: &TensorHandle,
+        bounds: &[u32],
+        incoming: &TensorHandle,
+        step: u32,
+    ) -> io::Result<(TensorHandle, TensorHandle)> {
+        let w = &model.cross;
+        let g = &grad.cross;
+        let cross = &history.cross;
+        let dy = self.output_backward(w, g, cross, incoming, step, 0)?;
+        let (dq, dk, dv) = self.slab_feedback(cross, &dy, bounds, KEYS)?;
+        let (grid, units, bad) = self.owners(KEYS * H)?;
+        self.write(&grad.tags);
+        attn_tags::launch(
+            &self.client,
+            grid,
+            units,
+            arg(absolute),
+            arg(&dq),
+            arg(&grad.tags),
+            arg(&bad),
+        );
+        let branch = self.source_backward(
+            &cross.x,
+            &cross.inv,
+            &w.gain,
+            &g.gain,
+            &[(&dq, &w.q, &g.q)],
+            step,
+            0,
+        )?;
+        let board = self.sum(incoming, &branch)?;
+        let past = self.source_backward(
+            &history.past,
+            &history.inv,
+            &model.history_gain,
+            &grad.history_gain,
+            &[(&dk, &w.k, &g.k), (&dv, &w.v, &g.v)],
+            step,
+            0,
+        )?;
+
+        let w = &model.time;
+        let g = &grad.time;
+        let time = &history.time;
+        let direct = self.feed_backward(w, g, &history.ff, &past, step, 0)?;
+        let dy = self.output_backward(&w.read, &g.read, time, &direct, step, 0)?;
+        let (dq, dk, dv) = self.slab_feedback(time, &dy, bounds, 1)?;
+        let dt = self.self_backward(&w.read, &g.read, time, &direct, &dq, &dk, &dv, step, 0)?;
+        return Ok((board, dt));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod live_tests {
+    use super::*;
+
+    pub(crate) fn check_history(d: &mut Dispatch) {
+        // Games of length 2 and 3 force one cross decision per slab. The
+        // first slot gets 64 then another 32. Every term is exactly dyadic.
+        let bounds = [0, 2, 0, 2, 2, 5, 2, 5, 2, 5];
+        let q = d.upload(vec![0u16; 5 * KEYS * H]).unwrap();
+        let k = d.upload(vec![0u16; 5 * H]).unwrap();
+        let v = d.upload(vec![0u16; 5 * H]).unwrap();
+        let mut values = vec![0x3f80u16; 2 * KEYS * H];
+        values.extend(vec![0u16; 3 * KEYS * H]);
+        let dy = d.upload(values).unwrap();
+        let dk = d.zeros(5 * H).unwrap();
+        let dv = d.zeros(5 * H).unwrap();
+        let dq = d
+            .read_slabs(&q, &k, &v, &bounds, KEYS, Some((&dy, &dk, &dv)))
+            .unwrap();
+        d.read_totals().unwrap();
+        for gradient in [dq, dk] {
+            assert!(
+                d.read_values(&gradient)
+                    .unwrap()
+                    .iter()
+                    .all(|x| x.abs().to_bits() == 0)
+            );
+        }
+        let values = d.read_values(&dv).unwrap();
+        for (row, expected) in values.chunks(H).zip([96.0f32, 32.0, 0.0, 0.0, 0.0]) {
+            for value in row {
+                assert_eq!(value.to_bits(), expected.to_bits(), "{expected}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_history_slabs() {
+        let mut small = vec![[0, 3]; 3];
+        small.extend([[3, 7]; 4]);
+        small.extend([[7, 12]; 5]);
+        let mut long = [[2, 101]; 101];
+        long[0] = [0, 2];
+        long[1] = [0, 2];
+        for (slots, questions, first, expected) in [
+            (&small[..], 64, 2, (2, 3)),
+            (&small[..3], 64, 2, (1, 3)),
+            (&small, 64, 10, (2, 5)),
+            (&long, 1, 0, (64, 62)),
+            (&long, 1, 64, (37, 99)),
+        ] {
+            assert_eq!(
+                slab(slots, questions, first),
+                expected,
+                "{questions} {first}"
+            );
+        }
+    }
+}

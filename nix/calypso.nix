@@ -22,7 +22,7 @@ let
     url = "${url}/linux-x64.checksums.json";
     hash = "sha256-V3gLlscC0qxZXFLaYZYVSUUGSLjRj1uBt6HQavqDaC0=";
   };
-  cargoBuildFlags = [
+  cargoTestFlags = [
     "--locked"
     "-p"
     package.name
@@ -32,9 +32,12 @@ in
 rustPlatform.buildRustPackage {
   pname = "calypso-sm120";
   inherit (package) version;
-  inherit src cargoLock cargoBuildFlags;
+  inherit src cargoLock cargoTestFlags;
   buildFeatures = [ "cuda" ];
-  cargoTestFlags = cargoBuildFlags;
+  cargoBuildFlags = cargoTestFlags ++ [
+    "--example"
+    "train"
+  ];
   checkFlags = [ "--show-output" ];
   nativeBuildInputs = [
     autoPatchelfHook
@@ -83,15 +86,17 @@ rustPlatform.buildRustPackage {
   '';
   installPhase = ''
     runHook preInstall
-    install -Dm644 "$CUBECL_DEBUG_PLIRON"/center_scores_*/nvptx.ptx "$out/share/center_scores.ptx"
-    test -s "$out/share/center_scores.ptx"
-    for dir in "$CUBECL_DEBUG_PLIRON"/ff_* "$CUBECL_DEBUG_PLIRON"/attn_*; do
+    for dir in "$CUBECL_DEBUG_PLIRON"/*; do
       install -Dm644 "$dir/nvptx.ptx" "$out/share/''${dir##*/}.ptx"
       test -s "$out/share/''${dir##*/}.ptx"
     done
+    mv "$out/share"/center_scores_*.ptx "$out/share/center_scores.ptx"
     install -Dm755 "$testbin" "$out/libexec/calypso-compute-tests"
     test -s "$out/libexec/calypso-compute-tests"
     wrapProgram "$out/libexec/calypso-compute-tests" --set CUDA_PATH ${cuda_nvcc}
+    install -Dm755 target/x86_64-unknown-linux-gnu/release/examples/train "$out/bin/train"
+    test -s "$out/bin/train"
+    wrapProgram "$out/bin/train" --set CUDA_PATH ${cuda_nvcc}
     runHook postInstall
   '';
 }

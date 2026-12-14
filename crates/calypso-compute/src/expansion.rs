@@ -4,9 +4,9 @@ use cubecl::{e2m1x2, e4m3};
 const TILE: usize = 64;
 const PLANE: usize = 32;
 const GROUP: usize = 16;
-const REDUCE: usize = 256;
+pub(crate) const REDUCE: usize = 256;
 pub(crate) const UNITS: usize = 128;
-const SPLITS: usize = 8;
+pub(crate) const SPLITS: usize = 8;
 const WORD: u64 = 0xffff_ffff;
 
 // One 64x64 tile per cube, four planes in row-major order. Each plane owns
@@ -247,7 +247,7 @@ fn encode(x: f32, lower: u32, p: f32, counts: &mut [u32]) -> u32 {
 
 // Philox4x32-10. A product fits in WORD² and a key increment in 2·WORD.
 #[cube]
-fn philox(words: &mut [u64], key_lo: u64, key_hi: u64) {
+pub(crate) fn philox(words: &mut [u64], key_lo: u64, key_hi: u64) {
     let mut k = key_lo & WORD;
     let mut l = key_hi & WORD;
     for round in 0..10u32 {
@@ -987,13 +987,15 @@ mod tests {
     }
 
     // Each rectangular Y also covers dX for the opposite projection.
-    const PRODUCTS: [(usize, usize, usize); 7] = [
+    const PRODUCTS: [(usize, usize, usize); 9] = [
         (256, 512, 0),
         (1024, 2048, 0),
         (512, 256, 0),
         (2048, 1024, 0),
         (256, 256, 0),
+        (64, 256, 256),
         (64, 256, 512),
+        (64, 512, 256),
         (64, 2048, 1024),
     ];
 
@@ -1081,7 +1083,7 @@ mod tests {
                 ],
             );
         }
-        for (i, o) in [(256, 512), (2048, 1024)] {
+        for (i, o) in [(256, 256), (256, 512), (512, 256), (2048, 1024)] {
             let (settings, device, target) = setup(32);
             let weights = ff_weights::FfWeights::new(
                 settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,

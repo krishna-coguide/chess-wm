@@ -6,6 +6,15 @@ mod position;
 mod rows;
 mod wide;
 
+#[cfg(feature = "cuda")]
+mod maps;
+#[cfg(feature = "cuda")]
+mod pilot;
+#[cfg(feature = "cuda")]
+mod policy;
+#[cfg(feature = "cuda")]
+pub use pilot::{read_score, read_write_training};
+
 #[cfg(test)]
 mod test_support;
 

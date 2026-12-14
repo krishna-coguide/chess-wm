@@ -2,7 +2,7 @@ use crate::expansion::{count, invalid};
 use cubecl::prelude::*;
 
 // Only the real slot count M can tail: rows in X Wᵀ and G W, depth in Gᵀ X.
-// Widths are multiples of 128. Even rounding M up to 16 fits 2^30 elements.
+// Widths are multiples of 64. Even rounding M up to 16 fits 2^30 elements.
 #[cube]
 fn operand(input: &[u16], row: usize, k: usize, width: usize, #[comptime] turn: bool) -> u16 {
     let index = if comptime!(turn) {
@@ -178,10 +178,31 @@ mod tests {
         }
     }
 
-    const PRODUCTS: [(usize, usize, bool, bool); 6] = [
+    // Fixed features need only a forward product and a weight gradient.
+    const PRODUCTS: [(usize, usize, bool, bool); 26] = [
+        (64, 256, false, false),
+        (64, 256, false, true),
+        (128, 128, false, false),
+        (128, 128, true, false),
+        (128, 128, false, true),
         (128, 256, false, false),
         (128, 256, true, false),
         (128, 256, false, true),
+        (256, 128, false, false),
+        (256, 128, true, false),
+        (256, 128, false, true),
+        (256, 256, false, false),
+        (256, 256, true, false),
+        (256, 256, false, true),
+        (256, 384, false, false),
+        (256, 384, true, false),
+        (256, 384, false, true),
+        (256, 512, false, false),
+        (256, 512, true, false),
+        (256, 512, false, true),
+        (512, 256, false, false),
+        (512, 256, true, false),
+        (512, 256, false, true),
         (1024, 256, false, false),
         (1024, 256, true, false),
         (1024, 256, false, true),
