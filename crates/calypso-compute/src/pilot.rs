@@ -1,3 +1,5 @@
+mod dispatch;
+
 use game_records::{Record, read_game};
 use std::io::{self, BufRead};
 

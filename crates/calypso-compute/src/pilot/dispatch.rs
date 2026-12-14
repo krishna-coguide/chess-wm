@@ -1,0 +1,489 @@
+use super::BATCH_ROOTS;
+use crate::expansion::{
+    REDUCE, UNITS, ff_factors, ff_inputs, ff_product, ff_scan, ff_totals, ff_weights,
+};
+use crate::rows::{ff_gelu, ff_norm, ff_skip};
+use crate::wide::ff_wide;
+use cubecl::bytes::Bytes;
+use cubecl::features::{MmaConfig, ScaledMmaConfig};
+use cubecl::future::block_on;
+use cubecl::prelude::*;
+use cubecl::server::{Handle, Overlap};
+use cubecl::std::tensor::TensorHandle;
+use cubecl::{e2m1x2, e4m3};
+use std::io::{self, ErrorKind};
+
+pub(crate) const D: usize = 256;
+pub(crate) const H: usize = 128;
+// The largest Pilot array is the board FF pre-activation.
+const ELEMENTS: usize = 64 * BATCH_ROOTS * (2 * D);
+
+// One caller and stream. Never rebind a write for another write until read_totals:
+// a successful overwrite can clear the claim on a failed launch.
+pub(crate) struct Dispatch {
+    pub(crate) client: Client,
+    writes: Vec<Handle>,
+    statuses: Vec<(TensorHandle, Option<u32>)>,
+    pub(crate) underflows: u64,
+    pub(crate) clips: u64,
+}
+
+fn threads(units: usize) -> u32 {
+    return u32::try_from(units).expect("Pilot cube widths fit in u32");
+}
+
+pub(crate) fn arg(tensor: &TensorHandle) -> BufferArg {
+    return tensor.clone().binding().into_buffer_arg();
+}
+
+// All tensors here are flat, contiguous and allocated by this dispatch.
+pub(crate) fn input<T: CubeElement>(tensor: &TensorHandle, n: usize) -> io::Result<BufferArg> {
+    if tensor.dtype != T::cube_type() || tensor.shape()[0] != n {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    return Ok(arg(tensor));
+}
+
+// Even at the largest cube width ABSOLUTE_POS fits in u32.
+pub(crate) fn grid(cubes: usize) -> io::Result<CubeCount> {
+    let x = u32::try_from(cubes)
+        .ok()
+        .filter(|&x| x > 0 && x <= u32::MAX / threads(REDUCE))
+        .ok_or(ErrorKind::InvalidInput)?;
+    return Ok(CubeCount::Static(x, 1, 1));
+}
+
+impl Dispatch {
+    pub(crate) fn new(client: &Client) -> io::Result<Self> {
+        let reduce = threads(REDUCE);
+        let properties = client.properties();
+        let hw = &properties.hardware;
+        let bf = ElemType::Float(cubecl::ir::FloatKind::BF16);
+        let wide = MmaConfig {
+            a_type: bf,
+            b_type: bf,
+            cd_type: f32::cube_type(),
+            m: 16,
+            n: 8,
+            k: 16,
+        };
+        let native = ScaledMmaConfig {
+            a_type: e2m1x2::cube_type(),
+            b_type: e2m1x2::cube_type(),
+            cd_type: f32::cube_type(),
+            scales_type: e4m3::cube_type(),
+            m: 16,
+            n: 8,
+            k: 64,
+            scales_factor: 4,
+        };
+        if properties.identity.fingerprint != "ptx_sm120"
+            || !client.features().matmul.mma.contains(&wide)
+            || !client.features().matmul.scaled_mma.contains(&native)
+            || (hw.plane_size_min, hw.plane_size_max) != (32, 32)
+            || hw.max_shared_memory_size < REDUCE * (size_of::<f32>() + size_of::<u32>())
+            || hw.max_bindings < 8
+            || hw.max_units_per_cube < reduce
+            || hw.max_cube_dim.0 < reduce
+            || hw.max_cube_count.0 < u32::MAX / reduce
+            || properties.memory.alignment < 4
+            || !properties.memory.alignment.is_multiple_of(4)
+        {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        return Ok(Self {
+            client: client.clone(),
+            writes: Vec::new(),
+            statuses: Vec::new(),
+            underflows: 0,
+            clips: 0,
+        });
+    }
+
+    fn bytes<T: CubeElement>(&self, n: usize) -> io::Result<usize> {
+        if !(1..=ELEMENTS).contains(&n) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let bytes = n.strict_mul(size_of::<T>());
+        if u64::try_from(bytes).expect("Pilot tensors fit in u64")
+            > self.client.properties().memory.max_page_size
+        {
+            return Err(ErrorKind::OutOfMemory.into());
+        }
+        return Ok(bytes);
+    }
+
+    fn bind<T: CubeElement>(
+        &mut self,
+        handle: Handle,
+        n: usize,
+        bytes: usize,
+    ) -> io::Result<TensorHandle> {
+        if handle.service != self.client.service_id()
+            || handle.size_in_used() != u64::try_from(bytes).expect("Pilot tensors fit in u64")
+            || handle.offset_start.unwrap_or(0) != 0
+            || self
+                .writes
+                .iter()
+                .any(|h| handle.overlap(h) != Overlap::Disjoint)
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        self.writes.push(handle.clone());
+        return Ok(TensorHandle::new_contiguous([n], handle, T::cube_type()));
+    }
+
+    pub(crate) fn empty<T: CubeElement>(&mut self, n: usize) -> io::Result<TensorHandle> {
+        let bytes = self.bytes::<T>(n)?;
+        return self.bind::<T>(self.client.empty(bytes), n, bytes);
+    }
+
+    pub(crate) fn upload<T: CubeElement>(&mut self, values: Vec<T>) -> io::Result<TensorHandle> {
+        let n = values.len();
+        let bytes = self.bytes::<T>(n)?;
+        return self.bind::<T>(self.client.create(Bytes::from_elems(values)), n, bytes);
+    }
+
+    pub(crate) fn bad(&mut self, n: usize) -> io::Result<TensorHandle> {
+        let bad = self.empty::<u32>(n)?;
+        self.statuses.push((bad.clone(), None));
+        return Ok(bad);
+    }
+
+    fn counts(&mut self, n: usize, span: usize) -> io::Result<TensorHandle> {
+        let counts = self.empty::<u32>((n / span).strict_mul(2))?;
+        let limit = u32::try_from(n).expect("a packed field has at most ELEMENTS events");
+        self.statuses.push((counts.clone(), Some(limit)));
+        return Ok(counts);
+    }
+
+    pub(crate) fn read_totals(&mut self) -> io::Result<()> {
+        let mut totals = Vec::new();
+        let mut limits = Vec::new();
+        while let Some((mut values, limit)) = self.statuses.pop() {
+            let fields = if limit.is_some() { 2 } else { 1 };
+            while values.shape()[0] > fields {
+                let chunks = (values.shape()[0] / fields).div_ceil(16 * REDUCE);
+                let n = chunks.strict_mul(fields);
+                let next = self.empty::<u32>(n)?;
+                ff_totals::launch(
+                    &self.client,
+                    grid(n)?,
+                    CubeDim::new_1d(threads(REDUCE)),
+                    arg(&values),
+                    arg(&next),
+                    fields,
+                );
+                values = next;
+            }
+            totals.push(values.handle);
+            limits.push(limit);
+        }
+        block_on(self.client.sync_buffers(&self.writes)).map_err(io::Error::other)?;
+        if !totals.is_empty() {
+            let results = self.client.read(totals).map_err(io::Error::other)?;
+            if results.len() != limits.len() {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            for (bytes, limit) in results.into_iter().zip(limits) {
+                let (low, high) = read_status(&bytes, limit)?;
+                self.underflows = self.underflows.strict_add(low);
+                self.clips = self.clips.strict_add(high);
+            }
+        }
+        self.writes.clear();
+        return Ok(());
+    }
+}
+
+// A pack reports underflows then clips, each bounded by its scalar count.
+// Every other producer must report exactly one zero after folding.
+fn read_status(bytes: &[u8], limit: Option<u32>) -> io::Result<(u64, u64)> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(size_of::<u32>()) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    return match (limit, u32::from_bytes(bytes)) {
+        (None, [0]) => Ok((0, 0)),
+        (Some(n), &[low, high]) if low.max(high) <= n => Ok((u64::from(low), u64::from(high))),
+        _ => Err(ErrorKind::InvalidData.into()),
+    };
+}
+
+struct Pack {
+    codes: TensorHandle,
+    scales: TensorHandle,
+}
+
+// Keep both orientations of each eligible matrix until the next update.
+pub(crate) struct Projection {
+    i: usize,
+    o: usize,
+    weight: TensorHandle,
+    native: Option<(TensorHandle, [Pack; 2])>,
+}
+
+impl Dispatch {
+    fn scan(
+        &mut self,
+        values: &TensorHandle,
+        boards: usize,
+    ) -> io::Result<(TensorHandle, TensorHandle)> {
+        let outer = self.empty::<f32>(boards)?;
+        let bad = self.bad(boards)?;
+        ff_scan::launch(
+            &self.client,
+            grid(boards)?,
+            CubeDim::new_1d(threads(REDUCE)),
+            arg(values),
+            arg(&outer),
+            arg(&bad),
+            false,
+        );
+        return Ok((outer, bad));
+    }
+
+    fn pack(&mut self, n: usize) -> io::Result<Pack> {
+        // Each product binds the same n/16 bytes as n/64 four-byte vectors.
+        return Ok(Pack {
+            codes: self.empty::<u32>(n / 8)?,
+            scales: self.empty::<u8>(n / 16)?,
+        });
+    }
+
+    pub(crate) fn projection(
+        &mut self,
+        weight: TensorHandle,
+        i: usize,
+        o: usize,
+        native: bool,
+    ) -> io::Result<Projection> {
+        let board = [(D, D), (D, 2 * D), (2 * D, D)].contains(&(i, o));
+        if !board && (native || ![(64, D), (H, H), (H, D), (D, H), (D, 384)].contains(&(i, o))) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let n = i.strict_mul(o);
+        let source = input::<u16>(&weight, n)?;
+        let packed = if native {
+            let (outer, bad) = self.scan(&weight, 1)?;
+            let forward = self.pack(n)?;
+            let transpose = self.pack(n)?;
+            let counts = self.counts(n, 256)?;
+            ff_weights::launch(
+                &self.client,
+                grid(n / 256)?,
+                CubeDim::new_1d(32),
+                source,
+                arg(&outer),
+                arg(&bad),
+                arg(&forward.codes),
+                arg(&forward.scales),
+                arg(&transpose.codes),
+                arg(&transpose.scales),
+                arg(&counts),
+                i,
+                o,
+            );
+            Some((outer, [forward, transpose]))
+        } else {
+            None
+        };
+        return Ok(Projection {
+            i,
+            o,
+            weight,
+            native: packed,
+        });
+    }
+
+    pub(crate) fn project(
+        &mut self,
+        x: &TensorHandle,
+        w: &Projection,
+        rows: usize,
+    ) -> io::Result<TensorHandle> {
+        let (i, o) = (w.i, w.o);
+        if rows == 0 || rows > 64 * BATCH_ROOTS || (w.native.is_some() && !rows.is_multiple_of(64))
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let n = rows.strict_mul(i);
+        let source = input::<u16>(x, n)?;
+        let len = rows.strict_mul(o);
+        let out = self.empty::<f32>(len)?;
+        if let Some((scale, [weight, _])) = &w.native {
+            let boards = rows / 64;
+            let (outer, bad) = self.scan(x, boards)?;
+            let pack = self.pack(n)?;
+            let counts = self.counts(n, 512)?;
+            let units = CubeDim::new_1d(threads(UNITS));
+            ff_inputs::launch(
+                &self.client,
+                grid(n / (16 * UNITS))?,
+                units,
+                source,
+                arg(&outer),
+                arg(&bad),
+                arg(&pack.codes),
+                arg(&pack.scales),
+                arg(&counts),
+                false,
+            );
+            let pair = self.empty::<f32>(boards.strict_mul(2))?;
+            ff_factors::launch(
+                &self.client,
+                grid(boards.div_ceil(UNITS))?,
+                units,
+                arg(&outer),
+                arg(scale),
+                arg(&pair),
+            );
+            let invalid = self.bad(len / 1024)?;
+            ff_product::launch(
+                &self.client,
+                grid(len / 4096)?,
+                units,
+                arg(&pack.codes),
+                arg(&pack.scales),
+                arg(&weight.codes),
+                arg(&weight.scales),
+                arg(&pair),
+                arg(&out),
+                arg(&invalid),
+                i,
+                o,
+                0,
+            );
+        } else {
+            let cubes = rows.div_ceil(16).strict_mul(o / 32);
+            let bad = self.bad(cubes)?;
+            ff_wide::launch(
+                &self.client,
+                grid(cubes)?,
+                CubeDim::new_1d(32),
+                source,
+                arg(&w.weight),
+                arg(&out),
+                arg(&bad),
+                i,
+                o,
+                false,
+                false,
+            );
+        }
+        return Ok(out);
+    }
+
+    pub(crate) fn norm(
+        &mut self,
+        x: &TensorHandle,
+        gain: &TensorHandle,
+        rows: usize,
+    ) -> io::Result<(TensorHandle, TensorHandle)> {
+        let width = gain.shape()[0];
+        if ![D, H].contains(&width) || rows == 0 || rows > 64 * BATCH_ROOTS {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let n = rows.strict_mul(width);
+        let out = self.empty::<u16>(n)?;
+        let inv = self.empty::<f32>(rows)?;
+        let bad = self.bad(rows)?;
+        ff_norm::launch(
+            &self.client,
+            grid(rows)?,
+            CubeDim::new_1d(threads(UNITS)),
+            input::<u16>(x, n)?,
+            input::<f32>(gain, width)?,
+            arg(&out),
+            arg(&inv),
+            arg(&bad),
+        );
+        return Ok((out, inv));
+    }
+
+    pub(crate) fn skip(
+        &mut self,
+        x: &TensorHandle,
+        update: &TensorHandle,
+    ) -> io::Result<TensorHandle> {
+        let n = x.shape()[0];
+        if !n.is_multiple_of(UNITS) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let out = self.empty::<u16>(n)?;
+        let bad = self.bad(n / UNITS)?;
+        ff_skip::launch(
+            &self.client,
+            grid(n / UNITS)?,
+            CubeDim::new_1d(threads(UNITS)),
+            input::<u16>(x, n)?,
+            input::<f32>(update, n)?,
+            arg(&out),
+            arg(&bad),
+        );
+        return Ok(out);
+    }
+
+    // Save x at the caller, plus the reciprocal and FP32 pre-activation here.
+    // Rebuild normalized rows and BF16 activations for the two weight gradients.
+    pub(crate) fn feed_forward(
+        &mut self,
+        x: &TensorHandle,
+        gain: &TensorHandle,
+        up: &Projection,
+        down: &Projection,
+        rows: usize,
+    ) -> io::Result<(TensorHandle, TensorHandle, TensorHandle)> {
+        if up.o != up.i.strict_mul(2)
+            || (down.i, down.o) != (up.o, up.i)
+            || up.native.is_some() != down.native.is_some()
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let (normalized, inv) = self.norm(x, gain, rows)?;
+        let z = self.project(&normalized, up, rows)?;
+        let n = z.shape()[0];
+        let activation = self.empty::<u16>(n)?;
+        let bad = self.bad(n / UNITS)?;
+        ff_gelu::launch(
+            &self.client,
+            grid(n / UNITS)?,
+            CubeDim::new_1d(threads(UNITS)),
+            arg(&z),
+            arg(&activation),
+            arg(&bad),
+        );
+        let update = self.project(&activation, down, rows)?;
+        let out = self.skip(x, &update)?;
+        self.read_totals()?;
+        return Ok((out, inv, z));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_flat_grids() {
+        for (cubes, valid) in [(0, false), (1, true), (1 << 21, true), (1 << 24, false)] {
+            assert_eq!(grid(cubes).is_ok(), valid, "{cubes}");
+        }
+    }
+
+    #[test]
+    fn requires_complete_totals() {
+        for (words, limit, expected) in [
+            (&[0][..], None, Some((0, 0))),
+            (&[1], None, None),
+            (&[], None, None),
+            (&[0, 0, 0, 0, 0, 0, 0, 1], None, None),
+            (&[1, 2], Some(2), Some((1, 2))),
+            (&[0], Some(2), None),
+            (&[3, 0], Some(2), None),
+            (&[1, 3], Some(2), None),
+        ] {
+            let result = read_status(u32::as_bytes(words), limit);
+            assert_eq!(result.ok(), expected, "{words:?} {limit:?}");
+        }
+    }
+}
