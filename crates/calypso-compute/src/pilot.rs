@@ -25,6 +25,8 @@ use std::path::Path;
 pub use uci::read_write_uci;
 
 const SEED: u32 = 0;
+// Pilot visits once on a third of updates, else three times.
+const PILOT_DEPTHS: [u32; 3] = [1, 0, 2];
 
 const SAMPLE_GAMES: usize = 4096;
 const BATCH_GAMES: usize = 64;
@@ -481,6 +483,8 @@ fn recall_backward(dx: &[f32], root: &mut [f32], bad: &mut [u32]) {
     rows::report(invalid(value), bad, UNITS);
 }
 
+// Sums the last visit first: ((fourth + third) + second) + first for four
+// visits; fewer visits leave out the leading inputs.
 #[cube(launch, no_contraction)]
 fn merge_visits(
     fourth: &[f32],
@@ -489,15 +493,20 @@ fn merge_visits(
     first: &[f32],
     out: &mut [f32],
     bad: &mut [u32],
-    #[comptime] four: bool,
+    #[comptime] visits: u32,
 ) {
     let i = ABSOLUTE_POS;
-    let start = if comptime!(four) {
+    let start = if comptime!(visits == 4) {
         fourth[i] + third[i]
     } else {
         third[i]
     };
-    let sum = (start + second[i]) + first[i];
+    let lead = if comptime!(visits == 2) {
+        second[i]
+    } else {
+        start + second[i]
+    };
+    let sum = lead + first[i];
     out[i] = sum;
     rows::report(invalid(sum), bad, UNITS);
 }
@@ -778,9 +787,14 @@ impl Dispatch {
         if calls.is_empty() {
             return Ok(());
         }
-        let [extra @ .., third, second, first] = calls else {
+        let [extra @ .., second, first] = calls else {
             return Err(ErrorKind::InvalidInput.into());
         };
+        if extra.len() > 2 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let third = extra.last().unwrap_or(second);
+        let visits = u32::try_from(calls.len()).expect("at most four visits");
         // Only adjacent written views can share a launch. In physical order
         // the views form four spans: square matrices, up, down and gains.
         let mut ranges = grad
@@ -822,26 +836,49 @@ impl Dispatch {
                 arg(&c),
                 arg(&out),
                 arg(&bad),
-                !extra.is_empty(),
+                visits,
             );
         }
         return Ok(());
     }
 }
 
-// The draw is addressed by update alone. Reject the extra u32 value so
-// each of the three residues has the same number of preimages.
-fn visits(size: Size, step: u32) -> usize {
+// XL depth weights: at most four, the deepest nonzero (dispatch.rs::draws
+// encodes four tied visits), summing to at most 2^32 so `visits` can draw.
+fn drawable(weights: &[u32]) -> bool {
+    let sum = weights
+        .iter()
+        .map(|&w| u64::from(w))
+        .fold(0, u64::strict_add);
+    return weights.len() <= Size::Xl.shape().4
+        && weights.last().is_some_and(|&w| w > 0)
+        && sum <= 1 << 32;
+}
+
+// The draw is addressed by update alone: depth d with probability
+// weights[d - 1] / sum. Rejecting the top 2^32 mod sum values gives every
+// residue the same number of preimages.
+fn visits(step: u32, weights: &[u32]) -> usize {
+    let n = weights
+        .iter()
+        .map(|&w| u64::from(w))
+        .fold(0, u64::strict_add);
+    let span = 1u64 << 32;
+    let end = span.strict_sub(span % n);
     let mut retry = 0u32;
     loop {
         let mut words = [u64::from(step), u64::from(retry), 0, 0];
         philox(&mut words, u64::from(SEED), 1);
-        if words[0] != u64::from(u32::MAX) {
-            return if words[0].is_multiple_of(3) {
-                1
-            } else {
-                size.shape().4
-            };
+        if words[0] < end {
+            let residue = words[0] % n;
+            let mut start = 0u64;
+            return (1..)
+                .zip(weights)
+                .find_map(|(depth, &w)| {
+                    start = start.strict_add(u64::from(w));
+                    (residue < start).then_some(depth)
+                })
+                .expect("the residue is below the sum");
         }
         retry = retry.strict_add(1);
     }
@@ -868,6 +905,7 @@ impl Dispatch {
         path: &Path,
         games: usize,
         roots: usize,
+        depth: usize,
     ) -> io::Result<(usize, u32, f64, f64)> {
         let mut input = BufReader::new(File::open(path)?);
         let mut remaining = games;
@@ -884,7 +922,7 @@ impl Dispatch {
             remaining = remaining.strict_sub(batch.games);
             let Forward {
                 logits, targets, ..
-            } = self.forward(model, batch, self.size.shape().4)?;
+            } = self.forward(model, batch, depth)?;
             let loss = self.loss(&logits, &targets)?;
             let values = self.read_phase(&[loss])?.ok_or(ErrorKind::InvalidData)?;
             count = count.strict_add(u32::try_from(values.len()).expect("a batch fits in u32"));
@@ -902,8 +940,8 @@ impl Dispatch {
         model: &Model<Projection>,
         passes: Vec<Batch>,
         attempt: u32,
-    ) -> io::Result<Option<(Gradient, usize, f64, f32)>> {
-        let depth = visits(self.size, attempt);
+        depth: usize,
+    ) -> io::Result<Option<(Gradient, f64, f32)>> {
         let count = passes
             .iter()
             .map(|batch| batch.targets.len())
@@ -943,7 +981,7 @@ impl Dispatch {
         // Reporting only: clip still uses the device's FP32 sum of squares.
         let norm = results.pop().expect("one norm total").sqrt();
         let mean = results.into_iter().map(f64::from).sum::<f64>() / f64::from(roots);
-        return Ok(Some((Gradient { values, total }, depth, mean, norm)));
+        return Ok(Some((Gradient { values, total }, mean, norm)));
     }
 
     fn read_update(
@@ -970,8 +1008,9 @@ impl Dispatch {
         batch: Batch,
     ) -> io::Result<(Model<Projection>, usize, f64)> {
         let attempt = state.step.strict_add(1);
-        let (gradient, depth, mean, _) = self
-            .read_accumulation(state, &model, vec![batch], attempt)?
+        let depth = visits(attempt, &PILOT_DEPTHS);
+        let (gradient, mean, _) = self
+            .read_accumulation(state, &model, vec![batch], attempt, depth)?
             .ok_or(ErrorKind::InvalidData)?;
         drop(model);
         let next = self.read_update(state, gradient, 1.0, 1.0)?;
@@ -992,7 +1031,8 @@ pub fn read_score(
     let offsets = d.upload(layout.offsets.clone())?;
     let master = d.read_initial(&layout, &offsets, SEED)?;
     let model = d.read_model(&layout, &master)?;
-    let (_, count, sum, mean) = d.read_window(&model, sample, BATCH_GAMES, BATCH_ROOTS)?;
+    let main = d.size.shape().4;
+    let (_, count, sum, mean) = d.read_window(&model, sample, BATCH_GAMES, BATCH_ROOTS, main)?;
     drop((model, master, offsets));
     memory(true)?;
     return Ok((count, sum, mean));
@@ -1068,11 +1108,12 @@ pub fn read_write_training(
                    pass,
                    step|
      -> io::Result<_> {
-        let (_, roots, _, mean) = d.read_window(model, sample, BATCH_GAMES, BATCH_ROOTS)?;
-        memory(true)?;
-        let (_, validation, _, value) = d.read_window(model, reserved, BATCH_GAMES, BATCH_ROOTS)?;
-        memory(true)?;
         let main = d.size.shape().4;
+        let (_, roots, _, mean) = d.read_window(model, sample, BATCH_GAMES, BATCH_ROOTS, main)?;
+        memory(true)?;
+        let (_, validation, _, value) =
+            d.read_window(model, reserved, BATCH_GAMES, BATCH_ROOTS, main)?;
+        memory(true)?;
         writeln!(output, "{pass},{step},{main},{roots},{mean},{value}")?;
         let report = format!(
             "pass={pass} step={step} decisions={roots} mean_nats={mean} reserved_decisions={validation} reserved_mean_nats={value}"
@@ -1161,25 +1202,56 @@ mod tests {
             &[ReadOnly, ReadWrite, WriteOnly],
         );
 
-        for (four, extra) in [(false, BufferIOAttr::Dead), (true, ReadOnly)] {
+        use BufferIOAttr::Dead;
+        for (visits, fourth, third) in [
+            (2, Dead, Dead),
+            (3, Dead, ReadOnly),
+            (4, ReadOnly, ReadOnly),
+        ] {
             let (settings, device, target) = setup(threads(UNITS));
             let kernel = merge_visits::MergeVisits::new(
-                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, four,
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, visits,
             );
             compile(
                 define_kernel(&kernel).unwrap(),
-                &[extra, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+                &[fourth, third, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
             );
         }
     }
 
     #[test]
     fn samples_visits_per_update() {
-        // Philox4x32-10 with counter [step,0,0,0] and key [0,1] gives
-        // first words 3438479210, 2671459428 and 3625778440 respectively.
-        for (step, pilot, xl) in [(1, 3, 4), (2, 1, 1), (5, 3, 4)] {
-            assert_eq!(visits(Size::Pilot, step), pilot, "Pilot {step}");
-            assert_eq!(visits(Size::Xl, step), xl, "XL {step}");
+        // Philox4x32-10 with counter [step,0,0,0] and key [0,1] gives first
+        // words 3438479210, 2671459428, 4234583397 and 3964271087 for steps
+        // 1 to 4: residues 0 0 1 1 mod 2, 2 0 0 2 mod 3, 2 0 1 3 mod 4 and
+        // 10 28 97 87 mod 100. Pilot and the version 2 XL mix keep 1/3 fast.
+        for (weights, depths) in [
+            (&PILOT_DEPTHS[..], [3, 1, 1, 3]),
+            (&[1, 0, 0, 2], [4, 1, 1, 4]),
+            (&[1], [1, 1, 1, 1]),
+            (&[1, 1], [1, 1, 2, 2]),
+            (&[0, 1], [2, 2, 2, 2]),
+            (&[1, 1, 1, 1], [3, 1, 2, 4]),
+            (&[50, 20, 15, 15], [1, 1, 4, 4]),
+        ] {
+            for (step, depth) in (1..).zip(depths) {
+                assert_eq!(visits(step, weights), depth, "{weights:?} {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn drawable_depths() {
+        for (weights, ok) in [
+            (&[][..], false),
+            (&[1], true),
+            (&[1, 0], false),
+            (&[0, 0, 0, 2], true),
+            (&[1, 1, 1, 1, 1], false),
+            (&[u32::MAX, 1], true),
+            (&[u32::MAX, 2], false),
+        ] {
+            assert_eq!(drawable(weights), ok, "{weights:?}");
         }
     }
 
