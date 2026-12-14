@@ -8,6 +8,7 @@ fn attention_on_sm120() {
     test_support::on_cuda(|client| {
         assert_eq!(client.properties().identity.fingerprint, "ptx_sm120");
         pilot_board(client.clone());
+        pilot_square(client.clone());
         pilot_cross(client);
     });
 }
@@ -43,9 +44,6 @@ fn pilot_board(client: Client) {
     let mut dy = vec![0u16; N];
     dy[0] = 0x3f80;
     let [q, k, v, dy] = [q, k, v, dy].map(|values| trial.upload(values));
-    let mut shift = vec![0.0f32; SHIFTS];
-    shift[224] = -1.0;
-    let shift = trial.upload(shift);
     let [a, ds] = [(); 2].map(|()| trial.upload(vec![f32::NAN; ROWS * KEYS]));
     let [bq, bz] = [(); 2].map(|()| trial.status(ROWS, 1, 1));
     trial.wait();
@@ -68,7 +66,9 @@ fn pilot_board(client: Client) {
         });
     }
 
-    let [ba, bs] = [(); 2].map(|()| trial.status(ROWS, 1, 1));
+    // Map kernels normalize scores elsewhere; this is the shifted softmax.
+    let a = trial.upload(vec![1.0f32 / 64.0; ROWS * KEYS]);
+    let bs = trial.status(ROWS, 1, 1);
     let [y, dq] = [(); 2].map(|()| trial.upload(vec![f32::NAN; N]));
     let [dv, dk] = [(); 2].map(|()| trial.upload(vec![0.0f32; N]));
     let [by, bq, bv, bk] = [(); 4].map(|()| trial.status(N, 1, 1));
@@ -76,14 +76,6 @@ fn pilot_board(client: Client) {
     let bg = trial.status(SHIFTS, 1, 1);
     let parts = trial.upload(vec![f32::NAN; N]);
     trial.wait();
-    attn_board::launch(
-        &client,
-        grid(ROWS / 64),
-        units,
-        arg(&shift),
-        arg(&a),
-        arg(&ba),
-    );
     attn_backward::launch(
         &client,
         grid(ROWS / 64),
@@ -132,9 +124,8 @@ fn pilot_board(client: Client) {
     }
     trial.check_status(false);
 
-    // The shift cancels 8/8. Only a1 has nonzero mean Z (1/64).
-    // Every resulting coefficient fits BF16; all products and sums are exact.
-    exact("A", &trial.read(&a), |_| 1.0 / 64.0);
+    // Only a1 has nonzero mean Z (1/64). Every resulting coefficient fits
+    // BF16; all products and sums are exact.
     let corner = 63.0 / 4096.0;
     let other = -1.0 / 4096.0;
     exact("dS", &trial.read(&ds), |i| match i {
@@ -171,6 +162,238 @@ fn pilot_board(client: Client) {
         }
     });
     println!("Pilot board: checked scores, reads and feedback");
+}
+
+// The pilot_board inputs on each of three boards. Two stripes put boards 0
+// and 2 in one cube per head and leave board 1 alone in the other. A map's
+// -2 at a1-h8 takes over the shift's -1 there; Pilot has one bank. A route
+// also adds X = 1 at a1-h8 before the softmax reverse, doubling dS, and
+// GC = 2/4096 at a1-f1 after it, cancelling dS there.
+fn pilot_square(client: Client) {
+    const D: usize = 256;
+    const N: usize = KEYS * D;
+    const BOARDS: usize = 3;
+    const STRIPES: usize = 2;
+    const SHIFTS: usize = 4 * OFFSETS;
+    const LAST: usize = 63 * D;
+    let boards = |cells: &[(usize, u16)]| {
+        let mut values = vec![0u16; BOARDS * N];
+        for board in 0..BOARDS {
+            for &(i, bits) in cells {
+                values[board * N + i] = bits;
+            }
+        }
+        return values;
+    };
+    let wide = |cells: &[(usize, f32)]| {
+        let mut values = vec![0.0f32; BOARDS * N];
+        for board in 0..BOARDS {
+            for &(i, value) in cells {
+                values[board * N + i] = value;
+            }
+        }
+        return values;
+    };
+    for (mapped, route) in [(false, false), (true, false), (true, true)] {
+        let mut trial = Trial::new(client.clone());
+        let units = CubeDim::new_1d(128);
+        let cubes = grid(4 * STRIPES);
+        let q = boards(&[(1, 0x3f80)]);
+        let k = boards(&[(LAST, 0x3f80), (LAST + 1, 0x4100)]);
+        let v = boards(&[(LAST, 0x3f80)]);
+        let dy = boards(&[(0, 0x3f80)]);
+        let map = boards(&[(63, 0xc000)]);
+        let [q, k, v, dy, map] = [q, k, v, dy, map].map(|values| trial.upload(values));
+        let x = trial.upload(wide(&[(63, 1.0)]));
+        let gc = trial.upload(wide(&[(5, 2.0 / 4096.0)]));
+        let mut shift = vec![0.0f32; SHIFTS];
+        if !mapped {
+            shift[224] = -1.0;
+        }
+        let shift = trial.upload(shift);
+        let [y, dq, dk, dv, saved] = [(); 5].map(|()| trial.upload(vec![0x7fc0u16; BOARDS * N]));
+        let [parts, ds, sc, a] =
+            [STRIPES, BOARDS, BOARDS, BOARDS].map(|n| trial.upload(vec![f32::NAN; n * N]));
+        let grad = trial.upload(vec![0.0f32; SHIFTS]);
+        let [by, bd] = [(); 2].map(|()| trial.status(4 * STRIPES, 1, 1));
+        let bg = trial.status(SHIFTS, 1, 1);
+        trial.wait();
+        if route {
+            square::attn_square_route::launch(
+                &client,
+                cubes.clone(),
+                units,
+                arg(&q),
+                arg(&k),
+                arg(&v),
+                arg(&shift),
+                arg(&map),
+                arg(&saved),
+                arg(&sc),
+                arg(&a),
+                arg(&y),
+                arg(&by),
+                0,
+            );
+            square::attn_square_route_backward::launch(
+                &client,
+                cubes,
+                units,
+                arg(&q),
+                arg(&k),
+                arg(&v),
+                arg(&shift),
+                arg(&saved),
+                arg(&x),
+                arg(&gc),
+                arg(&dy),
+                arg(&dq),
+                arg(&dk),
+                arg(&dv),
+                arg(&parts),
+                arg(&ds),
+                arg(&bd),
+                0,
+            );
+        } else if mapped {
+            square::attn_square_map::launch(
+                &client,
+                cubes.clone(),
+                units,
+                arg(&q),
+                arg(&k),
+                arg(&v),
+                arg(&shift),
+                arg(&map),
+                arg(&saved),
+                arg(&y),
+                arg(&by),
+                0,
+            );
+            square::attn_square_map_backward::launch(
+                &client,
+                cubes,
+                units,
+                arg(&q),
+                arg(&k),
+                arg(&v),
+                arg(&shift),
+                arg(&saved),
+                arg(&dy),
+                arg(&dq),
+                arg(&dk),
+                arg(&dv),
+                arg(&parts),
+                arg(&ds),
+                arg(&bd),
+                0,
+            );
+        } else {
+            square::attn_square::launch(
+                &client,
+                cubes.clone(),
+                units,
+                arg(&q),
+                arg(&k),
+                arg(&v),
+                arg(&shift),
+                arg(&y),
+                arg(&by),
+            );
+            square::attn_square_backward::launch(
+                &client,
+                cubes,
+                units,
+                arg(&q),
+                arg(&k),
+                arg(&v),
+                arg(&shift),
+                arg(&dy),
+                arg(&dq),
+                arg(&dk),
+                arg(&dv),
+                arg(&parts),
+                arg(&bd),
+            );
+        }
+        attn_shift::launch(
+            &client,
+            grid(SHIFTS),
+            CubeDim::new_1d(64),
+            arg(&parts),
+            arg(&grad),
+            arg(&bg),
+        );
+        trial.check_status(false);
+
+        // The bias cancels 8/8, so A is 1/64 as in pilot_board. Same values
+        // on every board; the shift gradient adds all three.
+        let scale = if route { 2.0 } else { 1.0 };
+        let corner = scale * 63.0 / 4096.0;
+        let other = -scale / 4096.0;
+        let read = |tensor| {
+            return trial
+                .read::<u16>(tensor)
+                .into_iter()
+                .map(|bits| f32::from_bits(u32::from(bits) << 16))
+                .collect::<Vec<_>>();
+        };
+        for (name, tensor) in [("Y", &y), ("dV", &dv)] {
+            exact(name, &read(tensor), |i| {
+                if i.is_multiple_of(D) { 1.0 / 64.0 } else { 0.0 }
+            });
+        }
+        exact("dQ", &read(&dq), |i| match i % N {
+            0 => corner / 8.0,
+            1 => corner,
+            _ => 0.0,
+        });
+        exact("dK", &read(&dk), |i| {
+            if i % N == LAST + 1 {
+                corner / 8.0
+            } else if route && i % N == 5 * D + 1 {
+                0.0
+            } else if i % D == 1 {
+                other / 8.0
+            } else {
+                0.0
+            }
+        });
+        // a1-f1 is offset (7, 12).
+        exact("shift", &trial.read(&grad), |i| {
+            if i == 224 {
+                3.0 * corner
+            } else if route && i == 117 {
+                0.0
+            } else if (7..15).contains(&(i / 15)) && i % 15 >= 7 {
+                3.0 * other
+            } else {
+                0.0
+            }
+        });
+        if mapped {
+            exact(
+                "saved",
+                &read(&saved),
+                |i| if i % N == 63 { -2.0 } else { 0.0 },
+            );
+            exact("dS", &trial.read(&ds), |i| match i % N {
+                63 => corner,
+                i if i < 63 => other,
+                _ => 0.0,
+            });
+        }
+        if route {
+            // Fresh a1 scores are 1 at h8 and 0 elsewhere: mean 1/64.
+            exact("SC", &trial.read(&sc), |i| match i % N {
+                63 => 63.0 / 64.0,
+                i if i < 63 => -1.0 / 64.0,
+                _ => 0.0,
+            });
+            exact("A", &trial.read(&a), |_| 1.0 / 64.0);
+        }
+    }
+    println!("Pilot square: checked three boards in two stripes, with a map and a route");
 }
 
 fn pilot_cross(client: Client) {
