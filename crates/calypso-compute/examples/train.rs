@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::process::ExitCode;
 
-fn run(sample: &Path) -> io::Result<()> {
+fn run(sample: &Path, reserved: Option<&Path>, prior: Option<&Path>) -> io::Result<()> {
     let device = Device::cuda(0).map_err(io::Error::other)?;
     let raw = cubecl::RuntimeId::strip(device.to_id());
     // Initialization can start the runner. Drop all clients before shutdown,
@@ -25,32 +25,53 @@ fn run(sample: &Path) -> io::Result<()> {
                 .and_then(|card| card.pci_address)
                 .ok_or(ErrorKind::Unsupported)?;
             eprintln!("CUDA device 0: {pci}");
-            calypso_compute::read_score(&client, sample)
+            if let Some(validation) = reserved {
+                return calypso_compute::read_write_training(&client, sample, validation, prior);
+            }
+            let (decisions, total, mean) = calypso_compute::read_score(&client, sample)?;
+            Ok(format!(
+                "decisions={decisions} total_nats={total} mean_nats={mean}"
+            ))
         }));
         // Never reuse failed state. A buffer error can precede the fence.
         let drain = block_on(client.sync()).map_err(io::Error::other);
-        let score = work.unwrap_or_else(|payload| resume_unwind(payload));
+        let report = work.unwrap_or_else(|payload| resume_unwind(payload));
         drain?;
-        score
+        report
     });
     DeviceHandle::<Device>::shutdown(raw);
-    let (decisions, total, mean) = result.unwrap_or_else(|payload| resume_unwind(payload))?;
+    let report = result.unwrap_or_else(|payload| resume_unwind(payload))?;
     eprintln!("CUDA stream drained; shutdown returned");
-    return writeln!(
-        io::stdout().lock(),
-        "decisions={decisions} total_nats={total} mean_nats={mean}"
-    );
+    return writeln!(io::stdout().lock(), "{report}");
 }
 
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let mut args = env::args_os().skip(1);
-    let result = match (args.next(), args.next(), args.next()) {
-        (Some(command), Some(path), None) if command == "score" => run(Path::new(&path)),
+    let result = match (
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+    ) {
+        (Some(command), Some(path), None, None, None) if command == "score" => {
+            run(Path::new(&path), None, None)
+        }
+        (Some(command), Some(path), Some(reserved), None, None) if command == "start" => {
+            run(Path::new(&path), Some(Path::new(&reserved)), None)
+        }
+        (Some(command), Some(path), Some(reserved), Some(prior), None) if command == "resume" => {
+            run(
+                Path::new(&path),
+                Some(Path::new(&reserved)),
+                Some(Path::new(&prior)),
+            )
+        }
         _ => Err(ErrorKind::InvalidInput.into()),
     };
     if let Err(error) = result {
-        eprintln!("score failed: {}", error.kind());
+        eprintln!("train failed: {}", error.kind());
         return ExitCode::FAILURE;
     }
     return ExitCode::SUCCESS;

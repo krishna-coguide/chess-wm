@@ -227,7 +227,8 @@ Worker and reviewer are roles inside the orchestrator skill.
   score row and private [feedforward and attention kernels and gradients](docs/calypso/performance.md#what-cubecl-supplies),
   including shared projections, normalization and skips. For [Pilot scoring](README.md#pilot-scoring)
   the finite `train` example owns CUDA selection, drain and shutdown; `read_score`
-  owns the forward pass. Default builds omit the CUDA path. `nix build` packages only `chess-wm` without tests.
+  owns initial scoring and `read_write_training` owns [training and restart](README.md#pilot-training).
+  Default builds omit the CUDA path. `nix build` packages only `chess-wm` without tests.
   To check all members on stable,
   run `nix develop .#stable -c cargo test --locked --workspace`.
 - A new crate is a directory under `crates/`; the workspace takes every one.
@@ -346,6 +347,13 @@ trim both ends of a slab view relative to the original handle's used size:
 CubeCL's allocator can already have trimmed trailing alignment padding.
 Check every written range before overwriting it; one final status read
 must validate all groups before publishing an evaluation.
+
+With separate approval, run `pilot::live_tests::step` the same way before
+training. Require the split history, map and policy gradients, ordered tied
+sums, both exits, optimizer states and nonfinite veto. One update includes
+refreshing working weights and packs **before** its sole status check.
+On failure discard the candidate; never retry it in place. Verify restart
+and lower loss separately using the [two private runs](README.md#pilot-training).
 
 ## Testing and validation
 

@@ -1,5 +1,5 @@
 use super::dispatch::{D, Dispatch, H, Projection, arg, grid, input, threads};
-use crate::expansion::{UNITS, philox};
+use crate::expansion::{UNITS, invalid, philox};
 use crate::policy::WIDTH;
 use crate::rows::{ff_cast, store};
 use cubecl::prelude::*;
@@ -121,37 +121,37 @@ pub(crate) fn layout() -> Layout {
     return layout;
 }
 
-pub(crate) struct Read {
+pub(crate) struct Read<P> {
     pub(crate) gain: TensorHandle,
-    pub(crate) q: Projection,
-    pub(crate) k: Projection,
-    pub(crate) v: Projection,
-    pub(crate) o: Projection,
+    pub(crate) q: P,
+    pub(crate) k: P,
+    pub(crate) v: P,
+    pub(crate) o: P,
 }
 
-pub(crate) struct Block {
-    pub(crate) read: Read,
+pub(crate) struct Block<P> {
+    pub(crate) read: Read<P>,
     pub(crate) gain: TensorHandle,
-    pub(crate) up: Projection,
-    pub(crate) down: Projection,
+    pub(crate) up: P,
+    pub(crate) down: P,
 }
 
-pub(crate) struct Model {
-    pub(crate) feature: Projection,
+pub(crate) struct Model<P> {
+    pub(crate) feature: P,
     pub(crate) squares: TensorHandle,
     pub(crate) shift: TensorHandle,
     pub(crate) events: TensorHandle,
     pub(crate) tags: TensorHandle,
-    pub(crate) cross: Read,
+    pub(crate) cross: Read<P>,
     pub(crate) history_gain: TensorHandle,
     pub(crate) gain: TensorHandle,
-    pub(crate) policy: Projection,
-    pub(crate) spatial: Block,
-    pub(crate) time: Block,
-    pub(crate) prepare: Block,
-    pub(crate) route: Block,
-    pub(crate) use_block: Block,
-    pub(crate) finish: Block,
+    pub(crate) policy: P,
+    pub(crate) spatial: Block<P>,
+    pub(crate) time: Block<P>,
+    pub(crate) prepare: Block<P>,
+    pub(crate) route: Block<P>,
+    pub(crate) use_block: Block<P>,
+    pub(crate) finish: Block<P>,
 }
 
 // Midpoints of 2^23 equal intervals on [-1,1]. A lookup vector has no fan-in.
@@ -245,6 +245,66 @@ fn history(vectors: &[f32], events: &[u32], bounds: &[u32], out: &mut [u16], bad
     store(value, false, out, bad);
 }
 
+#[cube]
+fn uses_event(
+    row: usize,
+    start: bool,
+    color: usize,
+    from: usize,
+    to: usize,
+    suffix: usize,
+) -> bool {
+    if start {
+        return row == 0;
+    }
+    return row == COLOR + color
+        || row == ORIGIN + from
+        || row == DESTINATION + to
+        || row == SUFFIX + suffix;
+}
+
+#[cube(launch, no_contraction)]
+fn event_feedback(events: &[u32], bounds: &[u32], dt: &[f32], grad: &mut [f32], bad: &mut [u32]) {
+    let i = ABSOLUTE_POS;
+    let mut sum = 0.0f32;
+    for slot in 0..bounds.len() / 2 {
+        let offset = 4 * slot;
+        if uses_event(
+            i / H,
+            u32::cast_from(slot) == bounds[2 * slot],
+            usize::cast_from(events[offset]),
+            usize::cast_from(events[offset + 1]),
+            usize::cast_from(events[offset + 2]),
+            usize::cast_from(events[offset + 3]),
+        ) {
+            sum += dt[slot * H + i % H];
+        }
+    }
+    grad[i] = sum;
+    bad[i] = select(invalid(sum), 1u32, 0u32);
+}
+
+// Positions are mover-relative; only the cross tags use absolute squares.
+#[cube(launch, no_contraction)]
+fn board_feedback(
+    dx: &[f32],
+    padded: &[f32],
+    squares: &mut [f32],
+    features: &mut [f32],
+    bad: &mut [u32],
+) {
+    let i = ABSOLUTE_POS;
+    let mut sum = 0.0f32;
+    for board in 0..dx.len() / squares.len() {
+        sum += dx[board * squares.len() + i];
+    }
+    squares[i] = sum;
+    if i < features.len() {
+        features[i] = padded[i / FEATURES * 64 + i % FEATURES];
+    }
+    bad[i] = select(invalid(sum), 1u32, 0u32);
+}
+
 impl Dispatch {
     pub(crate) fn read_initial(
         &mut self,
@@ -318,18 +378,40 @@ impl Dispatch {
         &mut self,
         layout: &Layout,
         master: &TensorHandle,
-    ) -> io::Result<Model> {
+    ) -> io::Result<Model<Projection>> {
         let prefix = layout.adam.strict_add(POLICY);
         let matrices = self.view::<f32>(master, 0, prefix)?;
         let bits = self.cast(&matrices)?;
+        let model = self.bind_model(layout, master, Some(&bits), Self::projection)?;
+        self.sync_writes()?;
+        return Ok(model);
+    }
+
+    pub(crate) fn gradients(
+        &mut self,
+        layout: &Layout,
+        slab: &TensorHandle,
+    ) -> io::Result<Model<TensorHandle>> {
+        return self.bind_model(layout, slab, None, |_, view, _, _, _| Ok(view));
+    }
+
+    fn bind_model<P>(
+        &mut self,
+        layout: &Layout,
+        master: &TensorHandle,
+        bits: Option<&TensorHandle>,
+        projection: impl Fn(&mut Self, TensorHandle, usize, usize, Option<u32>) -> io::Result<P>,
+    ) -> io::Result<Model<P>> {
         let (groups, _) = layout.offsets.as_chunks::<2>();
         let views = groups
             .iter()
             .map(|&pair| {
                 let [start, n] =
                     pair.map(|x| usize::try_from(x).expect("Pilot indices fit in usize"));
-                if start < prefix {
-                    self.view::<u16>(&bits, start, n)
+                if let Some(bits) = bits
+                    && start < bits.shape()[0]
+                {
+                    self.view::<u16>(bits, start, n)
                 } else {
                     self.view::<f32>(master, start, n)
                 }
@@ -358,59 +440,66 @@ impl Dispatch {
         else {
             return Err(ErrorKind::InvalidInput.into());
         };
-        let block = |d: &mut Self, weights: &[TensorHandle; 8], native| -> io::Result<Block> {
+        let block = |d: &mut Self,
+                     weights: &[TensorHandle; 8],
+                     ordinal: Option<u32>|
+         -> io::Result<Block<P>> {
+            let id = |index| ordinal.map(|b| b.strict_mul(6).strict_add(index));
             let [gain, ff, q, k, v, o, up, down] = weights;
             let c = gain.shape()[0];
             let expanded = c.strict_mul(2);
             Ok(Block {
                 read: Read {
                     gain: gain.clone(),
-                    q: d.projection(q.clone(), c, c, native)?,
-                    k: d.projection(k.clone(), c, c, native)?,
-                    v: d.projection(v.clone(), c, c, native)?,
-                    o: d.projection(o.clone(), c, c, native)?,
+                    q: projection(d, q.clone(), c, c, id(0))?,
+                    k: projection(d, k.clone(), c, c, id(1))?,
+                    v: projection(d, v.clone(), c, c, id(2))?,
+                    o: projection(d, o.clone(), c, c, id(3))?,
                 },
                 gain: ff.clone(),
-                up: d.projection(up.clone(), c, expanded, native)?,
-                down: d.projection(down.clone(), expanded, c, native)?,
+                up: projection(d, up.clone(), c, expanded, id(4))?,
+                down: projection(d, down.clone(), expanded, c, id(5))?,
             })
         };
-        let padded = self.pad(features, D)?;
+        let feature = if bits.is_some() {
+            self.pad(features, D)?
+        } else {
+            features.clone()
+        };
         let model = Model {
-            feature: self.projection(padded, 64, D, false)?,
+            feature: projection(self, feature, 64, D, None)?,
             squares: squares.clone(),
             shift: shift.clone(),
             events: events.clone(),
             tags: tags.clone(),
             cross: Read {
                 gain: query.clone(),
-                q: self.projection(q.clone(), D, H, false)?,
-                k: self.projection(k.clone(), H, H, false)?,
-                v: self.projection(v.clone(), H, H, false)?,
-                o: self.projection(o.clone(), H, D, false)?,
+                q: projection(self, q.clone(), D, H, None)?,
+                k: projection(self, k.clone(), H, H, None)?,
+                v: projection(self, v.clone(), H, H, None)?,
+                o: projection(self, o.clone(), H, D, None)?,
             },
             history_gain: history_gain.clone(),
             gain: gain.clone(),
-            policy: self.projection(policy.clone(), D, WIDTH, false)?,
-            spatial: block(self, spatial, false)?,
-            time: block(self, time, false)?,
-            prepare: block(self, prepare, true)?,
-            route: block(self, route, true)?,
-            use_block: block(self, use_block, true)?,
-            finish: block(self, finish, false)?,
+            policy: projection(self, policy.clone(), D, WIDTH, None)?,
+            spatial: block(self, spatial, None)?,
+            time: block(self, time, None)?,
+            prepare: block(self, prepare, Some(0))?,
+            route: block(self, route, Some(1))?,
+            use_block: block(self, use_block, Some(2))?,
+            finish: block(self, finish, None)?,
         };
-        self.sync_writes()?;
         return Ok(model);
     }
 
     pub(crate) fn read_inputs(
         &mut self,
-        model: &Model,
+        model: &Model<Projection>,
         features: Vec<f32>,
         events: &TensorHandle,
         bounds: &TensorHandle,
         roots: usize,
-    ) -> io::Result<(TensorHandle, TensorHandle)> {
+    ) -> io::Result<(TensorHandle, TensorHandle, TensorHandle)> {
         let rows = roots.strict_mul(64);
         let values = self.upload(features)?;
         let padded = self.pad(&values, rows)?;
@@ -441,13 +530,112 @@ impl Dispatch {
             arg(&bad),
         );
         self.sync_writes()?;
-        return Ok((board, time));
+        return Ok((board, time, padded));
+    }
+
+    pub(crate) fn inputs_backward(
+        &mut self,
+        model: &Model<Projection>,
+        grad: &Model<TensorHandle>,
+        padded: &TensorHandle,
+        events: &TensorHandle,
+        bounds: &TensorHandle,
+        dx: &TensorHandle,
+        dt: &TensorHandle,
+    ) -> io::Result<()> {
+        let (grid, units, bad) = self.owners(EVENTS * H)?;
+        self.write(&grad.events);
+        event_feedback::launch(
+            &self.client,
+            grid,
+            units,
+            arg(events),
+            arg(bounds),
+            input::<f32>(dt, (bounds.shape()[0] / 2).strict_mul(H))?,
+            arg(&grad.events),
+            arg(&bad),
+        );
+        // Fixed features have no dX. Only the BF16 G and the saved padded
+        // rows enter this wide product; its checked result includes padding.
+        let g = self.cast(dx)?;
+        let dw = self.empty::<f32>(64 * D)?;
+        self.wide(&model.feature, &g, padded, &dw, false, true)?;
+        let (grid, units, bad) = self.owners(64 * D)?;
+        self.write(&grad.squares);
+        self.write(&grad.feature);
+        board_feedback::launch(
+            &self.client,
+            grid,
+            units,
+            arg(dx),
+            arg(&dw),
+            arg(&grad.squares),
+            arg(&grad.feature),
+            arg(&bad),
+        );
+        return self.sync_writes();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowers_inputs_to_sm120() {
+        use crate::test_support::{BUFFER, compile, setup};
+        use BufferIOAttr::{ReadOnly, WriteOnly};
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel =
+            initialize::Initialize::new(settings, device, target, BUFFER, BUFFER, BUFFER, ());
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = pad::Pad::new(settings, device, target, BUFFER, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel =
+            position::Position::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = history::History::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(64);
+        let kernel = event_feedback::EventFeedback::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(64);
+        let kernel = board_feedback::BoardFeedback::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly],
+        );
+    }
 
     #[test]
     fn packs_aligned_groups() {
@@ -507,12 +695,16 @@ mod tests {
         ] {
             vectors[row.strict_mul(H).strict_add(127)] = value;
         }
-        for (start, fields, expected) in [
-            (true, [0; 4], -1.0f32),
-            (false, [1, 52, 36, 0], 2.0),
-            (false, [0, 49, 56, 4], 29.0),
+        for (start, fields, expected, expected_rows) in [
+            (true, [0; 4], -1.0f32, &[0][..]),
+            (false, [1, 52, 36, 0], 2.0, &[2, 55, 103, 131]),
+            (false, [0, 49, 56, 4], 29.0, &[1, 52, 123, 135]),
         ] {
             let [color, from, to, suffix] = fields;
+            let used: Vec<_> = (0..EVENTS)
+                .filter(|&row| uses_event(row, start, color, from, to, suffix))
+                .collect();
+            assert_eq!(used, expected_rows, "{start} {fields:?}");
             let x = event(&vectors, start, 127, color, from, to, suffix);
             assert_eq!(x.to_bits(), expected.to_bits(), "{start} {fields:?}");
         }
