@@ -247,6 +247,62 @@ fn producer_scans_on_sm120() {
     });
 }
 
+// Parts and a settle give a whole matrix the scale of `ff_scan` with one cube.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn matrix_scan_on_sm120() {
+    test_support::on_cuda(|client| {
+        let n = 256 * 512;
+        let parts = n / (GROUP * REDUCE);
+        let reduce = CubeDim::new_1d(u32::try_from(REDUCE).unwrap());
+        let mut failing = random(n, 8);
+        failing[n - 3] = f32::NAN;
+        for values in [random(n, 8), failing, vec![0.0; n]] {
+            let mut trial = Trial::new(client.clone());
+            let source = trial.upload(bits(values));
+            let peaks = trial.upload(vec![f32::NAN; parts]);
+            let failures = trial.upload(vec![7u32; parts]);
+            let [old, new] =
+                [(); 2].map(|()| (trial.upload(vec![f32::NAN; 1]), trial.upload(vec![7u32; 1])));
+            trial.wait();
+            ff_scan::launch(
+                &client,
+                grid(1),
+                reduce,
+                arg(&source),
+                arg(&old.0),
+                arg(&old.1),
+                false,
+            );
+            ff_scan_parts::launch(
+                &client,
+                grid(parts),
+                reduce,
+                arg(&source),
+                arg(&peaks),
+                arg(&failures),
+            );
+            ff_settle::launch(
+                &client,
+                grid(1),
+                reduce,
+                arg(&peaks),
+                arg(&failures),
+                arg(&new.0),
+                arg(&new.1),
+            );
+            trial.wait();
+            let [want, got] = [&old.0, &new.0].map(|t| trial.read::<f32>(t)[0].to_bits());
+            assert_eq!(got, want, "scale");
+            assert_eq!(
+                trial.read::<u32>(&new.1),
+                trial.read::<u32>(&old.1),
+                "failures"
+            );
+        }
+    });
+}
+
 // Random codes and scales, a different factor pair per board and one board
 // that overflows. The 256x128 tiles reproduce v3 bit for bit, statuses included.
 #[test]

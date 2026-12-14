@@ -717,15 +717,52 @@ pub(crate) fn settle(
     board: usize,
     #[comptime] units: usize,
 ) {
+    let (result, total) = share(maximum, failures, units);
+    if UNIT_POS == 0 {
+        bad[board] = total;
+        g[board] = outer(select(total == 0, result, 0.0));
+    }
+}
+
+// The cube's peak and failure total, valid in unit zero.
+#[cube]
+fn share(maximum: f32, failures: u32, #[comptime] units: usize) -> (f32, u32) {
     let unit = ABSOLUTE_POS % units;
     let mut maxima = Shared::<[f32]>::new_slice(units);
     maxima[unit] = maximum;
     let total = count(failures, units, units);
+    let mut result = 0.0f32;
     if unit == 0 {
-        let result = peak(maxima.as_slice());
-        bad[board] = total;
-        g[board] = outer(select(total == 0, result, 0.0));
+        result = peak(maxima.as_slice());
     }
+    (result, total)
+}
+
+// One part of a weight matrix per cube: one plain group per unit.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_scan_parts(input: &[u16], peaks: &mut [f32], failures: &mut [u32]) {
+    let mut values = Array::<f32>::new(GROUP);
+    load(input, ABSOLUTE_POS * GROUP, 1usize, values.as_mut_slice());
+    let (top, failed) = screen(values.as_mut_slice(), false);
+    let (result, total) = share(top, failed, REDUCE);
+    if UNIT_POS == 0 {
+        peaks[CUBE_POS] = result;
+        failures[CUBE_POS] = total;
+    }
+}
+
+// The outer scale and failures of a whole matrix from its parts.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_settle(peaks: &[f32], failures: &[u32], g: &mut [f32], bad: &mut [u32]) {
+    let mut maximum = 0.0f32;
+    let mut total = 0u32;
+    let mut i = UNIT_POS as usize;
+    while i < peaks.len() {
+        maximum = maximum.max(peaks[i]);
+        total += failures[i];
+        i += REDUCE;
+    }
+    settle(maximum, total, g, bad, 0usize, REDUCE);
 }
 
 // Fold one or two independent count fields, each bounded by 2^30 elements.
