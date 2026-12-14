@@ -4,6 +4,7 @@ use crate::KEYS;
 use crate::attention::{
     CHANNELS, attn_backward, attn_displacement, attn_dot, attn_history, attn_keys, attn_read,
 };
+use crate::grouped::{ff_cross, ff_cross_dx, ff_time, ff_time_dx};
 use crate::position::{attn_rotate, attn_tag, attn_tags};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
@@ -237,6 +238,71 @@ impl Dispatch {
         return Ok(result);
     }
 
+    fn group_grid(
+        &mut self,
+        rows: usize,
+        groups: usize,
+    ) -> io::Result<(CubeCount, CubeDim, TensorHandle)> {
+        let (_, h, ..) = self.size.shape();
+        let cubes = rows.div_ceil(16).strict_mul(h / 32).strict_mul(groups);
+        return Ok((grid(cubes)?, CubeDim::new_1d(32), self.bad(cubes)?));
+    }
+
+    // Time Q,K,V or cross K,V share one normalized X. Bind W for X Wᵀ
+    // or the same BF16 G as the input gradient for Gᵀ X.
+    fn grouped(
+        &mut self,
+        x: &TensorHandle,
+        m: usize,
+        products: &[(&TensorHandle, &TensorHandle)],
+        dw: bool,
+    ) -> io::Result<()> {
+        let (_, h, ..) = self.size.shape();
+        let rows = if dw { h } else { m };
+        let (grid, units, bad) = self.group_grid(rows, products.len())?;
+        let x = input::<u16>(x, m.strict_mul(h))?;
+        for &(right, out) in products {
+            if dw {
+                input::<f32>(out, h.strict_mul(h))?;
+                self.write(out);
+            } else {
+                input::<u16>(right, h.strict_mul(h))?;
+            }
+        }
+        match products {
+            [(q, yq), (k, yk), (v, yv)] => ff_time::launch(
+                &self.client,
+                grid,
+                units,
+                x,
+                arg(q),
+                arg(k),
+                arg(v),
+                arg(yq),
+                arg(yk),
+                arg(yv),
+                arg(&bad),
+                h,
+                dw,
+            ),
+            [(k, yk), (v, yv)] => ff_cross::launch(
+                &self.client,
+                grid,
+                units,
+                x,
+                arg(k),
+                arg(v),
+                arg(yk),
+                arg(yv),
+                arg(&bad),
+                h,
+                dw,
+            ),
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        }
+        return Ok(());
+    }
+
     pub(crate) fn read_history(
         &mut self,
         model: &Model<Projection>,
@@ -256,8 +322,17 @@ impl Dispatch {
             let questions = if past.is_some() { KEYS } else { 1 };
             let rows = m.strict_mul(questions);
             let (norm, inv) = d.norm(x, &weights.gain, rows)?;
-            let q = d.project(&norm, &weights.q, rows)?;
-            let (kv, layout) = if let Some(t) = past {
+            let n = m.strict_mul(h);
+            let kv = past.unwrap_or(&norm);
+            weights.k.check(kv, m)?;
+            weights.v.check(kv, m)?;
+            let k = d.empty::<f32>(n)?;
+            let v = d.empty::<f32>(n)?;
+            let wk = (&weights.k.weight, &k);
+            let wv = (&weights.v.weight, &v);
+            let (q, layout) = if let Some(source) = past {
+                d.grouped(source, m, &[wk, wv], false)?;
+                let q = d.project(&norm, &weights.q, rows)?;
                 d.sync_writes()?;
                 let (grid, units, bad) = d.owners(rows.strict_mul(h))?;
                 d.write(&q);
@@ -270,12 +345,13 @@ impl Dispatch {
                     arg(&q),
                     arg(&bad),
                 );
-                (t, d.upload(timeline(h, bounds, questions, 0, m))?)
+                (q, d.upload(timeline(h, bounds, questions, 0, m))?)
             } else {
-                (&norm, bank.clone())
+                weights.q.check(&norm, m)?;
+                let q = d.empty::<f32>(n)?;
+                d.grouped(&norm, m, &[(&weights.q.weight, &q), wk, wv], false)?;
+                (q, bank.clone())
             };
-            let k = d.project(kv, &weights.k, m)?;
-            let v = d.project(kv, &weights.v, m)?;
             d.sync_writes()?;
             d.rotate(&layout, &q, false)?;
             d.rotate(&bank, &k, false)?;
@@ -361,6 +437,74 @@ impl Dispatch {
         return self.cast(&dy);
     }
 
+    fn grouped_backward(
+        &mut self,
+        x: &TensorHandle,
+        m: usize,
+        products: &[(&TensorHandle, &Projection, &TensorHandle)],
+    ) -> io::Result<TensorHandle> {
+        let (_, h, ..) = self.size.shape();
+        let n = m.strict_mul(h);
+        let prepare = |d: &mut Self, dy: &TensorHandle, w: &Projection| -> io::Result<_> {
+            w.check(x, m)?;
+            let g = d.cast(dy)?;
+            input::<u16>(&g, n)?;
+            Ok((
+                g,
+                input::<u16>(&w.weight, h.strict_mul(h))?,
+                d.empty::<f32>(n)?,
+            ))
+        };
+        let [q @ .., (k, wk, dwk), (v, wv, dwv)] = products else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let (gk, wk, dk) = prepare(self, k, wk)?;
+        let (gv, wv, dv) = prepare(self, v, wv)?;
+        let (grid, units, bad) = self.group_grid(m, products.len())?;
+        let first = match q {
+            [(q, wq, dwq)] => {
+                let (gq, wq, dq) = prepare(self, q, wq)?;
+                ff_time_dx::launch(
+                    &self.client,
+                    grid,
+                    units,
+                    arg(&gq),
+                    wq,
+                    arg(&gk),
+                    wk,
+                    arg(&gv),
+                    wv,
+                    arg(&dq),
+                    arg(&dk),
+                    arg(&dv),
+                    arg(&bad),
+                    h,
+                );
+                self.grouped(x, m, &[(&gq, dwq), (&gk, dwk), (&gv, dwv)], true)?;
+                self.sum(&dq, &dk)?
+            }
+            [] => {
+                ff_cross_dx::launch(
+                    &self.client,
+                    grid,
+                    units,
+                    arg(&gk),
+                    wk,
+                    arg(&gv),
+                    wv,
+                    arg(&dk),
+                    arg(&dv),
+                    arg(&bad),
+                    h,
+                );
+                self.grouped(x, m, &[(&gk, dwk), (&gv, dwv)], true)?;
+                dk
+            }
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        return self.sum(&first, &dv);
+    }
+
     // The projections share normalized rows. Join their input gradients
     // in FP32 before reversing the one normalization and gain.
     fn source_backward(
@@ -374,15 +518,23 @@ impl Dispatch {
         visit: usize,
     ) -> io::Result<TensorHandle> {
         let (norm, _) = self.norm(x, gain, inv.shape()[0])?;
-        let project = |d: &mut Self, (dy, w, dw)| {
-            let g = d.cast(dy)?;
-            d.project_backward(&norm, w, &g, dw, step, visit)
+        // Only time QKV and cross KV take H-wide inputs. Board QKV and
+        // cross Q take D-wide inputs and keep their original dispatch.
+        let (_, h, ..) = self.size.shape();
+        let dn = if gain.shape()[0] == h {
+            self.grouped_backward(&norm, inv.shape()[0], products)?
+        } else {
+            let project = |d: &mut Self, (dy, w, dw)| {
+                let g = d.cast(dy)?;
+                d.project_backward(&norm, w, &g, dw, step, visit)
+            };
+            let mut dn = project(self, products[0])?;
+            for &product in &products[1..] {
+                let next = project(self, product)?;
+                dn = self.sum(&dn, &next)?;
+            }
+            dn
         };
-        let mut dn = project(self, products[0])?;
-        for &product in &products[1..] {
-            let next = project(self, product)?;
-            dn = self.sum(&dn, &next)?;
-        }
         let dx = self.norm_backward(x, gain, inv, &dn, Some(dgain))?;
         self.sync_writes()?;
         return Ok(dx);
