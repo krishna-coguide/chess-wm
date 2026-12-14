@@ -190,8 +190,12 @@ fn fused_tiles_on_sm120() {
             let [bad0, bad1, flags] = [(); 3].map(|()| trial.upload(vec![u32::MAX; cells / 1024]));
             let each = trial.upload(vec![u32::MAX; cells / UNITS]);
             let per_board = trial.upload(vec![u32::MAX; boards]);
-            let sections = if mode == "gelu" { 1 } else { 3 };
-            let parts = sections * boards * (n / GROUP);
+            let sections = match mode {
+                "gelu" => 1,
+                "reverse" => 3,
+                _ => 0,
+            };
+            let parts = (sections * boards * (n / GROUP)).max(1);
             let maxima = trial.upload(vec![f32::NAN; parts]);
             let failures = trial.upload(vec![u32::MAX; parts]);
             let scans = [(); 6].map(|()| {
