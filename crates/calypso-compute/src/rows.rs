@@ -9,6 +9,17 @@ use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 pub(crate) const TAIL: f32 = 16.0;
 const DENSITY: f32 = 0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2;
 
+// `e` of the activation and `b` of its derivative for the bounded input `t`.
+#[cube]
+pub(crate) fn curve(t: f32) -> f32 {
+    return Erf::erf(t * FRAC_1_SQRT_2);
+}
+
+#[cube]
+pub(crate) fn slope(t: f32) -> f32 {
+    return ((-0.5f32 * t) * t).exp();
+}
+
 #[cube]
 fn probability(e: f32) -> f32 {
     let twice_p = 1.0 + e;
@@ -48,15 +59,17 @@ pub(crate) fn store(value: f32, rejected: bool, out: &mut [u16], bad: &mut [u32]
     report(failed, bad, UNITS);
 }
 
+// ff_gelu and ff_gelu_backward are the references for the fused epilogues.
+#[cfg(test)]
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_gelu(z: &[f32], out: &mut [u16], bad: &mut [u32]) {
     let x = z[ABSOLUTE_POS];
     let t = x.clamp(-TAIL, TAIL);
-    let e = Erf::erf(t * FRAC_1_SQRT_2);
-    store(gelu(x, e), invalid(x), out, bad);
+    store(gelu(x, curve(t)), invalid(x), out, bad);
 }
 
 // Rebuild the forward BF16 activation from the same Z while reversing it.
+#[cfg(test)]
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_gelu_backward(
     z: &[f32],
@@ -69,8 +82,8 @@ pub(crate) fn ff_gelu_backward(
     let x = z[i];
     let dy = g[i];
     let t = x.clamp(-TAIL, TAIL);
-    let e = Erf::erf(t * FRAC_1_SQRT_2);
-    let b = ((-0.5f32 * t) * t).exp();
+    let e = curve(t);
+    let b = slope(t);
     let forward = write_bf16(gelu(x, e), invalid(x), activation, i);
     let reverse = write_bf16(
         gelu_backward(x, dy, e, b),
@@ -658,7 +671,7 @@ pub(crate) fn ff_gelu_scanned(
         for j in 0..GROUP {
             let i = start + j * width;
             let x = z[i];
-            let e = Erf::erf(x.clamp(-TAIL, TAIL) * FRAC_1_SQRT_2);
+            let e = curve(x.clamp(-TAIL, TAIL));
             failed = keep(gelu(x, e), invalid(x), out, i, values.as_mut_slice(), j) || failed;
         }
         tally(
@@ -709,8 +722,8 @@ pub(crate) fn ff_gelu_backward_scanned(
             let x = z[i];
             let dy = g[i];
             let t = x.clamp(-TAIL, TAIL);
-            let e = Erf::erf(t * FRAC_1_SQRT_2);
-            let b = ((-0.5f32 * t) * t).exp();
+            let e = curve(t);
+            let b = slope(t);
             let up = keep(gelu(x, e), invalid(x), activation, i, a.as_mut_slice(), j);
             let down = keep(
                 gelu_backward(x, dy, e, b),
