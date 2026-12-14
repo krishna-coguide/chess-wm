@@ -470,6 +470,8 @@ name = "calypso-compute"
 version = "0.1.0"
 dependencies = [
  "cubecl",
+ "game",
+ "game-records",
 ]
 
 [[package]]
