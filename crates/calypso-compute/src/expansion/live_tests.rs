@@ -1,6 +1,6 @@
 use super::*;
 use crate::rows::{
-    ff_add, ff_cast, ff_gain, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
+    ff_cast, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
 };
 use crate::test_support::{self, Trial, arg, grid};
 use crate::wide::ff_wide;
@@ -340,9 +340,10 @@ fn pilot_time(client: Client) {
     let direct = sparse(2 * C, &[(2, 1.0 + 1.0 / 1024.0), (C + 2, 3.0)]);
     let incoming = trial.upload(direct.clone());
 
-    let [norm, act, skip, g, dz] =
-        [2 * C, 2 * H, 2 * C, 2 * C, 2 * H].map(|n| trial.upload(vec![0x7fc0u16; n]));
-    let [inv, dg, indirect, dx] = [2, C, 2 * C, 2 * C].map(|n| trial.upload(vec![f32::NAN; n]));
+    let [norm, act, skip, g, dz, gd, rebuilt] =
+        [2 * C, 2 * H, 2 * C, 2 * C, 2 * H, 2 * C, 2 * H].map(|n| trial.upload(vec![0x7fc0u16; n]));
+    let [inv, dg, indirect, dx, partials] =
+        [2, C, 2 * C, 2 * C, 128 * C].map(|n| trial.upload(vec![f32::NAN; n]));
     let [bn, ba, bs, bg, bz, b_gain, b_norm, b_add] =
         [2, 4, 2, 2, 4, C, 2, 2].map(|n| trial.status(n, 1, 0));
     trial.wait();
@@ -409,6 +410,7 @@ fn pilot_time(client: Client) {
         units,
         arg(&z),
         arg(&da),
+        arg(&rebuilt),
         arg(&dz),
         arg(&bz),
     );
@@ -421,8 +423,37 @@ fn pilot_time(client: Client) {
         arg(&x),
         arg(&inv),
         arg(&dn),
+        arg(&dn),
+        arg(&dn),
+        arg(&partials),
+        1,
+    );
+    ff_gain_total::launch(
+        &client,
+        grid(C),
+        units,
+        arg(&partials),
         arg(&dg),
         arg(&b_gain),
+    );
+    // The branch alone, then the fused residual add and BF16 copy.
+    ff_norm_backward::launch(
+        &client,
+        grid(2),
+        units,
+        arg(&x),
+        arg(&gain),
+        arg(&inv),
+        arg(&dn),
+        arg(&dn),
+        arg(&dn),
+        arg(&dn),
+        arg(&indirect),
+        arg(&x),
+        arg(&b_norm),
+        1,
+        false,
+        false,
     );
     ff_norm_backward::launch(
         &client,
@@ -432,17 +463,15 @@ fn pilot_time(client: Client) {
         arg(&gain),
         arg(&inv),
         arg(&dn),
-        arg(&indirect),
-        arg(&b_norm),
-    );
-    ff_add::launch(
-        &client,
-        grid(2),
-        units,
+        arg(&dn),
+        arg(&dn),
         arg(&incoming),
-        arg(&indirect),
         arg(&dx),
+        arg(&gd),
         arg(&b_add),
+        1,
+        true,
+        true,
     );
     trial.check_status(false);
 
@@ -468,11 +497,13 @@ fn pilot_time(client: Client) {
         &z,
         &sparse(2 * H, &[(0, 257.0 / 256.0), (H, -257.0 / 256.0)]),
     );
-    bf(
-        "A",
-        &act,
-        &sparse(2 * H, &[(0, 0.84375), (H, -81.0 / 512.0)]),
-    );
+    for (name, activation) in [("A", &act), ("rebuilt A", &rebuilt)] {
+        bf(
+            name,
+            activation,
+            &sparse(2 * H, &[(0, 0.84375), (H, -81.0 / 512.0)]),
+        );
+    }
     fp(
         "update",
         &update,
@@ -506,6 +537,7 @@ fn pilot_time(client: Client) {
     let gains = trial.read::<f32>(&dg);
     let branch = trial.read::<f32>(&indirect);
     let total = trial.read::<f32>(&dx);
+    let copy = trial.read::<u16>(&gd);
     for (c, value) in (0usize..).zip(gains) {
         let w = match c {
             0 => 1.0,
@@ -522,6 +554,7 @@ fn pilot_time(client: Client) {
                 (branch[i] + direct[i]).to_bits(),
                 "dX1[{i}]"
             );
+            assert_eq!(u32::from(copy[i]), bf16_bits(total[i]), "G1[{i}]");
         }
     }
     println!("Pilot time: checked both rows and gradients");

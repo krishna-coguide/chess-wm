@@ -4,7 +4,9 @@ use crate::expansion::{
     REDUCE, SPLITS, UNITS, ff_factors, ff_gradients, ff_inputs, ff_merge, ff_product, ff_scan,
     ff_totals, ff_weights,
 };
-use crate::rows::{ff_add, ff_gain, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip};
+use crate::rows::{
+    ff_add, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
+};
 use crate::wide::ff_wide;
 use cubecl::bytes::Bytes;
 use cubecl::features::{MmaConfig, ScaledMmaConfig};
@@ -23,10 +25,17 @@ pub(crate) struct Dispatch {
     pub(super) first_root: u32,
     writes: Vec<Handle>,
     statuses: Vec<(TensorHandle, Option<u32>)>,
+    slab: Option<(TensorHandle, usize)>,
     totals: Vec<(Handle, Option<u32>)>,
     pub(crate) underflows: u64,
     pub(crate) clips: u64,
 }
+
+// Statuses below SHARED slots take aligned views of one zeroed slab. At the
+// next sync each slot becomes a 0/1 flag, so the single fold of the slab,
+// gaps included, stays far below 2^30. Larger statuses fold alone.
+const SLAB: usize = 1 << 18;
+const SHARED: usize = 1 << 16;
 
 // Keep sixteen allocation sizes per doubling for reuse across uneven passes.
 fn padded(n: usize) -> usize {
@@ -106,6 +115,7 @@ impl Dispatch {
             first_root: 0,
             writes: Vec::new(),
             statuses: Vec::new(),
+            slab: None,
             totals: Vec::new(),
             underflows: 0,
             clips: 0,
@@ -207,9 +217,45 @@ impl Dispatch {
     }
 
     pub(crate) fn bad(&mut self, n: usize) -> io::Result<TensorHandle> {
-        let bad = self.empty::<u32>(n)?;
-        self.statuses.push((bad.clone(), None));
+        if n >= SHARED {
+            let bad = self.empty::<u32>(n)?;
+            self.statuses.push((bad.clone(), None));
+            return Ok(bad);
+        }
+        let (slab, start) = match self.slab.take() {
+            Some((slab, used)) if used.strict_add(n) <= SLAB => (slab, used),
+            open => {
+                self.seal(open)?;
+                let slab = self.empty::<u32>(SLAB)?;
+                clear::launch(
+                    &self.client,
+                    grid(SLAB / UNITS)?,
+                    CubeDim::new_1d(threads(UNITS)),
+                    arg(&slab),
+                );
+                (slab, 0)
+            }
+        };
+        let bad = self.view::<u32>(&slab, start, n)?;
+        let step = usize::try_from(self.client.properties().memory.alignment)
+            .expect("alignment fits in usize")
+            / size_of::<u32>();
+        self.slab = Some((slab, start.strict_add(n).next_multiple_of(step)));
         return Ok(bad);
+    }
+
+    fn seal(&mut self, slab: Option<(TensorHandle, usize)>) -> io::Result<()> {
+        if let Some((slab, used)) = slab {
+            let values = self.view::<u32>(&slab, 0, used)?;
+            flag::launch(
+                &self.client,
+                grid(used.div_ceil(UNITS))?,
+                CubeDim::new_1d(threads(UNITS)),
+                arg(&values),
+            );
+            self.statuses.push((values, None));
+        }
+        return Ok(());
     }
 
     fn counts(&mut self, n: usize, span: usize) -> io::Result<TensorHandle> {
@@ -222,6 +268,8 @@ impl Dispatch {
     // Check every write before releasing scratch. Keep the folded evidence
     // on the device until the whole evaluation or update is ready.
     pub(crate) fn sync_writes(&mut self) -> io::Result<()> {
+        let open = self.slab.take();
+        self.seal(open)?;
         while let Some((mut values, limit)) = self.statuses.pop() {
             let fields = if limit.is_some() { 2 } else { 1 };
             while values.shape()[0] > fields {
@@ -374,6 +422,22 @@ fn draws(
     let count = u32::try_from(boards).expect("Pilot root count fits in u32");
     words.extend((first..first.strict_add(count)).flat_map(|root| [root, step]));
     return Ok(words);
+}
+
+#[cube(launch, no_contraction)]
+fn clear(values: &mut [u32]) {
+    let i = ABSOLUTE_POS;
+    if i < values.len() {
+        values[i] = 0u32;
+    }
+}
+
+#[cube(launch, no_contraction)]
+fn flag(values: &mut [u32]) {
+    let i = ABSOLUTE_POS;
+    if i < values.len() {
+        values[i] = select(values[i] == 0, 0u32, 1u32);
+    }
 }
 
 #[cube(launch, no_contraction)]
@@ -604,15 +668,35 @@ impl Dispatch {
         w: &Projection,
         rows: usize,
     ) -> io::Result<TensorHandle> {
-        w.check(x, rows)?;
-        let out = self.empty::<f32>(rows.strict_mul(w.o))?;
-        if let Some((_, scale, [weight, _])) = &w.native {
-            let (outer, pack) = self.pack_rows(x, rows / 64, false, None)?;
-            self.product(&pack, &outer, weight, scale, &out, w.i, w.o, 0)?;
-        } else {
-            self.wide(w, x, &w.weight, &out, false, false)?;
+        let mut out = self.project_shared(x, &[w], rows)?;
+        let only = out.pop().ok_or(ErrorKind::InvalidData)?;
+        return Ok(only);
+    }
+
+    // Products of one X pack its rows once.
+    pub(crate) fn project_shared(
+        &mut self,
+        x: &TensorHandle,
+        products: &[&Projection],
+        rows: usize,
+    ) -> io::Result<Vec<TensorHandle>> {
+        let mut packed = None;
+        let mut result = Vec::new();
+        for &w in products {
+            w.check(x, rows)?;
+            let out = self.empty::<f32>(rows.strict_mul(w.o))?;
+            if let Some((_, scale, [weight, _])) = &w.native {
+                if packed.is_none() {
+                    packed = Some(self.pack_rows(x, rows / 64, false, None)?);
+                }
+                let (outer, pack) = packed.as_ref().expect("X is packed");
+                self.product(pack, outer, weight, scale, &out, w.i, w.o, 0)?;
+            } else {
+                self.wide(w, x, &w.weight, &out, false, false)?;
+            }
+            result.push(out);
         }
-        return Ok(out);
+        return Ok(result);
     }
 
     pub(crate) fn project_backward(
@@ -624,46 +708,135 @@ impl Dispatch {
         step: u32,
         visit: usize,
     ) -> io::Result<TensorHandle> {
-        let (i, o) = (w.i, w.o);
-        let rows = x.shape()[0] / i;
-        w.check(x, rows)?;
-        input::<u16>(g, rows.strict_mul(o))?;
-        let len = i.strict_mul(o);
-        input::<f32>(dw, len)?;
-        let dx = self.empty::<f32>(x.shape()[0])?;
-        self.write(dw);
-        if let Some((matrix, scale, [_, transpose])) = &w.native {
-            let boards = rows / 64;
-            let draw = self.upload(draws(
-                self.size,
-                step,
-                *matrix,
-                visit,
-                self.first_root,
-                boards,
-            )?)?;
-            let (sg, pg) = self.pack_rows(g, boards, false, Some(&draw))?;
-            self.product(&pg, &sg, transpose, scale, &dx, o, i, 0)?;
-            // dW has a different reduction axis. Rotate both original BF16
-            // operands, including G, before taking fresh per-board maxima.
-            let (sg, pg) = self.pack_rows(g, boards, true, Some(&draw))?;
-            let (sx, px) = self.pack_rows(x, boards, true, None)?;
-            let parts = self.empty::<f32>(len.strict_mul(boards.min(SPLITS)))?;
-            self.product(&pg, &sg, &px, &sx, &parts, 64, i, o)?;
-            let bad = self.bad(len / 32)?;
-            ff_merge::launch(
-                &self.client,
-                grid(len / UNITS)?,
-                CubeDim::new_1d(threads(UNITS)),
-                arg(&parts),
-                arg(dw),
-                arg(&bad),
-            );
+        let mut dx = self.shared_backward(x, &[(w, g, dw)], step, visit)?;
+        let only = dx.pop().ok_or(ErrorKind::InvalidData)?;
+        return Ok(only);
+    }
+
+    // Products of one X pack its rotated rows for dW once. Returns each dX.
+    pub(crate) fn shared_backward(
+        &mut self,
+        x: &TensorHandle,
+        products: &[(&Projection, &TensorHandle, &TensorHandle)],
+        step: u32,
+        visit: usize,
+    ) -> io::Result<Vec<TensorHandle>> {
+        let mut rotated = None;
+        let mut result = Vec::new();
+        for &(w, g, dw) in products {
+            let rows = x.shape()[0] / w.i;
+            w.check(x, rows)?;
+            let draw = self.draw(w, g, dw, rows, step, visit)?;
+            result.push(self.input_backward(w, g, rows, draw.as_ref())?);
+            self.weight_backward(x, w, g, dw, draw.as_ref(), &mut rotated)?;
+        }
+        return Ok(result);
+    }
+
+    // The down product's dX meets Z once: one pass rebuilds the BF16
+    // activations for dW and stores the BF16 gradient of Z.
+    pub(crate) fn down_backward(
+        &mut self,
+        z: &TensorHandle,
+        w: &Projection,
+        g: &TensorHandle,
+        dw: &TensorHandle,
+        step: u32,
+        visit: usize,
+    ) -> io::Result<TensorHandle> {
+        let n = z.shape()[0];
+        let rows = n / w.i;
+        let draw = self.draw(w, g, dw, rows, step, visit)?;
+        let da = self.input_backward(w, g, rows, draw.as_ref())?;
+        let activation = self.empty::<u16>(n)?;
+        let dz = self.empty::<u16>(n)?;
+        let bad = self.bad(n / UNITS)?;
+        ff_gelu_backward::launch(
+            &self.client,
+            grid(n / UNITS)?,
+            CubeDim::new_1d(threads(UNITS)),
+            input::<f32>(z, n)?,
+            input::<f32>(&da, n)?,
+            arg(&activation),
+            arg(&dz),
+            arg(&bad),
+        );
+        w.check(&activation, rows)?;
+        self.weight_backward(&activation, w, g, dw, draw.as_ref(), &mut None)?;
+        return Ok(dz);
+    }
+
+    // Natively both products of G use the same draws.
+    fn draw(
+        &mut self,
+        w: &Projection,
+        g: &TensorHandle,
+        dw: &TensorHandle,
+        rows: usize,
+        step: u32,
+        visit: usize,
+    ) -> io::Result<Option<TensorHandle>> {
+        input::<u16>(g, rows.strict_mul(w.o))?;
+        input::<f32>(dw, w.i.strict_mul(w.o))?;
+        let Some((matrix, ..)) = &w.native else {
+            return Ok(None);
+        };
+        let words = draws(self.size, step, *matrix, visit, self.first_root, rows / 64)?;
+        return Ok(Some(self.upload(words)?));
+    }
+
+    fn input_backward(
+        &mut self,
+        w: &Projection,
+        g: &TensorHandle,
+        rows: usize,
+        draw: Option<&TensorHandle>,
+    ) -> io::Result<TensorHandle> {
+        let dx = self.empty::<f32>(rows.strict_mul(w.i))?;
+        if let (Some((_, scale, [_, transpose])), Some(draw)) = (&w.native, draw) {
+            let (sg, pg) = self.pack_rows(g, rows / 64, false, Some(draw))?;
+            self.product(&pg, &sg, transpose, scale, &dx, w.o, w.i, 0)?;
         } else {
             self.wide(w, g, &w.weight, &dx, true, false)?;
-            self.wide(w, g, x, dw, false, true)?;
         }
         return Ok(dx);
+    }
+
+    fn weight_backward(
+        &mut self,
+        x: &TensorHandle,
+        w: &Projection,
+        g: &TensorHandle,
+        dw: &TensorHandle,
+        draw: Option<&TensorHandle>,
+        rotated: &mut Option<(TensorHandle, Pack)>,
+    ) -> io::Result<()> {
+        let (i, o) = (w.i, w.o);
+        let len = i.strict_mul(o);
+        self.write(dw);
+        let Some(draw) = draw else {
+            return self.wide(w, g, x, dw, false, true);
+        };
+        let boards = x.shape()[0] / i / 64;
+        // dW has a different reduction axis. Rotate both original BF16
+        // operands, including G, before taking fresh per-board maxima.
+        let (sg, pg) = self.pack_rows(g, boards, true, Some(draw))?;
+        if rotated.is_none() {
+            *rotated = Some(self.pack_rows(x, boards, true, None)?);
+        }
+        let (sx, px) = rotated.as_ref().expect("X is packed");
+        let parts = self.empty::<f32>(len.strict_mul(boards.min(SPLITS)))?;
+        self.product(&pg, &sg, px, sx, &parts, 64, i, o)?;
+        let bad = self.bad(len / 32)?;
+        ff_merge::launch(
+            &self.client,
+            grid(len / UNITS)?,
+            CubeDim::new_1d(threads(UNITS)),
+            arg(&parts),
+            arg(dw),
+            arg(&bad),
+        );
+        return Ok(());
     }
 
     pub(crate) fn norm(
@@ -732,26 +905,6 @@ impl Dispatch {
         return Ok(activation);
     }
 
-    pub(crate) fn gelu_backward(
-        &mut self,
-        z: &TensorHandle,
-        dy: &TensorHandle,
-    ) -> io::Result<TensorHandle> {
-        let n = z.shape()[0];
-        let out = self.empty::<u16>(n)?;
-        let bad = self.bad(n / UNITS)?;
-        ff_gelu_backward::launch(
-            &self.client,
-            grid(n / UNITS)?,
-            CubeDim::new_1d(threads(UNITS)),
-            arg(z),
-            input::<f32>(dy, n)?,
-            arg(&out),
-            arg(&bad),
-        );
-        return Ok(out);
-    }
-
     pub(crate) fn norm_backward(
         &mut self,
         x: &TensorHandle,
@@ -760,9 +913,37 @@ impl Dispatch {
         dy: &TensorHandle,
         dgain: Option<&TensorHandle>,
     ) -> io::Result<TensorHandle> {
+        return self.join_backward(x, gain, inv, &[dy], None, dgain, None);
+    }
+
+    // Join up to three input gradients as ((dy0 + dy1) + dy2), add the
+    // direct path after the reverse and store its BF16 copy in g if given.
+    // Unused bindings repeat a bound input and stay unread.
+    pub(crate) fn join_backward(
+        &mut self,
+        x: &TensorHandle,
+        gain: &TensorHandle,
+        inv: &TensorHandle,
+        dy: &[&TensorHandle],
+        direct: Option<&TensorHandle>,
+        dgain: Option<&TensorHandle>,
+        g: Option<&TensorHandle>,
+    ) -> io::Result<TensorHandle> {
         let rows = inv.shape()[0];
         let width = gain.shape()[0];
         let n = rows.strict_mul(width);
+        let terms = dy.len();
+        if !(1..=3).contains(&terms) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        for &part in dy.iter().chain(&direct) {
+            input::<f32>(part, n)?;
+        }
+        if let Some(g) = g {
+            input::<u16>(g, n)?;
+            self.write(g);
+        }
+        let parts = [0, terms.min(2) - 1, terms - 1].map(|i| dy[i]);
         let dx = self.empty::<f32>(n)?;
         let units = CubeDim::new_1d(threads(UNITS));
         let bad = self.bad(rows)?;
@@ -773,20 +954,38 @@ impl Dispatch {
             input::<u16>(x, n)?,
             arg(gain),
             arg(inv),
-            input::<f32>(dy, n)?,
+            arg(parts[0]),
+            arg(parts[1]),
+            arg(parts[2]),
+            arg(direct.unwrap_or(parts[0])),
             arg(&dx),
+            arg(g.unwrap_or(x)),
             arg(&bad),
+            terms,
+            direct.is_some(),
+            g.is_some(),
         );
         if let Some(dgain) = dgain {
             self.write(dgain);
-            let bad = self.bad(width)?;
+            let partials = self.empty::<f32>(UNITS.strict_mul(width))?;
             ff_gain::launch(
                 &self.client,
                 grid(width)?,
                 units,
                 arg(x),
                 arg(inv),
-                arg(dy),
+                arg(parts[0]),
+                arg(parts[1]),
+                arg(parts[2]),
+                arg(&partials),
+                terms,
+            );
+            let bad = self.bad(width)?;
+            ff_gain_total::launch(
+                &self.client,
+                grid(width)?,
+                units,
+                arg(&partials),
                 input::<f32>(dgain, width)?,
                 arg(&bad),
             );
@@ -860,11 +1059,17 @@ mod tests {
     #[test]
     fn lowers_zero_to_sm120() {
         use crate::test_support::{BUFFER, compile, setup};
-        use BufferIOAttr::WriteOnly;
+        use BufferIOAttr::{ReadWrite, WriteOnly};
 
         let (settings, device, target) = setup(threads(UNITS));
         let kernel = zero::Zero::new(settings, device, target, BUFFER);
         compile(define_kernel(&kernel).unwrap(), &[WriteOnly]);
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = clear::Clear::new(settings, device, target, BUFFER);
+        compile(define_kernel(&kernel).unwrap(), &[WriteOnly]);
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = flag::Flag::new(settings, device, target, BUFFER);
+        compile(define_kernel(&kernel).unwrap(), &[ReadWrite]);
     }
 
     #[test]
