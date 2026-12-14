@@ -362,6 +362,10 @@ pub(crate) fn attn_keys(
 }
 
 #[cfg(test)]
+#[cfg(feature = "cuda")]
+mod live_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

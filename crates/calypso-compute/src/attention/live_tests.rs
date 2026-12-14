@@ -1,0 +1,316 @@
+use super::*;
+use crate::position::{attn_rotate, attn_tag, attn_tags};
+use crate::test_support::{self, Trial, arg, grid};
+
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn attention_on_sm120() {
+    test_support::on_cuda(|client| {
+        assert_eq!(client.properties().identity.fingerprint, "ptx_sm120");
+        pilot_board(client.clone());
+        pilot_cross(client);
+    });
+}
+
+fn exact(name: &str, values: &[f32], expected: impl Fn(usize) -> f32) {
+    for (i, &value) in (0usize..).zip(values) {
+        let target = expected(i);
+        if target.abs().to_bits() == 0 {
+            assert_eq!(value.abs().to_bits(), 0, "{name}[{i}]");
+        } else {
+            assert_eq!(value.to_bits(), target.to_bits(), "{name}[{i}]");
+        }
+    }
+}
+
+fn pilot_board(client: Client) {
+    const D: usize = 256;
+    const N: usize = KEYS * D;
+    const ROWS: usize = KEYS * 4;
+    const SHIFTS: usize = 4 * OFFSETS;
+    const LAST: usize = 63 * D;
+    let mut trial = Trial::new(client.clone());
+    let units = CubeDim::new_1d(64);
+    let layout = trial.upload(vec![4u32]);
+    // Head zero: a1 Q=(0,1), dY=(1,0); h8 K=(1,8), V=(1,0).
+    let mut q = vec![0u16; N];
+    q[1] = 0x3f80;
+    let mut k = vec![0u16; N];
+    k[LAST] = 0x3f80;
+    k[LAST + 1] = 0x4100;
+    let mut v = vec![0u16; N];
+    v[LAST] = 0x3f80;
+    let mut dy = vec![0u16; N];
+    dy[0] = 0x3f80;
+    let [q, k, v, dy] = [q, k, v, dy].map(|values| trial.upload(values));
+    let mut shift = vec![0.0f32; SHIFTS];
+    shift[224] = -1.0;
+    let shift = trial.upload(shift);
+    let [a, ds] = [(); 2].map(|()| trial.upload(vec![f32::NAN; ROWS * KEYS]));
+    let [bq, bz] = [(); 2].map(|()| trial.status(ROWS, 1, 1));
+    trial.wait();
+    for (left, right, out, bad) in [(&q, &k, &a, &bq), (&dy, &v, &ds, &bz)] {
+        attn_dot::launch(
+            &client,
+            grid(ROWS / 64),
+            units,
+            arg(&layout),
+            arg(left),
+            arg(right),
+            arg(out),
+            arg(bad),
+        );
+    }
+    trial.check_status(false);
+    for (name, tensor, corner) in [("QK", &a, 8.0), ("Z", &ds, 1.0)] {
+        exact(name, &trial.read(tensor), |i| {
+            if i == 63 { corner } else { 0.0 }
+        });
+    }
+
+    let [ba, bs] = [(); 2].map(|()| trial.status(ROWS, 1, 1));
+    let [y, dq] = [(); 2].map(|()| trial.upload(vec![f32::NAN; N]));
+    let [dv, dk] = [(); 2].map(|()| trial.upload(vec![0.0f32; N]));
+    let [by, bq, bv, bk] = [(); 4].map(|()| trial.status(N, 1, 1));
+    let grad = trial.upload(vec![0.0f32; SHIFTS]);
+    let bg = trial.status(SHIFTS, 1, 1);
+    trial.wait();
+    attn_board::launch(
+        &client,
+        grid(ROWS / 64),
+        units,
+        arg(&shift),
+        arg(&a),
+        arg(&ba),
+    );
+    attn_backward::launch(
+        &client,
+        grid(ROWS / 64),
+        units,
+        arg(&layout),
+        arg(&a),
+        arg(&ds),
+        arg(&bs),
+    );
+    attn_displacement::launch(
+        &client,
+        grid(SHIFTS.div_ceil(64)),
+        units,
+        arg(&ds),
+        arg(&grad),
+        arg(&bg),
+    );
+    for (scaled, weights, right, out, bad, left, total, status) in [
+        (false, &a, &v, &y, &by, &dy, &dv, &bv),
+        (true, &ds, &k, &dq, &bq, &q, &dk, &bk),
+    ] {
+        attn_read::launch(
+            &client,
+            grid(N / 64),
+            units,
+            arg(&layout),
+            arg(weights),
+            arg(right),
+            arg(out),
+            arg(bad),
+            scaled,
+        );
+        attn_keys::launch(
+            &client,
+            grid(N / 64),
+            units,
+            arg(&layout),
+            arg(weights),
+            arg(left),
+            arg(total),
+            arg(status),
+            scaled,
+        );
+    }
+    trial.check_status(false);
+
+    // The shift cancels 8/8. Only a1 has nonzero mean Z (1/64).
+    // Every resulting coefficient fits BF16; all products and sums are exact.
+    exact("A", &trial.read(&a), |_| 1.0 / 64.0);
+    let corner = 63.0 / 4096.0;
+    let other = -1.0 / 4096.0;
+    exact("dS", &trial.read(&ds), |i| match i {
+        63 => corner,
+        i if i < 63 => other,
+        _ => 0.0,
+    });
+    for (name, tensor) in [("Y", &y), ("dV", &dv)] {
+        exact(name, &trial.read(tensor), |i| {
+            if i.is_multiple_of(D) { 1.0 / 64.0 } else { 0.0 }
+        });
+    }
+    exact("dQ", &trial.read(&dq), |i| match i {
+        0 => corner / 8.0,
+        1 => corner,
+        _ => 0.0,
+    });
+    exact("dK", &trial.read(&dk), |i| {
+        if i == LAST + 1 {
+            corner / 8.0
+        } else if i % D == 1 {
+            other / 8.0
+        } else {
+            0.0
+        }
+    });
+    exact("shift", &trial.read(&grad), |i| {
+        if i == 224 {
+            corner
+        } else if (7..15).contains(&(i / 15)) && i % 15 >= 7 {
+            other
+        } else {
+            0.0
+        }
+    });
+    println!("Pilot board: checked scores, reads and feedback");
+}
+
+fn pilot_cross(client: Client) {
+    const H: usize = 128;
+    const N: usize = KEYS * H;
+    const ROWS: usize = KEYS * 2;
+    const BLACK: usize = 4 * H + 64;
+    const TAG: usize = 60 * H + 64;
+    let mut trial = Trial::new(client.clone());
+    let units = CubeDim::new_1d(64);
+    // Games [0,1), [1,4). Slot 2 is Black, one ply into the second game.
+    let layout = trial.upload(vec![2u32, 64, 2, 1, 0, 1, 1, 4, 1, 4, 1, 4]);
+    let absolute = trial.upload((0u32..64).map(|square| square ^ 56u32).collect());
+    let mut tags = vec![0.0f32; N];
+    tags[TAG] = 0.25;
+    let mut q = vec![0.0f32; N];
+    q[BLACK] = 0.75;
+    let mut dq = vec![0.0f32; N];
+    dq[BLACK + 1] = 1.0;
+    let [tags, q, dq] = [tags, q, dq].map(|values| trial.upload(values));
+    let dtags = trial.upload(vec![f32::NAN; N]);
+    let [bt, bf, bi, bg] = [N, N / 2, N / 2, N].map(|n| trial.status(n, 1, 1));
+    trial.wait();
+    attn_tag::launch(
+        &client,
+        grid(N / 64),
+        units,
+        arg(&absolute),
+        arg(&tags),
+        arg(&q),
+        arg(&bt),
+    );
+    for (x, bad, inverse) in [(&q, &bf, false), (&dq, &bi, true)] {
+        attn_rotate::launch(
+            &client,
+            grid(N / 2 / 64),
+            units,
+            arg(&layout),
+            arg(x),
+            arg(bad),
+            inverse,
+        );
+    }
+    attn_tags::launch(
+        &client,
+        grid(N / 64),
+        units,
+        arg(&absolute),
+        arg(&dq),
+        arg(&dtags),
+        arg(&bg),
+    );
+    trial.check_status(false);
+    // First pair of the second head, angle ±1. Allow 1e-6 absolute at
+    // unit scale for FP32 power, multiplication and trig rounding.
+    let cos = 0.540_302_3;
+    let sin = 0.841_471;
+    for (name, tensor, cell, x, y) in [
+        ("Q", &q, BLACK, cos, sin),
+        ("dQ", &dq, BLACK, sin, cos),
+        ("dTags", &dtags, TAG, sin, cos),
+    ] {
+        for (i, value) in (0usize..).zip(trial.read::<f32>(tensor)) {
+            if i == cell {
+                assert!((value - x).abs() <= 1e-6, "{name}[{i}]");
+            } else if i == cell.strict_add(1) {
+                assert!((value - y).abs() <= 1e-6, "{name}[{i}]");
+            } else {
+                assert_eq!(value.abs().to_bits(), 0, "{name}[{i}]");
+            }
+        }
+    }
+
+    // Independent BF16 inputs: last square's Q and dY are both a unit
+    // impulse in head zero. Poison the other game and the future slot.
+    let mut impulse = vec![0u16; N];
+    impulse[63 * H] = 0x3f80;
+    let impulse = trial.upload(impulse);
+    let mut k = vec![0u16; 4 * H];
+    k[0] = 0x7fc0;
+    k[H] = 0x4100;
+    k[3 * H] = 0x7fc0;
+    let k = trial.upload(k);
+    let a = trial.upload(vec![f32::NAN; 2 * ROWS]);
+    let bad = trial.status(ROWS, 1, 1);
+    trial.wait();
+    attn_dot::launch(
+        &client,
+        grid(ROWS / 64),
+        units,
+        arg(&layout),
+        arg(&impulse),
+        arg(&k),
+        arg(&a),
+        arg(&bad),
+    );
+    trial.check_status(false);
+    exact("cross QK", &trial.read(&a), |i| {
+        if i == 63 * 4 { 8.0 } else { 0.0 }
+    });
+
+    let mut prior = vec![0.0f32; 4 * H];
+    prior[0] = 1.0;
+    prior[H] = 1.0;
+    let dv = trial.upload(prior);
+    let [ba, bv] = [ROWS, 4 * H].map(|n| trial.status(n, 1, 1));
+    trial.wait();
+    attn_history::launch(
+        &client,
+        grid(ROWS / 64),
+        units,
+        arg(&layout),
+        arg(&a),
+        arg(&ba),
+    );
+    attn_keys::launch(
+        &client,
+        grid(4 * H / 64),
+        units,
+        arg(&layout),
+        arg(&a),
+        arg(&impulse),
+        arg(&dv),
+        arg(&bv),
+        false,
+    );
+    trial.check_status(false);
+    // Scores (1,0): one exp(-1), addition and division at unit scale.
+    // Both probabilities are safely inside their BF16 rounding intervals.
+    for (i, row) in (0usize..).zip(trial.read::<f32>(&a).chunks(2)) {
+        if i == 63 * 2 {
+            assert!((row[0] - 0.731_058_6).abs() <= 1e-6);
+            assert!((row[1] - 0.268_941_43).abs() <= 1e-6);
+        } else {
+            assert_eq!(row[0].to_bits(), 0.5f32.to_bits(), "row {i}");
+            assert_eq!(row[1].to_bits(), 0.5f32.to_bits(), "row {i}");
+        }
+    }
+    exact("cross dV", &trial.read(&dv), |i| match i {
+        0 => 1.0,
+        H => 1.0 + 187.0 / 256.0,
+        i if i == 2 * H => 69.0 / 256.0,
+        _ => 0.0,
+    });
+    println!("Pilot cross: checked tags, rotations, prefix and carried feedback");
+}
