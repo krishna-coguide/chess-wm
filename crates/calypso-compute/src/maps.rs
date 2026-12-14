@@ -16,7 +16,12 @@ fn full(i: usize, width: usize, bank: usize) -> usize {
 #[cube]
 fn fresh(raw: &[f32], sc: &mut [f32], start: usize, target: usize) {
     let row = &mut sc[target..target + KEYS];
-    row.copy_from_slice(&raw[start..start + KEYS]);
+    // Slice copy leaves an unlowered pointer operation on the LLVM path.
+    let mut key = 0usize;
+    while key < KEYS {
+        row[key] = raw[start + key];
+        key += 1;
+    }
     center(row);
 }
 
@@ -318,6 +323,120 @@ pub(crate) fn prepare_backward(t: &[f32], h: &mut [f32], b: &mut [f32], bad: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowers_maps_to_sm120() {
+        use crate::test_support::{BUFFER, compile, setup};
+        use BufferIOAttr::{ReadOnly, ReadWrite, WriteOnly};
+
+        let (settings, device, target) = setup(64);
+        let kernel = prepare::Prepare::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadWrite, ReadWrite, WriteOnly, WriteOnly],
+        );
+
+        for (width, bank) in [(256, 0), (1024, 0), (1024, 1), (1024, 2), (1024, 3)] {
+            println!("maps width={width} bank={bank}");
+            let (settings, device, target) = setup(64);
+            let kernel = route::Route::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadWrite, ReadOnly, ReadWrite, WriteOnly],
+            );
+
+            let (settings, device, target) = setup(64);
+            let kernel = transport::Transport::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width,
+                bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[
+                    ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly, WriteOnly,
+                ],
+            );
+
+            let (settings, device, target) = setup(64);
+            let kernel = write::Write::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadOnly, ReadWrite, WriteOnly, WriteOnly],
+            );
+
+            let (settings, device, target) = setup(64);
+            let kernel = apply::Apply::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadWrite, ReadOnly, WriteOnly],
+            );
+
+            let (settings, device, target) = setup(64);
+            let kernel = write_backward::WriteBackward::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                BUFFER, width, bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[
+                    ReadOnly, ReadOnly, ReadWrite, ReadWrite, ReadWrite, WriteOnly, WriteOnly,
+                    WriteOnly,
+                ],
+            );
+
+            let (settings, device, target) = setup(64);
+            let kernel = transport_backward::TransportBackward::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadOnly, ReadWrite, WriteOnly],
+            );
+
+            let (settings, device, target) = setup(64);
+            let kernel = map_backward::MapBackward::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadOnly, ReadWrite, ReadWrite, WriteOnly],
+            );
+        }
+        let (settings, device, target) = setup(64);
+        let kernel = prepare_backward::PrepareBackward::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadWrite, ReadWrite, WriteOnly],
+        );
+    }
+
+    #[test]
+    fn centers_only_the_write_copy() {
+        let mut raw = [8.0; 2 * KEYS];
+        raw[127] = 24.0;
+        let mut sc = [0.0; 2 * KEYS];
+        board_scores(&mut raw[KEYS..], &[1.0; 225], 1);
+        fresh(&raw, &mut sc, KEYS, KEYS);
+        // The second row has 63 twos and one four. Its mean is exactly 65/32.
+        for (i, score, centered) in [
+            (63, 8.0f32, 0.0f32),
+            (64, 2.0, -1.0 / 32.0),
+            (127, 4.0, 63.0 / 32.0),
+        ] {
+            assert_eq!(raw[i].to_bits(), score.to_bits(), "{i}");
+            assert_eq!(sc[i].to_bits(), centered.to_bits(), "{i}");
+        }
+    }
 
     #[test]
     fn feedback_through_write() {

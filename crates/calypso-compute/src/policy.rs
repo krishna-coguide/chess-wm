@@ -99,6 +99,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lowers_policy_to_sm120() {
+        use crate::test_support::{BUFFER, compile, setup};
+        use BufferIOAttr::{ReadOnly, ReadWrite, WriteOnly};
+
+        let (settings, device, target) = setup(64);
+        let kernel = scores::Scores::new(settings, device, target, BUFFER, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(64);
+        let kernel = loss::Loss::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadWrite, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(64);
+        let kernel = error::Error::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(64);
+        let kernel = policy_backward::PolicyBackward::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+    }
+
+    #[test]
     fn raw_move_feedback() {
         // Two real decisions, uniform logits: p/16 and p/16 - 1/16.
         // Reference values are the rounded FP32 fractions before BF16.
