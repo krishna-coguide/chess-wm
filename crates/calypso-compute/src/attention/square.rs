@@ -9,7 +9,7 @@ use cubecl::prelude::*;
 // Flash board attention: one cube of four planes walks the boards of one
 // head; P and dS stay in registers as MMA A operands.
 const PANEL: usize = KEYS * CHANNELS;
-const UNITS: usize = 128;
+pub(crate) const UNITS: usize = 128;
 
 #[cube]
 fn sum(mut value: f32) -> f32 {
@@ -30,11 +30,11 @@ fn physical(row: usize, k: usize, #[comptime] turn: bool) -> usize {
 // Panels are padded to 72 BF16 per row: eight ldmatrix rows then start
 // 16 bytes apart in the bank period, and every operand, slot and store
 // address is one base plus a constant.
-const PITCH: usize = CHANNELS + 8;
-const PADDED: usize = KEYS * PITCH;
+pub(crate) const PITCH: usize = CHANNELS + 8;
+pub(crate) const PADDED: usize = KEYS * PITCH;
 
 #[cube]
-fn fill(input: &[u16], first: usize, width: usize, panel: &mut [u16]) {
+pub(crate) fn fill(input: &[u16], first: usize, width: usize, panel: &mut [u16]) {
     #[unroll]
     for line in 0..PANEL / (8 * UNITS) {
         let at = (ABSOLUTE_POS % UNITS + line * UNITS) * 8;
@@ -130,7 +130,7 @@ fn drain(sums: &Array<Vector<f32, Const<2>>>, out: &mut Array<f32>, #[comptime] 
 // out[y][x] = sum_k L[y][k] R[x][k] for this plane's sixteen rows, in cell order.
 // A turned L or R panel is stored [k][y] or [k][x].
 #[cube]
-fn tile(
+pub(crate) fn tile(
     left: &[u16],
     right: &[u16],
     out: &mut Array<f32>,
@@ -153,7 +153,7 @@ fn tile(
 
 // The same with A rows from registers (cell order), against a turned R.
 #[cube]
-fn tile_held(values: &Array<f32>, right: &[u16], out: &mut Array<f32>) {
+pub(crate) fn tile_held(values: &Array<f32>, right: &[u16], out: &mut Array<f32>) {
     #[unroll]
     for part in 0..2usize {
         let mut sums = Array::<Vector<f32, Const<2>>>::new(8usize);
@@ -178,13 +178,13 @@ fn tile_held(values: &Array<f32>, right: &[u16], out: &mut Array<f32>) {
 // Lane 4g+t of plane w holds row 16w+g (cells 0..16) and 16w+g+8
 // (cells 16..32), columns 8n+2t+e for cell 16h+2n+e.
 #[cube]
-fn row_base(first: usize, width: usize) -> usize {
+pub(crate) fn row_base(first: usize, width: usize) -> usize {
     let unit = ABSOLUTE_POS % UNITS;
     return first + (unit / 32 * 16 + unit % 32 / 4) * width + unit % 4 * 2;
 }
 
 #[cube]
-fn rest(width: usize, #[comptime] i: usize) -> usize {
+pub(crate) fn rest(width: usize, #[comptime] i: usize) -> usize {
     return i / 16 * 8 * width + i % 16 / 2 * 8 + i % 2;
 }
 
@@ -370,7 +370,7 @@ fn softmax_rows(a: &mut Array<f32>) -> f32 {
 }
 
 #[cube]
-fn store_bf16(result: &Array<f32>, out: &mut [u16], base: usize, width: usize) -> f32 {
+pub(crate) fn store_bf16(result: &Array<f32>, out: &mut [u16], base: usize, width: usize) -> f32 {
     let mut probe = 0.0f32;
     #[unroll]
     for i in 0..32usize {
@@ -383,7 +383,7 @@ fn store_bf16(result: &Array<f32>, out: &mut [u16], base: usize, width: usize) -
 
 // A row-major [query][key] BF16 copy for a turned product.
 #[cube]
-fn publish_rows(values: &Array<f32>, panel: &mut [u16]) {
+pub(crate) fn publish_rows(values: &Array<f32>, panel: &mut [u16]) {
     let base = row_base(0usize, PITCH);
     #[unroll]
     for i in 0..32usize {
