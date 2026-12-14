@@ -74,6 +74,7 @@ fn pilot_board(client: Client) {
     let [by, bq, bv, bk] = [(); 4].map(|()| trial.status(N, 1, 1));
     let grad = trial.upload(vec![0.0f32; SHIFTS]);
     let bg = trial.status(SHIFTS, 1, 1);
+    let parts = trial.upload(vec![f32::NAN; N]);
     trial.wait();
     attn_board::launch(
         &client,
@@ -92,11 +93,13 @@ fn pilot_board(client: Client) {
         arg(&ds),
         arg(&bs),
     );
-    attn_displacement::launch(
+    // One board is one stripe.
+    attn_shift_parts::launch(&client, grid(N / 64), units, arg(&ds), arg(&parts));
+    attn_shift::launch(
         &client,
-        grid(SHIFTS.div_ceil(64)),
+        grid(SHIFTS),
         units,
-        arg(&ds),
+        arg(&parts),
         arg(&grad),
         arg(&bg),
     );
