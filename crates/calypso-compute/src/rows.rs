@@ -1,6 +1,4 @@
-use crate::expansion::{
-    GROUP, PLANE, REDUCE, TILE, UNITS, count, invalid, narrow, screen, settle, widen,
-};
+use crate::expansion::{GROUP, REDUCE, TILE, UNITS, count, invalid, narrow, screen, settle, widen};
 use cubecl::prelude::*;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
@@ -468,65 +466,8 @@ const DEPTH: usize = 4;
 #[cfg(feature = "cuda")]
 pub(crate) const GAIN_LANES: usize = 512;
 
-// Lane l sums rows l, l + UNITS, ... of one channel, in row order. Adjacent
-// units read adjacent channels of one row: unit u of cube b serves lane
-// b / chunks * 4 + u / 32 and channel b % chunks * 32 + u % 32.
-#[cube(launch, no_contraction)]
-pub(crate) fn ff_gain(
-    x: &[u16],
-    inv: &[f32],
-    first: &[f32],
-    second: &[f32],
-    third: &[f32],
-    partials: &mut [f32],
-    #[comptime] terms: usize,
-) {
-    let wide = ComptimeOption::new_Some((first, second, third));
-    gain_partials(x, inv, wide, ComptimeOption::new_None(), partials, terms);
-}
-
-// As ff_gain with BF16 input gradients.
-#[cube(launch, no_contraction)]
-pub(crate) fn ff_gain_narrow(
-    x: &[u16],
-    inv: &[f32],
-    first: &[u16],
-    second: &[u16],
-    third: &[u16],
-    partials: &mut [f32],
-    #[comptime] terms: usize,
-) {
-    let narrow = ComptimeOption::new_Some((first, second, third));
-    gain_partials(x, inv, ComptimeOption::new_None(), narrow, partials, terms);
-}
-
-#[cube]
-fn gain_partials(
-    x: &[u16],
-    inv: &[f32],
-    wide: Wide,
-    narrow: Narrow,
-    partials: &mut [f32],
-    #[comptime] terms: usize,
-) {
-    let width = partials.len() / UNITS;
-    let chunks = width / PLANE;
-    let unit = ABSOLUTE_POS % UNITS;
-    let lane = CUBE_POS / chunks * (UNITS / PLANE) + unit / PLANE;
-    let c = CUBE_POS % chunks * PLANE + unit % PLANE;
-    let mut row = lane;
-    let mut dot = 0.0f32;
-    while row < inv.len() {
-        let i = row * width + c;
-        let dy = joined(wide, narrow, i, terms);
-        dot += scaled(widen(x[i]), inv[row], dy);
-        row += UNITS;
-    }
-    partials[lane * width + c] = dot;
-}
-
-// One cube per channel folds its lane sums: unit u adds lanes u, u + UNITS,
-// ... in order, then the units sum as a cube.
+// One cube per channel folds its GAIN_LANES lane sums: unit u adds lanes u,
+// u + UNITS, ... in order, then the units sum as a cube.
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_gain_total(partials: &[f32], dgain: &mut [f32], bad: &mut [u32]) {
     let width = dgain.len();
@@ -1046,26 +987,6 @@ mod tests {
                     WriteOnly,
                     WriteOnly,
                 ],
-            );
-        }
-        for (terms, narrow) in [(1, false), (3, false), (1, true), (3, true)] {
-            let (settings, device, target) = setup(units);
-            let definition = if narrow {
-                let kernel = ff_gain_narrow::FfGainNarrow::new(
-                    settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, terms,
-                );
-                define_kernel(&kernel).unwrap()
-            } else {
-                let kernel = ff_gain::FfGain::new(
-                    settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, terms,
-                );
-                define_kernel(&kernel).unwrap()
-            };
-            println!("ff_gain units={units} terms={terms} narrow={narrow}");
-            let used = if terms > 1 { ReadOnly } else { Dead };
-            compile(
-                definition,
-                &[ReadOnly, ReadOnly, ReadOnly, used, used, WriteOnly],
             );
         }
         let (settings, device, target) = setup(units);

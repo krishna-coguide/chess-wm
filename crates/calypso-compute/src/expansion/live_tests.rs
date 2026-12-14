@@ -1,6 +1,7 @@
 use super::*;
 use crate::rows::{
-    ff_cast, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
+    GAIN_LANES, ff_cast, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward,
+    ff_norm_gain, ff_skip,
 };
 use crate::test_support::{self, Trial, arg, grid};
 use crate::wide::test_support::ff_wide;
@@ -319,15 +320,13 @@ fn fused_tiles_on_sm120() {
     });
 }
 
-// Producers that scan what they store must match their plain kernels and
-// `ff_scan` of their output.
 // The fused reverse matches ff_norm_backward bit for bit, and dgain matches a
 // binary64 sum of the same products: FP32 and BF16 parts, three terms and one,
 // with a NaN row and an overflowing row, over 1100 rows so lanes take 2 or 3.
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn norm_gain_on_sm120() {
-    use crate::rows::{GAIN_LANES, ff_norm_backward_narrow, ff_norm_gain, ff_norm_gain_narrow};
+    use crate::rows::{ff_norm_backward_narrow, ff_norm_gain_narrow};
     // Per channel, relative to the sum of the products' magnitudes.
     const TOLERANCE: f64 = 1e-5;
     test_support::on_cuda(|client| {
@@ -513,6 +512,8 @@ fn norm_gain_on_sm120() {
     });
 }
 
+// Producers that scan what they store must match their plain kernels and
+// `ff_scan` of their output.
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn producer_scans_on_sm120() {
@@ -1586,11 +1587,11 @@ fn pilot_time(client: Client) {
     let [norm, act, skip, g, dz, gd, rebuilt] =
         [2 * C, 2 * H, 2 * C, 2 * C, 2 * H, 2 * C, 2 * H].map(|n| trial.upload(vec![0x7fc0u16; n]));
     let [inv, dg, indirect, dx, partials] =
-        [2, C, 2 * C, 2 * C, 128 * C].map(|n| trial.upload(vec![f32::NAN; n]));
+        [2, C, 2 * C, 2 * C, GAIN_LANES * C].map(|n| trial.upload(vec![f32::NAN; n]));
     let z = trial.upload(vec![f32::NAN; 2 * H]);
     // The trainer's fused GELU forms: one 128-row tile, H / 32 planes.
     let [bn, ba, fa, bs, bg, bz, fz, b_gain, b_norm, b_add] =
-        [2, 8, 8, 2, 2, 8, 8, C, 2, 2].map(|n| trial.status(n, 1, 0));
+        [2, 8, 8, 2, 2, 8, 8, C, GAIN_LANES, 2].map(|n| trial.status(n, 1, 0));
     trial.wait();
 
     let wide = |trial: &mut Trial,
@@ -1684,30 +1685,10 @@ fn pilot_time(client: Client) {
     );
     let d_up = wide(&mut trial, &dz, &norm, C, H, false, true);
     let dn = wide(&mut trial, &dz, &up, C, H, true, false);
-    ff_gain::launch(
+    // The branch alone with the gain partials: 510 of the cubes have no rows.
+    ff_norm_gain::launch(
         &client,
-        grid(C),
-        units,
-        arg(&x),
-        arg(&inv),
-        arg(&dn),
-        arg(&dn),
-        arg(&dn),
-        arg(&partials),
-        1,
-    );
-    ff_gain_total::launch(
-        &client,
-        grid(C),
-        units,
-        arg(&partials),
-        arg(&dg),
-        arg(&b_gain),
-    );
-    // The branch alone, then the fused residual add and BF16 copy.
-    ff_norm_backward::launch(
-        &client,
-        grid(2),
+        grid(GAIN_LANES),
         units,
         arg(&x),
         arg(&gain),
@@ -1718,11 +1699,20 @@ fn pilot_time(client: Client) {
         arg(&dn),
         arg(&indirect),
         arg(&x),
+        arg(&partials),
         arg(&b_norm),
-        1,
-        false,
-        false,
+        (1, false, false),
+        C / 128,
     );
+    ff_gain_total::launch(
+        &client,
+        grid(C),
+        units,
+        arg(&partials),
+        arg(&dg),
+        arg(&b_gain),
+    );
+    // Then the fused residual add and BF16 copy.
     ff_norm_backward::launch(
         &client,
         grid(2),
