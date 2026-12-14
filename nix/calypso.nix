@@ -86,12 +86,11 @@ rustPlatform.buildRustPackage {
   '';
   installPhase = ''
     runHook preInstall
-    install -Dm644 "$CUBECL_DEBUG_PLIRON"/center_scores_*/nvptx.ptx "$out/share/center_scores.ptx"
-    test -s "$out/share/center_scores.ptx"
-    for dir in "$CUBECL_DEBUG_PLIRON"/ff_* "$CUBECL_DEBUG_PLIRON"/attn_*; do
+    for dir in "$CUBECL_DEBUG_PLIRON"/*; do
       install -Dm644 "$dir/nvptx.ptx" "$out/share/''${dir##*/}.ptx"
       test -s "$out/share/''${dir##*/}.ptx"
     done
+    mv "$out/share"/center_scores_*.ptx "$out/share/center_scores.ptx"
     install -Dm755 "$testbin" "$out/libexec/calypso-compute-tests"
     test -s "$out/libexec/calypso-compute-tests"
     wrapProgram "$out/libexec/calypso-compute-tests" --set CUDA_PATH ${cuda_nvcc}

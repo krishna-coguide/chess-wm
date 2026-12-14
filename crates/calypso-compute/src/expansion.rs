@@ -987,13 +987,15 @@ mod tests {
     }
 
     // Each rectangular Y also covers dX for the opposite projection.
-    const PRODUCTS: [(usize, usize, usize); 7] = [
+    const PRODUCTS: [(usize, usize, usize); 9] = [
         (256, 512, 0),
         (1024, 2048, 0),
         (512, 256, 0),
         (2048, 1024, 0),
         (256, 256, 0),
+        (64, 256, 256),
         (64, 256, 512),
+        (64, 512, 256),
         (64, 2048, 1024),
     ];
 
@@ -1081,7 +1083,7 @@ mod tests {
                 ],
             );
         }
-        for (i, o) in [(256, 512), (2048, 1024)] {
+        for (i, o) in [(256, 256), (256, 512), (512, 256), (2048, 1024)] {
             let (settings, device, target) = setup(32);
             let weights = ff_weights::FfWeights::new(
                 settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,

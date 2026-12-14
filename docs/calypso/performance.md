@@ -470,6 +470,14 @@ passed 27 tests and ignored five. The [attention trial](../../crates/calypso-com
 would check synthetic Pilot board feedback, cross tags, rotations, hidden
 keys and accumulated value gradients, not a full block or XL execution.
 
+The Pilot check now compiles every specialization used by scoring and
+training, including both directions of feedback, all map and policy kernels,
+and each optimizer shape. Match every logged entry to a nonempty PTX file in
+`share/`. Keep the original `center_scores.ptx` name. Recheck the set when a
+launch changes: the earlier sample missed a slice copy that failed LLVM
+verification in both `prepare` and `route`. The [map kernels](../../crates/calypso-compute/src/maps.rs)
+copy fresh scores one key at a time before centering the write.
+
 In the PTX for `center_scores`,
 each thread guards a complete row, sums 64 keys in order, scales by 1/64 and subtracts
 in FP32. Adjacent threads start 256 bytes apart. PTX isn't execution evidence.
