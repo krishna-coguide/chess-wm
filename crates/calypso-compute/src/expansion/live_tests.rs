@@ -3,7 +3,8 @@ use crate::rows::{
     ff_cast, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
 };
 use crate::test_support::{self, Trial, arg, grid};
-use crate::wide::{ff_wide, ff_wide_staged};
+use crate::wide::ff_wide_staged;
+use crate::wide::test_support::ff_wide;
 use cubecl::e2m1;
 use cubecl::features::ScaledMmaConfig;
 use cubecl::std::tensor::TensorHandle;
@@ -452,10 +453,16 @@ fn pilot_time(client: Client) {
         let out = trial.upload(vec![f32::NAN; rows.strict_mul(cols)]);
         let bad = trial.status(cubes, 1, 0);
         trial.wait();
-        ff_wide::launch(
+        // As Dispatch::wide: 64 squares for dW, 128 squares otherwise.
+        let (tiles, size, stages) = if dw {
+            ((rows / 64).strict_mul(cols / 64), 64, 2)
+        } else {
+            (rows.div_ceil(128).strict_mul(cols / 128), 128, 3)
+        };
+        ff_wide_staged::launch(
             &client,
-            grid(cubes),
-            CubeDim::new_1d(32),
+            grid(tiles),
+            CubeDim::new_1d(128),
             arg(left),
             arg(right),
             arg(&out),
@@ -464,6 +471,8 @@ fn pilot_time(client: Client) {
             o,
             dx,
             dw,
+            size,
+            stages,
         );
         out
     };
@@ -839,26 +848,38 @@ fn staged_wide_on_sm120() {
             let rows = if dw { o } else { m };
             let depth = if dw { m } else { width };
             let cols = n;
-            let planes = rows.div_ceil(16) * (cols / 32);
-            let a_at = |r: usize, k: usize| if dw { k * width + r } else { r * width + k };
-            let b_at = |c: usize, k: usize| if !reverse { c * i + k } else { k * i + c };
-            let right_len = if dw { m * i } else { i * o };
+            let planes = rows.div_ceil(16).strict_mul(cols / 32);
+            let a_at = |r: usize, k: usize| {
+                if dw {
+                    k.strict_mul(width).strict_add(r)
+                } else {
+                    r.strict_mul(width).strict_add(k)
+                }
+            };
+            let b_at = |c: usize, k: usize| {
+                if reverse {
+                    k.strict_mul(i).strict_add(c)
+                } else {
+                    c.strict_mul(i).strict_add(k)
+                }
+            };
+            let right_len = if dw { m.strict_mul(i) } else { i.strict_mul(o) };
             for poison in 0..5usize {
                 let mut draw = || {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    0x3e80u16 + u16::try_from(seed >> 24).unwrap() % 0x100
+                    0x3e80u16.strict_add(u16::try_from(seed >> 24).unwrap())
                 };
-                let mut left: Vec<u16> = (0..m * width).map(|_| draw()).collect();
+                let mut left: Vec<u16> = (0..m.strict_mul(width)).map(|_| draw()).collect();
                 let mut right: Vec<u16> = (0..right_len).map(|_| draw()).collect();
                 let mut flagged = vec![false; planes];
                 let row_band = |flagged: &mut Vec<bool>, r: usize| {
                     for x in 0..cols / 32 {
-                        flagged[r / 16 * (cols / 32) + x] = true;
+                        flagged[(r / 16).strict_mul(cols / 32).strict_add(x)] = true;
                     }
                 };
                 match poison {
                     1 => {
-                        left[a_at(0, depth - 1)] = 0x7fc0;
+                        left[a_at(0, depth.strict_sub(1))] = 0x7fc0;
                         row_band(&mut flagged, 0);
                     }
                     2 => {
@@ -866,18 +887,19 @@ fn staged_wide_on_sm120() {
                         for r in 0..rows {
                             left[a_at(r, k)] = 0;
                         }
-                        right[b_at(cols - 1, k)] = 0x7f80;
+                        right[b_at(cols.strict_sub(1), k)] = 0x7f80;
                         for y in 0..rows.div_ceil(16) {
-                            flagged[y * (cols / 32) + (cols - 1) / 32] = true;
+                            flagged[y.strict_mul(cols / 32).strict_add(cols.strict_sub(1) / 32)] =
+                                true;
                         }
                     }
                     3 if depth >= 2 => {
-                        left[a_at(rows - 1, 0)] = 0x7f80;
-                        left[a_at(rows - 1, 1)] = 0xff80;
-                        row_band(&mut flagged, rows - 1);
+                        left[a_at(rows.strict_sub(1), 0)] = 0x7f80;
+                        left[a_at(rows.strict_sub(1), 1)] = 0xff80;
+                        row_band(&mut flagged, rows.strict_sub(1));
                     }
                     4 if depth >= 2 => {
-                        let r = 33.min(rows - 1);
+                        let r = 33.min(rows.strict_sub(1));
                         for k in 0..depth {
                             left[a_at(r, k)] = 0x7f70;
                         }
@@ -888,7 +910,8 @@ fn staged_wide_on_sm120() {
                 let mut trial = Trial::new(client.clone());
                 let l = trial.upload(left);
                 let rt = trial.upload(right);
-                let [y0, y1] = [(); 2].map(|()| trial.upload(vec![f32::NAN; rows * cols]));
+                let [y0, y1] =
+                    [(); 2].map(|()| trial.upload(vec![f32::NAN; rows.strict_mul(cols)]));
                 let [b0, b1] = [(); 2].map(|()| trial.upload(vec![u32::MAX; planes]));
                 trial.wait();
                 ff_wide::launch(
@@ -905,11 +928,11 @@ fn staged_wide_on_sm120() {
                     dw,
                 );
                 let staged = if dw {
-                    assert!(rows % 64 == 0 && cols % 64 == 0);
-                    (grid((rows / 64) * (cols / 64)), 64usize, 2usize)
+                    assert!(rows.is_multiple_of(64) && cols.is_multiple_of(64));
+                    (grid((rows / 64).strict_mul(cols / 64)), 64usize, 2usize)
                 } else {
-                    assert!(cols % 128 == 0, "{cols}");
-                    (grid(rows.div_ceil(128) * (cols / 128)), 128, 3)
+                    assert!(cols.is_multiple_of(128), "{cols}");
+                    (grid(rows.div_ceil(128).strict_mul(cols / 128)), 128, 3)
                 };
                 ff_wide_staged::launch(
                     &client,

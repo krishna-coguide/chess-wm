@@ -29,20 +29,6 @@ fn pair(input: &[u16], row: usize, k: usize, width: usize, #[comptime] turn: boo
     return u32::cast_from(low) | (u32::cast_from(high) << 16);
 }
 
-#[cube(launch, no_contraction)]
-pub(crate) fn ff_wide(
-    left: &[u16],
-    right: &[u16],
-    out: &mut [f32],
-    bad: &mut [u32],
-    #[comptime] i: usize,
-    #[comptime] o: usize,
-    #[comptime] dx: bool,
-    #[comptime] dw: bool,
-) {
-    tile(left, right, out, bad, CUBE_POS, i, o, dx, dw);
-}
-
 // One plane per 16x32 tile. Lane 4h+t owns columns 2t and 2t+1 of each
 // eight-column piece on rows h and h+8. All lanes issue even for M=1.
 // The tile is local to a projection; its status always belongs to the cube.
@@ -421,6 +407,27 @@ pub(crate) fn ff_wide_staged(
     }
 }
 
+// The direct product, one plane per 16x32 tile, is the bit-exact
+// reference for the staged kernel.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    #[cube(launch, no_contraction)]
+    pub(crate) fn ff_wide(
+        left: &[u16],
+        right: &[u16],
+        out: &mut [f32],
+        bad: &mut [u32],
+        #[comptime] i: usize,
+        #[comptime] o: usize,
+        #[comptime] dx: bool,
+        #[comptime] dw: bool,
+    ) {
+        tile(left, right, out, bad, CUBE_POS, i, o, dx, dw);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,53 +518,6 @@ mod tests {
         }
     }
 
-    // Fixed features need only a forward product and a weight gradient.
-    const PRODUCTS: [(usize, usize, bool, bool); 43] = [
-        (64, 256, false, false),
-        (64, 256, false, true),
-        (128, 128, false, false),
-        (128, 128, true, false),
-        (128, 128, false, true),
-        (128, 256, false, false),
-        (128, 256, true, false),
-        (128, 256, false, true),
-        (256, 128, false, false),
-        (256, 128, true, false),
-        (256, 128, false, true),
-        (256, 256, false, false),
-        (256, 256, true, false),
-        (256, 256, false, true),
-        (256, 384, false, false),
-        (256, 384, true, false),
-        (256, 384, false, true),
-        (256, 512, false, false),
-        (256, 512, true, false),
-        (256, 512, false, true),
-        (512, 256, false, false),
-        (512, 256, true, false),
-        (512, 256, false, true),
-        (1024, 256, false, false),
-        (1024, 256, true, false),
-        (1024, 256, false, true),
-        (64, 1024, false, false),
-        (64, 1024, false, true),
-        (256, 1024, false, false),
-        (256, 1024, true, false),
-        (256, 1024, false, true),
-        (1024, 384, false, false),
-        (1024, 384, true, false),
-        (1024, 384, false, true),
-        (1024, 1024, false, false),
-        (1024, 1024, true, false),
-        (1024, 1024, false, true),
-        (1024, 2048, false, false),
-        (1024, 2048, true, false),
-        (1024, 2048, false, true),
-        (2048, 1024, false, false),
-        (2048, 1024, true, false),
-        (2048, 1024, false, true),
-    ];
-
     // The trainer's staged forms: 128 squares forward and dX, 64 squares dW.
     const STAGED: [(usize, usize, bool, bool, usize, usize); 6] = [
         (256, 256, false, false, 128, 3),
@@ -577,21 +537,11 @@ mod tests {
         return define_kernel(&kernel).unwrap();
     }
 
-    fn product(i: usize, o: usize, dx: bool, dw: bool) -> KernelDefinition {
-        let (settings, device, target) = test_support::setup(32);
-        let kernel = ff_wide::FfWide::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, i, o, dx, dw,
-        );
-        return define_kernel(&kernel).unwrap();
-    }
-
     #[test]
     fn expands_wide() {
-        let products =
-            PRODUCTS.map(|(i, o, dx, dw)| (format!("{i} {o} {dx} {dw}"), product(i, o, dx, dw)));
-        let staged = STAGED.map(|case| (format!("{case:?}"), staged(case)));
-        for (id, kernel) in products.into_iter().chain(staged) {
-            let scope = kernel.body;
+        for case in STAGED {
+            let id = format!("{case:?}");
+            let scope = staged(case).body;
             let errors = scope.pop_errors();
             assert!(errors.is_empty(), "{id}: {errors:?}");
             let module = scope.state().module.get_operation();
@@ -614,13 +564,6 @@ mod tests {
     #[test]
     fn lowers_wide_to_sm120() {
         use BufferIOAttr::{ReadOnly, WriteOnly};
-        for (i, o, dx, dw) in PRODUCTS {
-            println!("ff_wide i={i} o={o} dx={dx} dw={dw}");
-            test_support::compile(
-                product(i, o, dx, dw),
-                &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
-            );
-        }
         for case in STAGED {
             println!("ff_wide_staged {case:?}");
             test_support::compile(staged(case), &[ReadOnly, ReadOnly, WriteOnly, WriteOnly]);
