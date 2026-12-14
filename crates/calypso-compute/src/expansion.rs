@@ -1,6 +1,8 @@
+use crate::rows::{TAIL, add, gelu, gelu_backward};
 use cubecl::prelude::barrier::{Barrier, copy_async};
 use cubecl::prelude::*;
 use cubecl::{e2m1x2, e4m3};
+use std::f32::consts::FRAC_1_SQRT_2;
 
 pub(crate) const TILE: usize = 64;
 pub(crate) const PLANE: usize = 32;
@@ -170,6 +172,184 @@ pub(crate) fn ff_tiled(
     #[comptime] n: usize,
     #[comptime] rows_fast: bool,
 ) {
+    tiled(
+        (left, ls),
+        (right, rs),
+        pair,
+        bad,
+        ComptimeOption::new_Some(out),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        comptime!((depth, n, rows_fast, false)),
+    );
+}
+
+// The consumers of the FP32 product run in the epilogue on the values
+// ff_tiled would store, with the arithmetic of ff_cast, ff_skip,
+// ff_gelu_scanned and ff_gelu_backward_scanned. Their failures go to
+// `flags`, laid out as `bad`. Scans leave per-board partials for ff_settle:
+// `maxima` and `failures` hold one section per scan of (n / 16) per board.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_tiled_cast(
+    left: &[u32],
+    ls: &[Vector<u8, Const<4>>],
+    right: &[u32],
+    rs: &[Vector<u8, Const<4>>],
+    pair: &[f32],
+    out: &mut [u16],
+    bad: &mut [u32],
+    flags: &mut [u32],
+    #[comptime] depth: usize,
+    #[comptime] n: usize,
+    #[comptime] rows_fast: bool,
+) {
+    tiled(
+        (left, ls),
+        (right, rs),
+        pair,
+        bad,
+        ComptimeOption::new_None(),
+        ComptimeOption::new_Some((out, flags)),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        comptime!((depth, n, rows_fast, false)),
+    );
+}
+
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_tiled_skip(
+    left: &[u32],
+    ls: &[Vector<u8, Const<4>>],
+    right: &[u32],
+    rs: &[Vector<u8, Const<4>>],
+    pair: &[f32],
+    x: &[u16],
+    out: &mut [u16],
+    bad: &mut [u32],
+    flags: &mut [u32],
+    #[comptime] depth: usize,
+    #[comptime] n: usize,
+    #[comptime] rows_fast: bool,
+) {
+    tiled(
+        (left, ls),
+        (right, rs),
+        pair,
+        bad,
+        ComptimeOption::new_None(),
+        ComptimeOption::new_Some((out, flags)),
+        ComptimeOption::new_Some(x),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        comptime!((depth, n, rows_fast, false)),
+    );
+}
+
+// Z stays in FP32; the plain scan of the activation is section 0.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_tiled_gelu(
+    left: &[u32],
+    ls: &[Vector<u8, Const<4>>],
+    right: &[u32],
+    rs: &[Vector<u8, Const<4>>],
+    pair: &[f32],
+    z: &mut [f32],
+    activation: &mut [u16],
+    bad: &mut [u32],
+    flags: &mut [u32],
+    maxima: &mut [f32],
+    failures: &mut [u32],
+    #[comptime] depth: usize,
+    #[comptime] n: usize,
+    #[comptime] rows_fast: bool,
+) {
+    tiled(
+        (left, ls),
+        (right, rs),
+        pair,
+        bad,
+        ComptimeOption::new_Some(z),
+        ComptimeOption::new_Some((activation, flags)),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_Some((maxima, failures)),
+        comptime!((depth, n, rows_fast, true)),
+    );
+}
+
+// The product is dA. Sections: the rotated activation, then plain and rotated dZ.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_tiled_reverse(
+    left: &[u32],
+    ls: &[Vector<u8, Const<4>>],
+    right: &[u32],
+    rs: &[Vector<u8, Const<4>>],
+    pair: &[f32],
+    z: &[f32],
+    activation: &mut [u16],
+    dz: &mut [u16],
+    bad: &mut [u32],
+    flags: &mut [u32],
+    maxima: &mut [f32],
+    failures: &mut [u32],
+    #[comptime] depth: usize,
+    #[comptime] n: usize,
+    #[comptime] rows_fast: bool,
+) {
+    tiled(
+        (left, ls),
+        (right, rs),
+        pair,
+        bad,
+        ComptimeOption::new_None(),
+        ComptimeOption::new_Some((dz, flags)),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_Some((z, activation)),
+        ComptimeOption::new_Some((maxima, failures)),
+        comptime!((depth, n, rows_fast, false)),
+    );
+}
+
+// One board's scan from the partials of the tiled producers, as ff_scan settles it.
+#[cube(launch)]
+pub(crate) fn ff_settle(
+    maxima: &[f32],
+    failures: &[u32],
+    g: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] section: usize,
+    #[comptime] units: usize,
+) {
+    let i = (section * g.len() + CUBE_POS) * units + ABSOLUTE_POS % units;
+    settle(maxima[i], failures[i], g, bad, CUBE_POS, units);
+}
+
+// BF16 bits as `write_bf16` checks them.
+#[cube]
+fn rounded(value: f32, rejected: bool) -> (u16, bool) {
+    let bits = narrow(value);
+    (bits, rejected || invalid(value) || invalid(widen(bits)))
+}
+
+#[cube]
+fn tiled(
+    a: (&[u32], &[Vector<u8, Const<4>>]),
+    b: (&[u32], &[Vector<u8, Const<4>>]),
+    pair: &[f32],
+    bad: &mut [u32],
+    mut fp32: ComptimeOption<&mut [f32]>,
+    mut bf16: ComptimeOption<(&mut [u16], &mut [u32])>,
+    skip: ComptimeOption<&[u16]>,
+    mut saved: ComptimeOption<(&[f32], &mut [u16])>,
+    mut scans: ComptimeOption<(&mut [f32], &mut [u32])>,
+    #[comptime] shape: (usize, usize, bool, bool),
+) {
+    let (depth, n, rows_fast, activate) = comptime!(shape);
+    let (left, ls) = a;
+    let (right, rs) = b;
     let unit = ABSOLUTE_POS % 256;
     let lane = unit % PLANE;
     let h = lane / 4;
@@ -278,23 +458,142 @@ pub(crate) fn ff_tiled(
             staged[at / 2] = bits;
         }
         sync_plane();
-        #[unroll]
-        for p in 0..8usize {
-            let r = 4 * p + lane / 8;
-            let c = lane % 8;
-            let lines = codes
-                .as_slice()
-                .as_vectorized()
-                .with_vector_size::<Const<4>>();
-            let words = lines[(base + r * 32 + (c ^ (r % 8)) * 4) / 4];
-            let y = top + row + 32 * q + r;
-            let wide = out.as_vectorized_mut().with_vector_size_mut::<Const<4>>();
-            wide[(y * n + column + 4 * c) / 4] = Vector::<f32, Const<4>>::reinterpret(words);
+        #[comptime]
+        match &mut fp32 {
+            ComptimeOption::Some(out) =>
+            {
+                #[unroll]
+                for p in 0..8usize {
+                    let r = 4 * p + lane / 8;
+                    let c = lane % 8;
+                    let lines = codes
+                        .as_slice()
+                        .as_vectorized()
+                        .with_vector_size::<Const<4>>();
+                    let words = lines[(base + r * 32 + (c ^ (r % 8)) * 4) / 4];
+                    let y = top + row + 32 * q + r;
+                    let wide = out.as_vectorized_mut().with_vector_size_mut::<Const<4>>();
+                    wide[(y * n + column + 4 * c) / 4] =
+                        Vector::<f32, Const<4>>::reinterpret(words);
+                }
+            }
+            ComptimeOption::None => {}
+        }
+        let slot = plane + q / 2 * (n / TILE) * 4 + q % 2 * 2;
+        // Consumers take one column per lane, so each lane holds whole
+        // 16-row scan groups of its board.
+        #[comptime]
+        match &mut bf16 {
+            ComptimeOption::Some((out, flags)) => {
+                let mut consumed = 0u32;
+                let mut peaks = Array::<f32>::new(3usize);
+                let mut fails = Array::<u32>::new(3usize);
+                #[unroll]
+                for s in 0..3usize {
+                    peaks[s] = 0.0;
+                    fails[s] = 0u32;
+                }
+                #[unroll]
+                for half in 0..2usize {
+                    let mut values = Array::<f32>::new(GROUP);
+                    let mut forward = Array::<f32>::new(GROUP);
+                    #[unroll]
+                    for j in 0..GROUP {
+                        let r = half * GROUP + j;
+                        let v = f32::from_bits(
+                            codes[base + r * 32 + ((lane / 4) ^ (r % 8)) * 4 + lane % 4],
+                        );
+                        let i = (top + row + 32 * q + r) * n + column + lane;
+                        // The value stored in `out`, as `keep` stores it.
+                        let mut stored = v;
+                        let mut rejected = false;
+                        let mut also = false;
+                        #[comptime]
+                        match &mut saved {
+                            ComptimeOption::Some((z, rebuilt)) => {
+                                let x = z[i];
+                                let t = x.clamp(-TAIL, TAIL);
+                                let e = Erf::erf(t * FRAC_1_SQRT_2);
+                                let b = ((-0.5f32 * t) * t).exp();
+                                let (bits, failed) = rounded(gelu(x, e), invalid(x));
+                                rebuilt[i] = select(failed, 0u16, bits);
+                                forward[j] = select(failed, 0.0, widen(bits));
+                                stored = gelu_backward(x, v, e, b);
+                                rejected = invalid(x) || invalid(v);
+                                also = failed;
+                            }
+                            ComptimeOption::None => {
+                                if comptime!(activate) {
+                                    let t = v.clamp(-TAIL, TAIL);
+                                    let e = Erf::erf(t * FRAC_1_SQRT_2);
+                                    stored = gelu(v, e);
+                                    rejected = invalid(v);
+                                } else {
+                                    #[comptime]
+                                    match skip {
+                                        ComptimeOption::Some(x) => {
+                                            stored = add(widen(x[i]), v);
+                                        }
+                                        ComptimeOption::None => {}
+                                    }
+                                }
+                            }
+                        }
+                        let (bits, failed) = rounded(stored, rejected);
+                        out[i] = select(failed, 0u16, bits);
+                        values[j] = select(failed, 0.0, widen(bits));
+                        consumed += select(failed || also, 1u32, 0u32);
+                    }
+                    #[comptime]
+                    match &mut scans {
+                        ComptimeOption::Some(_) => {
+                            if comptime!(activate) {
+                                let (top, failed) = screen(values.as_mut_slice(), false);
+                                peaks[0] = peaks[0].max(top);
+                                fails[0] += failed;
+                            } else {
+                                let (top, failed) = screen(forward.as_mut_slice(), true);
+                                peaks[0] = peaks[0].max(top);
+                                fails[0] += failed;
+                                let (top, failed) = screen(values.as_mut_slice(), false);
+                                peaks[1] = peaks[1].max(top);
+                                fails[1] += failed;
+                                let (top, failed) = screen(values.as_mut_slice(), true);
+                                peaks[2] = peaks[2].max(top);
+                                fails[2] += failed;
+                            }
+                        }
+                        ComptimeOption::None => {}
+                    }
+                }
+                let total = plane_sum(consumed);
+                if lane == 0 {
+                    flags[slot] = total;
+                }
+                #[comptime]
+                match &mut scans {
+                    ComptimeOption::Some((maxima, failures)) => {
+                        let sections = comptime!(if activate { 1usize } else { 3usize });
+                        let partial = (board + q / 2) * (n / GROUP) + column / PLANE * 2 + q % 2;
+                        #[unroll]
+                        for s in 0..sections {
+                            let top = plane_max(peaks[s]);
+                            let failed = plane_sum(fails[s]);
+                            if lane == 0 {
+                                maxima[s * boards * (n / GROUP) + partial] = top;
+                                failures[s * boards * (n / GROUP) + partial] = failed;
+                            }
+                        }
+                    }
+                    ComptimeOption::None => {}
+                }
+            }
+            ComptimeOption::None => {}
         }
         sync_plane();
         let total = plane_sum(failures);
         if lane == 0 {
-            bad[plane + q / 2 * (n / TILE) * 4 + q % 2 * 2] = total;
+            bad[slot] = total;
         }
     }
 }

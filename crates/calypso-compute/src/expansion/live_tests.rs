@@ -119,6 +119,289 @@ fn tiles_on_sm120() {
     });
 }
 
+// Each fused epilogue against ff_tiled and the kernels it replaces: outputs,
+// product statuses and scans bit for bit, consumer failures in total.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn fused_tiles_on_sm120() {
+    use crate::rows::{
+        ff_cast, ff_gelu, ff_gelu_backward, ff_gelu_backward_scanned, ff_gelu_scanned, ff_skip,
+    };
+    test_support::on_cuda(|client| {
+        assert!(client.properties().hardware.max_shared_memory_size >= TILED_SHARED);
+        let words = |count: usize, stream: u64| -> Vec<u32> {
+            (0..count)
+                .map(|index| {
+                    let mut words = [u64::try_from(index).unwrap(), stream, 0, 0];
+                    philox(&mut words, 55, 66);
+                    u32::try_from(words[0]).unwrap()
+                })
+                .collect()
+        };
+        let boards = 8usize;
+        let m = boards.strict_mul(TILE);
+        // One board overflows the product; the factors scale the rest near unit size.
+        let mut factors: Vec<f32> = (0..2 * boards).map(|i| [0.01, 0.02][i % 2]).collect();
+        factors[10] = 2.0f32.powi(100);
+        factors[11] = 2.0f32.powi(100);
+        let units = CubeDim::new_1d(u32::try_from(UNITS).unwrap());
+        let reduce = CubeDim::new_1d(u32::try_from(REDUCE).unwrap());
+        for (mode, depth, n, rows_fast) in [
+            ("cast", 1024, 1024, false),
+            ("skip", 2048, 1024, false),
+            ("gelu", 1024, 2048, true),
+            ("reverse", 1024, 2048, true),
+        ] {
+            let mut trial = Trial::new(client.clone());
+            let left = [
+                trial.upload(words(m * depth / 8, 1)),
+                trial.upload(
+                    words(m * depth / GROUP, 2)
+                        .into_iter()
+                        .map(|w| u8::try_from(0x30 + w % 24).unwrap())
+                        .collect::<Vec<u8>>(),
+                ),
+            ];
+            let right = [
+                trial.upload(words(n * depth / 8, 3)),
+                trial.upload(
+                    words(n * depth / GROUP, 4)
+                        .into_iter()
+                        .map(|w| u8::try_from(0x30 + w % 24).unwrap())
+                        .collect::<Vec<u8>>(),
+                ),
+            ];
+            let pair = trial.upload(factors.clone());
+            let cells = m.strict_mul(n);
+            // A NaN and an infinity in a BF16 skip input and in a saved Z.
+            let mut x: Vec<u16> = random(cells, 7)
+                .iter()
+                .map(|v| u16::try_from(v.to_bits() >> 16).unwrap())
+                .collect();
+            x[3 * n + 17] = 0x7fc0;
+            x[300 * n + 1000] = 0x7f80;
+            let mut z: Vec<f32> = random(cells, 8).iter().map(|v| v * 3.0).collect();
+            z[5 * n + 7] = f32::NAN;
+            z[260 * n + 99] = f32::INFINITY;
+            let x = trial.upload(x);
+            let z = trial.upload(z);
+            let [y, z_fused] = [(); 2].map(|()| trial.upload(vec![f32::NAN; cells]));
+            let [o0, o1, r0, r1, e0, e1] = [(); 6].map(|()| trial.upload(vec![0x7fc0u16; cells]));
+            let [bad0, bad1, flags] = [(); 3].map(|()| trial.upload(vec![u32::MAX; cells / 1024]));
+            let each = trial.upload(vec![u32::MAX; cells / UNITS]);
+            let per_board = trial.upload(vec![u32::MAX; boards]);
+            let sections = if mode == "gelu" { 1 } else { 3 };
+            let parts = sections * boards * (n / GROUP);
+            let maxima = trial.upload(vec![f32::NAN; parts]);
+            let failures = trial.upload(vec![u32::MAX; parts]);
+            let scans = [(); 6].map(|()| {
+                (
+                    trial.upload(vec![f32::NAN; boards]),
+                    trial.upload(vec![u32::MAX; boards]),
+                )
+            });
+            trial.wait();
+            let tiles = grid(cells / 32_768);
+            let threads = CubeDim::new_1d(256);
+            let operands = || {
+                [
+                    arg(&left[0]),
+                    arg(&left[1]),
+                    arg(&right[0]),
+                    arg(&right[1]),
+                    arg(&pair),
+                ]
+            };
+            let [a, b, c, d, e] = operands();
+            ff_tiled::launch(
+                &client,
+                tiles.clone(),
+                threads,
+                a,
+                b,
+                c,
+                d,
+                e,
+                arg(&y),
+                arg(&bad0),
+                depth,
+                n,
+                rows_fast,
+            );
+            let [a, b, c, d, e] = operands();
+            let rows = grid(cells / UNITS);
+            match mode {
+                "cast" => {
+                    ff_cast::launch(&client, rows, units, arg(&y), arg(&o0), arg(&each));
+                    ff_tiled_cast::launch(
+                        &client,
+                        tiles,
+                        threads,
+                        a,
+                        b,
+                        c,
+                        d,
+                        e,
+                        arg(&o1),
+                        arg(&bad1),
+                        arg(&flags),
+                        depth,
+                        n,
+                        rows_fast,
+                    );
+                }
+                "skip" => {
+                    ff_skip::launch(&client, rows, units, arg(&x), arg(&y), arg(&o0), arg(&each));
+                    ff_tiled_skip::launch(
+                        &client,
+                        tiles,
+                        threads,
+                        a,
+                        b,
+                        c,
+                        d,
+                        e,
+                        arg(&x),
+                        arg(&o1),
+                        arg(&bad1),
+                        arg(&flags),
+                        depth,
+                        n,
+                        rows_fast,
+                    );
+                }
+                "gelu" => {
+                    ff_gelu::launch(&client, rows, units, arg(&y), arg(&e0), arg(&each));
+                    ff_gelu_scanned::launch(
+                        &client,
+                        grid(boards),
+                        reduce,
+                        arg(&y),
+                        arg(&o0),
+                        arg(&per_board),
+                        arg(&scans[0].0),
+                        arg(&scans[0].1),
+                    );
+                    ff_tiled_gelu::launch(
+                        &client,
+                        tiles,
+                        threads,
+                        a,
+                        b,
+                        c,
+                        d,
+                        e,
+                        arg(&z_fused),
+                        arg(&o1),
+                        arg(&bad1),
+                        arg(&flags),
+                        arg(&maxima),
+                        arg(&failures),
+                        depth,
+                        n,
+                        rows_fast,
+                    );
+                }
+                _ => {
+                    ff_gelu_backward::launch(
+                        &client,
+                        rows,
+                        units,
+                        arg(&z),
+                        arg(&y),
+                        arg(&e0),
+                        arg(&e1),
+                        arg(&each),
+                    );
+                    ff_gelu_backward_scanned::launch(
+                        &client,
+                        grid(boards),
+                        reduce,
+                        arg(&z),
+                        arg(&y),
+                        arg(&r0),
+                        arg(&o0),
+                        arg(&per_board),
+                        arg(&scans[0].0),
+                        arg(&scans[0].1),
+                        arg(&scans[1].0),
+                        arg(&scans[1].1),
+                        arg(&scans[2].0),
+                        arg(&scans[2].1),
+                    );
+                    ff_tiled_reverse::launch(
+                        &client,
+                        tiles,
+                        threads,
+                        a,
+                        b,
+                        c,
+                        d,
+                        e,
+                        arg(&z),
+                        arg(&r1),
+                        arg(&o1),
+                        arg(&bad1),
+                        arg(&flags),
+                        arg(&maxima),
+                        arg(&failures),
+                        depth,
+                        n,
+                        rows_fast,
+                    );
+                }
+            }
+            for s in 0..sections {
+                ff_settle::launch(
+                    &client,
+                    grid(boards),
+                    CubeDim::new_1d(u32::try_from(n / GROUP).unwrap()),
+                    arg(&maxima),
+                    arg(&failures),
+                    arg(&scans[3 + s].0),
+                    arg(&scans[3 + s].1),
+                    s,
+                    n / GROUP,
+                );
+            }
+            trial.wait();
+            assert_eq!(trial.read::<u16>(&o1), trial.read::<u16>(&o0), "{mode}");
+            let status = trial.read::<u32>(&bad0);
+            assert!(status.iter().any(|&count| count > 0) && !status.contains(&u32::MAX));
+            assert_eq!(trial.read::<u32>(&bad1), status, "{mode}");
+            let total = |t: &TensorHandle| trial.read::<u32>(t).iter().sum::<u32>();
+            let consumed = total(&flags);
+            assert_eq!(consumed, total(&each), "{mode}");
+            assert_eq!(consumed > 0, mode == "skip" || mode == "reverse", "{mode}");
+            if mode == "gelu" {
+                let z = trial.read::<f32>(&z_fused);
+                check_exact("fused z", &z, &trial.read::<f32>(&y));
+            }
+            if mode == "reverse" {
+                assert_eq!(trial.read::<u16>(&r1), trial.read::<u16>(&r0), "activation");
+            }
+            for s in 0..sections {
+                let bits = |t: &TensorHandle| {
+                    trial
+                        .read::<f32>(t)
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(bits(&scans[3 + s].0), bits(&scans[s].0), "{mode} scan {s}");
+                assert_eq!(
+                    trial.read::<u32>(&scans[3 + s].1),
+                    trial.read::<u32>(&scans[s].1),
+                    "{mode} scan failures {s}"
+                );
+            }
+            println!(
+                "{mode} K={depth} N={n}: fused epilogue matches, {consumed} consumer failures"
+            );
+        }
+    });
+}
+
 // Producers that scan what they store must match `ff_scan` of their output.
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]

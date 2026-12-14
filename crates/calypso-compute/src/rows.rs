@@ -6,7 +6,7 @@ use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
 // Bound only the transcendental arguments to avoid overflowing the squares.
 // At 16 even 16 times the normal density is below half an FP32 subnormal.
-const TAIL: f32 = 16.0;
+pub(crate) const TAIL: f32 = 16.0;
 const DENSITY: f32 = 0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2;
 
 #[cube]
@@ -16,12 +16,12 @@ fn probability(e: f32) -> f32 {
 }
 
 #[cube]
-fn gelu(z: f32, e: f32) -> f32 {
+pub(crate) fn gelu(z: f32, e: f32) -> f32 {
     return z * probability(e);
 }
 
 #[cube]
-fn gelu_backward(z: f32, g: f32, e: f32, b: f32) -> f32 {
+pub(crate) fn gelu_backward(z: f32, g: f32, e: f32, b: f32) -> f32 {
     return g * (probability(e) + z * (b * DENSITY));
 }
 
@@ -256,7 +256,7 @@ pub(crate) fn ff_gain_total(partials: &[f32], dgain: &mut [f32], bad: &mut [u32]
 }
 
 #[cube]
-fn add(left: f32, right: f32) -> f32 {
+pub(crate) fn add(left: f32, right: f32) -> f32 {
     return left + right;
 }
 

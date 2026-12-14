@@ -1,11 +1,12 @@
 use super::BATCH_ROOTS;
 use super::model::Size;
 use crate::expansion::{
-    REDUCE, SPLITS, TILED_SHARED, UNITS, ff_factors, ff_gradients, ff_inputs, ff_merge, ff_product,
-    ff_scan, ff_tiled, ff_totals, ff_weights,
+    GROUP, REDUCE, SPLITS, TILED_SHARED, UNITS, ff_factors, ff_gradients, ff_inputs, ff_merge,
+    ff_product, ff_scan, ff_settle, ff_tiled, ff_tiled_cast, ff_tiled_gelu, ff_tiled_reverse,
+    ff_tiled_skip, ff_totals, ff_weights,
 };
 use crate::rows::{
-    ff_add, ff_cast_scanned, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward,
+    ff_add, ff_cast, ff_cast_scanned, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward,
     ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm, ff_norm_backward, ff_skip,
 };
 use crate::wide::ff_wide;
@@ -375,10 +376,41 @@ struct Pack {
 // Per-board outer scales and failures, as `ff_scan` writes them.
 pub(crate) type Scan = (TensorHandle, TensorHandle);
 
+// What becomes of a product's FP32 values. Tiled products run it in their
+// epilogue, the others as the separate kernel on the FP32 product.
+// A product of `shared_backward`: W, G, dW, any producer scans of G, and
+// what becomes of dX.
+pub(crate) type Backward<'a> = (
+    &'a Projection,
+    &'a TensorHandle,
+    &'a TensorHandle,
+    Option<&'a [Scan; 2]>,
+    Then<'a>,
+);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Then<'a> {
+    Keep,
+    // The BF16 copy.
+    Cast(&'a TensorHandle),
+    // BF16 X plus the product, in BF16.
+    Skip(&'a TensorHandle, &'a TensorHandle),
+    // The BF16 activation and the plain scan of its pack. Z stays in FP32.
+    Gelu(&'a TensorHandle, &'a Scan),
+    // From dA and the saved Z: the rebuilt activation and dZ, with the
+    // rotated scan of the activation and both scans of dZ.
+    Reverse(
+        &'a TensorHandle,
+        &'a TensorHandle,
+        &'a TensorHandle,
+        &'a [Scan; 3],
+    ),
+}
+
 // Keep both orientations of each eligible matrix until the next update.
 pub(crate) struct Projection {
     i: usize,
-    o: usize,
+    pub(super) o: usize,
     pub(super) weight: TensorHandle,
     native: Option<(u32, TensorHandle, [Pack; 2])>,
 }
@@ -609,6 +641,7 @@ impl Dispatch {
         depth: usize,
         n: usize,
         rows: usize,
+        then: Then,
     ) -> io::Result<()> {
         let boards = left_scale.shape()[0];
         let pair = self.empty::<f32>(boards.strict_mul(2))?;
@@ -631,21 +664,131 @@ impl Dispatch {
             && boards.is_multiple_of(4)
             && shared >= TILED_SHARED
         {
-            ff_tiled::launch(
-                &self.client,
-                grid(len / 32_768)?,
-                CubeDim::new_1d(256),
-                arg(&left.codes),
-                arg(&left.scales),
-                arg(&right.codes),
-                arg(&right.scales),
-                arg(&pair),
-                arg(out),
-                arg(&invalid),
-                depth,
-                n,
-                depth < 2048,
-            );
+            let tiles = grid(len / 32_768)?;
+            let units = CubeDim::new_1d(256);
+            let [a, sa, b, sb, pair] = [
+                &left.codes,
+                &left.scales,
+                &right.codes,
+                &right.scales,
+                &pair,
+            ]
+            .map(arg);
+            let fast = depth < 2048;
+            if let Then::Keep = then {
+                ff_tiled::launch(
+                    &self.client,
+                    tiles,
+                    units,
+                    a,
+                    sa,
+                    b,
+                    sb,
+                    pair,
+                    arg(out),
+                    arg(&invalid),
+                    depth,
+                    n,
+                    fast,
+                );
+                return Ok(());
+            }
+            let flags = self.bad(len / 1024)?;
+            let scans = match then {
+                Then::Gelu(_, scan) => std::slice::from_ref(scan),
+                Then::Reverse(.., scans) => scans.as_slice(),
+                _ => &[],
+            };
+            let parts = (scans.len() * boards * (n / GROUP)).max(1);
+            let (maxima, failures) = (self.empty::<f32>(parts)?, self.empty::<u32>(parts)?);
+            match then {
+                Then::Keep => unreachable!(),
+                Then::Cast(bf16) => ff_tiled_cast::launch(
+                    &self.client,
+                    tiles,
+                    units,
+                    a,
+                    sa,
+                    b,
+                    sb,
+                    pair,
+                    arg(bf16),
+                    arg(&invalid),
+                    arg(&flags),
+                    depth,
+                    n,
+                    fast,
+                ),
+                Then::Skip(x, bf16) => ff_tiled_skip::launch(
+                    &self.client,
+                    tiles,
+                    units,
+                    a,
+                    sa,
+                    b,
+                    sb,
+                    pair,
+                    arg(x),
+                    arg(bf16),
+                    arg(&invalid),
+                    arg(&flags),
+                    depth,
+                    n,
+                    fast,
+                ),
+                Then::Gelu(activation, _) => ff_tiled_gelu::launch(
+                    &self.client,
+                    tiles,
+                    units,
+                    a,
+                    sa,
+                    b,
+                    sb,
+                    pair,
+                    arg(out),
+                    arg(activation),
+                    arg(&invalid),
+                    arg(&flags),
+                    arg(&maxima),
+                    arg(&failures),
+                    depth,
+                    n,
+                    fast,
+                ),
+                Then::Reverse(z, activation, dz, _) => ff_tiled_reverse::launch(
+                    &self.client,
+                    tiles,
+                    units,
+                    a,
+                    sa,
+                    b,
+                    sb,
+                    pair,
+                    arg(z),
+                    arg(activation),
+                    arg(dz),
+                    arg(&invalid),
+                    arg(&flags),
+                    arg(&maxima),
+                    arg(&failures),
+                    depth,
+                    n,
+                    fast,
+                ),
+            }
+            for (section, (outer, bad)) in scans.iter().enumerate() {
+                ff_settle::launch(
+                    &self.client,
+                    grid(boards)?,
+                    CubeDim::new_1d(threads(n / GROUP)),
+                    arg(&maxima),
+                    arg(&failures),
+                    arg(outer),
+                    arg(bad),
+                    section,
+                    n / GROUP,
+                );
+            }
             return Ok(());
         }
         ff_product::launch(
@@ -663,6 +806,63 @@ impl Dispatch {
             n,
             rows,
         );
+        return self.then(out, then);
+    }
+
+    // The separate kernel for what becomes of an FP32 product.
+    pub(super) fn then(&mut self, y: &TensorHandle, then: Then) -> io::Result<()> {
+        let n = y.shape()[0];
+        if !n.is_multiple_of(UNITS) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let (rows, units) = (grid(n / UNITS)?, CubeDim::new_1d(threads(UNITS)));
+        match then {
+            Then::Keep => {}
+            Then::Cast(out) => {
+                let bad = self.bad(n / UNITS)?;
+                let y = input::<f32>(y, n)?;
+                ff_cast::launch(&self.client, rows, units, y, arg(out), arg(&bad));
+            }
+            Then::Skip(x, out) => {
+                let bad = self.bad(n / UNITS)?;
+                let (x, y) = (input::<u16>(x, n)?, input::<f32>(y, n)?);
+                ff_skip::launch(&self.client, rows, units, x, y, arg(out), arg(&bad));
+            }
+            Then::Gelu(activation, (outer, failures)) => {
+                let boards = outer.shape()[0];
+                let bad = self.bad(boards)?;
+                ff_gelu_scanned::launch(
+                    &self.client,
+                    grid(boards)?,
+                    CubeDim::new_1d(threads(REDUCE)),
+                    arg(y),
+                    arg(activation),
+                    arg(&bad),
+                    arg(outer),
+                    arg(failures),
+                );
+            }
+            Then::Reverse(z, activation, dz, [active, plain, rotated]) => {
+                let boards = active.0.shape()[0];
+                let bad = self.bad(boards)?;
+                ff_gelu_backward_scanned::launch(
+                    &self.client,
+                    grid(boards)?,
+                    CubeDim::new_1d(threads(REDUCE)),
+                    input::<f32>(z, n)?,
+                    input::<f32>(y, n)?,
+                    arg(activation),
+                    arg(dz),
+                    arg(&bad),
+                    arg(&active.0),
+                    arg(&active.1),
+                    arg(&plain.0),
+                    arg(&plain.1),
+                    arg(&rotated.0),
+                    arg(&rotated.1),
+                );
+            }
+        }
         return Ok(());
     }
 
@@ -700,7 +900,7 @@ impl Dispatch {
         w: &Projection,
         rows: usize,
     ) -> io::Result<TensorHandle> {
-        let mut out = self.project_shared(x, &[w], rows, None)?;
+        let mut out = self.project_shared(x, &[(w, Then::Keep)], rows, None)?;
         let only = out.pop().ok_or(ErrorKind::InvalidData)?;
         return Ok(only);
     }
@@ -709,13 +909,13 @@ impl Dispatch {
     pub(crate) fn project_shared(
         &mut self,
         x: &TensorHandle,
-        products: &[&Projection],
+        products: &[(&Projection, Then)],
         rows: usize,
         mut scan: Option<Scan>,
     ) -> io::Result<Vec<TensorHandle>> {
         let mut packed = None;
         let mut result = Vec::new();
-        for &w in products {
+        for &(w, then) in products {
             w.check(x, rows)?;
             let out = self.empty::<f32>(rows.strict_mul(w.o))?;
             if let Some((_, scale, [weight, _])) = &w.native {
@@ -723,9 +923,10 @@ impl Dispatch {
                     packed = Some(self.pack_rows(x, rows / 64, false, None, scan.take())?);
                 }
                 let (outer, pack) = packed.as_ref().expect("X is packed");
-                self.product(pack, outer, weight, scale, &out, w.i, w.o, 0)?;
+                self.product(pack, outer, weight, scale, &out, w.i, w.o, 0, then)?;
             } else {
                 self.wide(w, x, &w.weight, &out, false, false)?;
+                self.then(&out, then)?;
             }
             result.push(out);
         }
@@ -741,7 +942,7 @@ impl Dispatch {
         step: u32,
         visit: usize,
     ) -> io::Result<TensorHandle> {
-        let mut dx = self.shared_backward(x, &[(w, g, dw, None)], step, visit)?;
+        let mut dx = self.shared_backward(x, &[(w, g, dw, None, Then::Keep)], step, visit)?;
         let only = dx.pop().ok_or(ErrorKind::InvalidData)?;
         return Ok(only);
     }
@@ -751,23 +952,18 @@ impl Dispatch {
     pub(crate) fn shared_backward(
         &mut self,
         x: &TensorHandle,
-        products: &[(
-            &Projection,
-            &TensorHandle,
-            &TensorHandle,
-            Option<&[Scan; 2]>,
-        )],
+        products: &[Backward],
         step: u32,
         visit: usize,
     ) -> io::Result<Vec<TensorHandle>> {
         let mut rotated = None;
         let mut result = Vec::new();
-        for &(w, g, dw, scans) in products {
+        for &(w, g, dw, scans, then) in products {
             let rows = x.shape()[0] / w.i;
             w.check(x, rows)?;
             let draw = self.draw(w, g, dw, rows, step, visit)?;
             let [plain, turned] = scans.cloned().map_or([None, None], |s| s.map(Some));
-            result.push(self.input_backward(w, g, rows, draw.as_ref(), plain)?);
+            result.push(self.input_backward(w, g, rows, draw.as_ref(), plain, then)?);
             let rotation = (&mut rotated, turned, None);
             self.weight_backward(x, w, g, dw, draw.as_ref(), rotation)?;
         }
@@ -793,7 +989,7 @@ impl Dispatch {
         if w.native.is_none() {
             let g = self.cast(incoming)?;
             let draw = self.draw(w, &g, dw, rows, step, visit)?;
-            let da = self.input_backward(w, &g, rows, draw.as_ref(), None)?;
+            let da = self.input_backward(w, &g, rows, draw.as_ref(), None, Then::Keep)?;
             let bad = self.bad(n / UNITS)?;
             ff_gelu_backward::launch(
                 &self.client,
@@ -813,30 +1009,16 @@ impl Dispatch {
         let boards = rows / 64;
         let (g, [plain, turned]) = self.cast_scanned(incoming, boards)?;
         let draw = self.draw(w, &g, dw, rows, step, visit)?;
-        let da = self.input_backward(w, &g, rows, draw.as_ref(), Some(plain))?;
-        let bad = self.bad(boards)?;
-        let active = self.board_scan(boards)?;
-        let scans = [self.board_scan(boards)?, self.board_scan(boards)?];
-        ff_gelu_backward_scanned::launch(
-            &self.client,
-            grid(boards)?,
-            CubeDim::new_1d(threads(REDUCE)),
-            input::<f32>(z, n)?,
-            input::<f32>(&da, n)?,
-            arg(&activation),
-            arg(&dz),
-            arg(&bad),
-            arg(&active.0),
-            arg(&active.1),
-            arg(&scans[0].0),
-            arg(&scans[0].1),
-            arg(&scans[1].0),
-            arg(&scans[1].1),
-        );
+        let scans = [(); 3].map(|()| self.board_scan(boards));
+        let [active, plain_dz, rotated_dz] = scans;
+        let scans = [active?, plain_dz?, rotated_dz?];
+        let then = Then::Reverse(z, &activation, &dz, &scans);
+        self.input_backward(w, &g, rows, draw.as_ref(), Some(plain), then)?;
         w.check(&activation, rows)?;
+        let [active, plain_dz, rotated_dz] = scans;
         let rotation = (&mut None, Some(turned), Some(active));
         self.weight_backward(&activation, w, &g, dw, draw.as_ref(), rotation)?;
-        return Ok((dz, Some(scans)));
+        return Ok((dz, Some([plain_dz, rotated_dz])));
     }
 
     // Natively both products of G use the same draws.
@@ -865,13 +1047,15 @@ impl Dispatch {
         rows: usize,
         draw: Option<&TensorHandle>,
         scan: Option<Scan>,
+        then: Then,
     ) -> io::Result<TensorHandle> {
         let dx = self.empty::<f32>(rows.strict_mul(w.i))?;
         if let (Some((_, scale, [_, transpose])), Some(draw)) = (&w.native, draw) {
             let (sg, pg) = self.pack_rows(g, rows / 64, false, Some(draw), scan)?;
-            self.product(&pg, &sg, transpose, scale, &dx, w.o, w.i, 0)?;
+            self.product(&pg, &sg, transpose, scale, &dx, w.o, w.i, 0, then)?;
         } else {
             self.wide(w, g, &w.weight, &dx, true, false)?;
+            self.then(&dx, then)?;
         }
         return Ok(dx);
     }
@@ -907,7 +1091,7 @@ impl Dispatch {
         }
         let (sx, px) = rotated.as_ref().expect("X is packed");
         let parts = self.empty::<f32>(len.strict_mul(boards.min(SPLITS)))?;
-        self.product(&pg, &sg, px, sx, &parts, 64, i, o)?;
+        self.product(&pg, &sg, px, sx, &parts, 64, i, o, Then::Keep)?;
         let bad = self.bad(len / 32)?;
         ff_merge::launch(
             &self.client,
@@ -953,21 +1137,8 @@ impl Dispatch {
         x: &TensorHandle,
         update: &TensorHandle,
     ) -> io::Result<TensorHandle> {
-        let n = x.shape()[0];
-        if !n.is_multiple_of(UNITS) {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let out = self.empty::<u16>(n)?;
-        let bad = self.bad(n / UNITS)?;
-        ff_skip::launch(
-            &self.client,
-            grid(n / UNITS)?,
-            CubeDim::new_1d(threads(UNITS)),
-            input::<u16>(x, n)?,
-            input::<f32>(update, n)?,
-            arg(&out),
-            arg(&bad),
-        );
+        let out = self.empty::<u16>(x.shape()[0])?;
+        self.then(update, Then::Skip(x, &out))?;
         return Ok(out);
     }
 
@@ -994,29 +1165,6 @@ impl Dispatch {
             arg(&scans[1].1),
         );
         return Ok((out, scans));
-    }
-
-    // The forward activations of whole boards with the plain scan of their pack.
-    fn gelu_scanned(
-        &mut self,
-        z: &TensorHandle,
-        boards: usize,
-    ) -> io::Result<(TensorHandle, Scan)> {
-        let n = z.shape()[0];
-        let activation = self.empty::<u16>(n)?;
-        let bad = self.bad(boards)?;
-        let scan = self.board_scan(boards)?;
-        ff_gelu_scanned::launch(
-            &self.client,
-            grid(boards)?,
-            CubeDim::new_1d(threads(REDUCE)),
-            arg(z),
-            arg(&activation),
-            arg(&bad),
-            arg(&scan.0),
-            arg(&scan.1),
-        );
-        return Ok((activation, scan));
     }
 
     pub(crate) fn gelu(&mut self, z: &TensorHandle) -> io::Result<TensorHandle> {
@@ -1172,16 +1320,20 @@ impl Dispatch {
             return Err(ErrorKind::InvalidInput.into());
         }
         let (normalized, inv) = self.norm(x, gain, rows)?;
-        let z = self.project(&normalized, up, rows)?;
-        let (activation, scan) = if down.native.is_some() {
-            let (activation, scan) = self.gelu_scanned(&z, rows / 64)?;
-            (activation, Some(scan))
+        let (z, activation, scan) = if down.native.is_some() {
+            let activation = self.empty::<u16>(rows.strict_mul(up.o))?;
+            let scan = self.board_scan(rows / 64)?;
+            let gelu = [(up, Then::Gelu(&activation, &scan))];
+            let mut z = self.project_shared(&normalized, &gelu, rows, None)?;
+            let z = z.pop().ok_or(ErrorKind::InvalidData)?;
+            (z, activation, Some(scan))
         } else {
-            (self.gelu(&z)?, None)
+            let z = self.project(&normalized, up, rows)?;
+            let activation = self.gelu(&z)?;
+            (z, activation, None)
         };
-        let mut update = self.project_shared(&activation, &[down], rows, scan)?;
-        let update = update.pop().ok_or(ErrorKind::InvalidData)?;
-        let out = self.skip(x, &update)?;
+        let out = self.empty::<u16>(x.shape()[0])?;
+        self.project_shared(&activation, &[(down, Then::Skip(x, &out))], rows, scan)?;
         self.sync_writes()?;
         return Ok((out, inv, z));
     }
