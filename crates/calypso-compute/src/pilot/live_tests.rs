@@ -136,17 +136,19 @@ fn check_bank(d: &mut Dispatch) {
     let shift = d.zeros(16 * 225).unwrap();
     let a = d.zeros(n).unwrap();
     let e = d.upload(e).unwrap();
-    let next = d
-        .normalize(&compact, &shift, &a, Map::Route(e, 2))
-        .unwrap()
-        .unwrap();
-    let used = d.zeros(n).unwrap();
-    d.normalize(&compact, &shift, &used, Map::Apply(next.e.clone(), 2))
-        .unwrap();
+    let next = d.normalize(&compact, &shift, &a, Some((e, 2))).unwrap();
+    // Use reads key 0 of V in channel 0 of the four impulse heads.
+    let qk = d.upload(vec![0u16; n]).unwrap();
+    let mut v = vec![0u16; n];
+    for i in others.into_iter().chain([active]) {
+        v[i - 6 * 1024] = 0x3f80;
+    }
+    let v = d.upload(v).unwrap();
+    let (y, saved) = d.board_map(&shift, &qk, &qk, &v, &next.e, 2).unwrap();
     let heads = d.upload(vec![16u32]).unwrap();
     let h = d.upload(h).unwrap();
     let z = d.zeros(n).unwrap();
-    let b = d.zeros(n).unwrap();
+    let b = d.zeros(n / 4).unwrap();
     d.map_backward(&heads, &a, &z, &b, &next.t, &h, &next.transport.unwrap())
         .unwrap();
     d.read_totals().unwrap();
@@ -164,12 +166,16 @@ fn check_bank(d: &mut Dispatch) {
         assert_eq!(de[i].to_bits(), 1.0f32.to_bits(), "{i}");
         assert_eq!(ds[i].to_bits(), 0, "{i}");
     }
-    for scores in [a, used] {
-        let p = d.read_values(&scores).unwrap();
-        assert!(p[active] > p[active.strict_add(1)]);
-        for i in others {
-            assert_eq!(p[i].to_bits(), (1.0f32 / 64.0).to_bits(), "{i}");
-        }
+    let p = d.read_values(&a).unwrap();
+    assert!(p[active] > p[active.strict_add(1)]);
+    let y = u16::from_bytes(&d.client.read_one(y.handle).unwrap()).to_vec();
+    let saved = u16::from_bytes(&d.client.read_one(saved.handle).unwrap()).to_vec();
+    // Board 1, query 6, bank head 0, key 0 in the compact copy.
+    assert_eq!(saved[64 * 256 + 6 * 256], 0x3f00);
+    assert!(y[active] > 0x3c80 && y[active] < 0x3f80, "{}", y[active]);
+    for i in others {
+        assert_eq!(p[i].to_bits(), (1.0f32 / 64.0).to_bits(), "{i}");
+        assert_eq!(y[i], 0x3c80, "{i}");
     }
 }
 

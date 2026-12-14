@@ -1,6 +1,7 @@
 use super::{CHANNELS, OFFSETS};
 use crate::KEYS;
 use crate::expansion::{invalid, narrow, widen};
+use crate::maps::WIDTH;
 use crate::rows::report;
 use cubecl::prelude::barrier::{Barrier, copy_async};
 use cubecl::prelude::*;
@@ -201,24 +202,150 @@ fn table(shift: &[f32], head: usize, slots: &mut [f32]) {
 // Query rank 2w+h, file g; key rank n, file 2t+e. Offset
 // (7 + n - 2w - h) * 15 + 7 + 2t + e - g, never below zero.
 #[cube]
-fn softmax_rows(a: &mut Array<f32>, slots: &[f32]) -> f32 {
+fn shift_rows(a: &mut Array<f32>, slots: &[f32]) -> f32 {
     let unit = ABSOLUTE_POS % UNITS;
     let base = (7 - unit / 32 * 2) * 15 + 7 + unit % 4 * 2 - unit % 32 / 4;
     let mut probe = 0.0f32;
     #[unroll]
+    for i in 0..32usize {
+        let score = a[i] / 8.0 + slots[base + i % 16 / 2 * 15 + i % 2 - i / 16 * 15];
+        probe += score * 0.0;
+        a[i] = score;
+    }
+    return probe;
+}
+
+// Map heads add half their map entry, as maps::biased.
+#[cube]
+fn bias_rows(a: &mut Array<f32>, map: &[u16], base: usize, width: usize) {
+    #[unroll]
+    for i in 0..32usize {
+        a[i] += widen(map[base + rest(width, i)]) * 0.5;
+    }
+}
+
+// The compact bank copy [board, query, bank head, key] that backward reads.
+#[cube]
+fn copy_map(map: &[u16], base: usize, width: usize, saved: &mut [u16], target: usize) {
+    #[unroll]
+    for i in 0..32usize {
+        saved[target + rest(WIDTH, i)] = map[base + rest(width, i)];
+    }
+}
+
+// The row correction uses FP32 A and Z; only products see BF16.
+#[cube]
+fn correct(a: &Array<f32>, z: &mut Array<f32>) {
+    #[unroll]
     for row in 0..2usize {
-        let mut maximum = 0.0f32;
+        let mut mean = 0.0f32;
         #[unroll]
         for j in 0..16usize {
             let i = row * 16 + j;
-            let score = a[i] / 8.0 + slots[base + j / 2 * 15 + j % 2 - row * 15];
-            probe += score * 0.0;
-            a[i] = score;
-            maximum = if comptime!(j == 0) {
-                score
-            } else {
-                maximum.max(score)
-            };
+            mean += a[i] * z[i];
+        }
+        mean = sum(mean);
+        #[unroll]
+        for j in 0..16usize {
+            let i = row * 16 + j;
+            let difference = z[i] - mean;
+            z[i] = a[i] * difference;
+        }
+    }
+}
+
+// Panels: Q, K (then dS), dY, V (then P). dQ, dV and dK of one board.
+#[cube]
+fn products(
+    a: &Array<f32>,
+    z: &Array<f32>,
+    stage: &mut [u16],
+    dq: &mut [u16],
+    dk: &mut [u16],
+    dv: &mut [u16],
+    base: usize,
+    width: usize,
+) -> f32 {
+    // All planes finished reading V. P replaces it.
+    sync_cube();
+    publish_rows(a, &mut stage[3 * PADDED..4 * PADDED]);
+    let mut result = Array::<f32>::new(32usize);
+    tile_held(z, &stage[PADDED..2 * PADDED], &mut result);
+    #[unroll]
+    for i in 0..32usize {
+        result[i] /= 8.0;
+    }
+    let mut probe = store_bf16(&result, dq, base, width);
+    // All planes finished reading K. dS replaces it.
+    sync_cube();
+    publish_rows(z, &mut stage[PADDED..2 * PADDED]);
+    sync_cube();
+    tile(
+        &stage[3 * PADDED..4 * PADDED],
+        &stage[2 * PADDED..3 * PADDED],
+        &mut result,
+        true,
+        true,
+    );
+    probe += store_bf16(&result, dv, base, width);
+    tile(
+        &stage[PADDED..2 * PADDED],
+        &stage[0..PADDED],
+        &mut result,
+        true,
+        true,
+    );
+    #[unroll]
+    for i in 0..32usize {
+        result[i] /= 8.0;
+    }
+    probe += store_bf16(&result, dk, base, width);
+    // Every plane has read all panels before the next board lands.
+    sync_cube();
+    return probe;
+}
+
+#[cube]
+fn load_reverse(
+    q: &[u16],
+    k: &[u16],
+    dy: &[u16],
+    v: &[u16],
+    first: usize,
+    width: usize,
+    stage: &mut [u16],
+    landed: &Barrier,
+) {
+    fill(q, first, width, &mut stage[0..PADDED]);
+    fill(k, first, width, &mut stage[PADDED..2 * PADDED]);
+    fill(dy, first, width, &mut stage[2 * PADDED..3 * PADDED]);
+    fill(v, first, width, &mut stage[3 * PADDED..4 * PADDED]);
+    landed.commit_copy_async();
+    landed.arrive_and_wait();
+}
+
+// Each cube's in-order board sum of FP32 dS, in the dS layout
+// [stripe, query, head, key] for attn_shift.
+#[cube]
+fn store_parts(total: &Array<f32>, parts: &mut [f32], base: usize, width: usize) -> f32 {
+    let mut probe = 0.0f32;
+    #[unroll]
+    for i in 0..32usize {
+        parts[base + rest(width, i)] = total[i];
+        probe += total[i] * 0.0;
+    }
+    return probe;
+}
+
+#[cube]
+fn softmax_rows(a: &mut Array<f32>) -> f32 {
+    let mut probe = 0.0f32;
+    #[unroll]
+    for row in 0..2usize {
+        let mut maximum = a[row * 16];
+        #[unroll]
+        for j in 1..16usize {
+            maximum = maximum.max(a[row * 16 + j]);
         }
         maximum = maximum.max(plane_shuffle_xor(maximum, 1u32));
         maximum = maximum.max(plane_shuffle_xor(maximum, 2u32));
@@ -288,34 +415,133 @@ pub(crate) fn attn_square(
     let mut board = CUBE_POS / heads;
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
-        fill(q, first, width, &mut stage[0..PADDED]);
-        fill(k, first, width, &mut stage[PADDED..2 * PADDED]);
-        landed.commit_copy_async();
-        landed.arrive_and_wait();
-        fill(v, first, width, &mut stage[2 * PADDED..3 * PADDED]);
-        landed.commit_copy_async();
         let mut a = Array::<f32>::new(32usize);
-        tile(
-            &stage[0..PADDED],
-            &stage[PADDED..2 * PADDED],
+        probe += scores(
+            q,
+            k,
+            v,
+            first,
+            width,
+            stage.as_mut_slice(),
+            &landed,
+            slots.as_slice(),
             &mut a,
-            false,
-            false,
         );
-        probe += softmax_rows(&mut a, slots.as_slice());
-        landed.arrive_and_wait();
-        let mut result = Array::<f32>::new(32usize);
-        tile_held(&a, &stage[2 * PADDED..3 * PADDED], &mut result);
-        probe += store_bf16(&result, y, row_base(first, width), width);
-        // Every plane has read Q, K and V before the next board lands.
-        sync_cube();
+        probe += softmax_rows(&mut a);
+        probe += read(
+            &a,
+            stage.as_slice(),
+            &landed,
+            y,
+            row_base(first, width),
+            width,
+        );
         board += stripes;
     }
     report(invalid(probe), bad, UNITS);
 }
 
-// Gradients are BF16. Parts get each cube's in-order board sum of FP32 dS
-// in the dS layout [stripe, query, head, key] for attn_shift.
+// Map bank heads add half their map entry and keep a compact copy of it
+// for backward. Later routes overwrite the map in place.
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_square_map(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    shift: &[f32],
+    map: &[u16],
+    saved: &mut [u16],
+    y: &mut [u16],
+    bad: &mut [u32],
+    #[comptime] bank: usize,
+) {
+    let heads = shift.len() / OFFSETS;
+    let width = heads * CHANNELS;
+    let head = CUBE_POS % heads;
+    let biased = head * CHANNELS / WIDTH == bank;
+    let stripes = CUBE_COUNT / heads;
+    let boards = y.len() / (KEYS * width);
+    let mut stage = Shared::<[u16]>::new_aligned_slice(3 * PADDED, 16usize);
+    let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
+    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    table(shift, head, slots.as_mut_slice());
+    let mut probe = 0.0f32;
+    let mut board = CUBE_POS / heads;
+    while board < boards {
+        let first = board * KEYS * width + head * CHANNELS;
+        let base = row_base(first, width);
+        let mut a = Array::<f32>::new(32usize);
+        probe += scores(
+            q,
+            k,
+            v,
+            first,
+            width,
+            stage.as_mut_slice(),
+            &landed,
+            slots.as_slice(),
+            &mut a,
+        );
+        if biased {
+            bias_rows(&mut a, map, base, width);
+            let target = row_base(board * KEYS * WIDTH + head * CHANNELS % WIDTH, WIDTH);
+            copy_map(map, base, width, saved, target);
+        }
+        probe += softmax_rows(&mut a);
+        probe += read(&a, stage.as_slice(), &landed, y, base, width);
+        board += stripes;
+    }
+    report(invalid(probe), bad, UNITS);
+}
+
+// Panels Q, K, V. Shifted scores of one board; V keeps landing meanwhile.
+#[cube]
+fn scores(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    first: usize,
+    width: usize,
+    stage: &mut [u16],
+    landed: &Barrier,
+    slots: &[f32],
+    a: &mut Array<f32>,
+) -> f32 {
+    fill(q, first, width, &mut stage[0..PADDED]);
+    fill(k, first, width, &mut stage[PADDED..2 * PADDED]);
+    landed.commit_copy_async();
+    landed.arrive_and_wait();
+    fill(v, first, width, &mut stage[2 * PADDED..3 * PADDED]);
+    landed.commit_copy_async();
+    tile(
+        &stage[0..PADDED],
+        &stage[PADDED..2 * PADDED],
+        a,
+        false,
+        false,
+    );
+    return shift_rows(a, slots);
+}
+
+#[cube]
+fn read(
+    a: &Array<f32>,
+    stage: &[u16],
+    landed: &Barrier,
+    y: &mut [u16],
+    base: usize,
+    width: usize,
+) -> f32 {
+    landed.arrive_and_wait();
+    let mut result = Array::<f32>::new(32usize);
+    tile_held(a, &stage[2 * PADDED..3 * PADDED], &mut result);
+    let probe = store_bf16(&result, y, base, width);
+    // Every plane has read Q, K and V before the next board lands.
+    sync_cube();
+    return probe;
+}
+
+// Gradients are BF16. Parts get the stripe sums of dS for attn_shift.
 #[cube(launch, no_contraction)]
 pub(crate) fn attn_square_backward(
     q: &[u16],
@@ -348,14 +574,7 @@ pub(crate) fn attn_square_backward(
     let mut board = stripe;
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
-        let base = row_base(first, width);
-        // Slots: Q, K (then dS), dY, V (then P).
-        fill(q, first, width, &mut stage[0..PADDED]);
-        fill(k, first, width, &mut stage[PADDED..2 * PADDED]);
-        fill(dy, first, width, &mut stage[2 * PADDED..3 * PADDED]);
-        fill(v, first, width, &mut stage[3 * PADDED..4 * PADDED]);
-        landed.commit_copy_async();
-        landed.arrive_and_wait();
+        load_reverse(q, k, dy, v, first, width, stage.as_mut_slice(), &landed);
         let mut a = Array::<f32>::new(32usize);
         tile(
             &stage[0..PADDED],
@@ -364,7 +583,8 @@ pub(crate) fn attn_square_backward(
             false,
             false,
         );
-        probe += softmax_rows(&mut a, slots.as_slice());
+        probe += shift_rows(&mut a, slots.as_slice());
+        probe += softmax_rows(&mut a);
         let mut z = Array::<f32>::new(32usize);
         tile(
             &stage[2 * PADDED..3 * PADDED],
@@ -373,68 +593,114 @@ pub(crate) fn attn_square_backward(
             false,
             false,
         );
-        // The row correction uses FP32 A and Z; only products see BF16.
-        #[unroll]
-        for row in 0..2usize {
-            let mut mean = 0.0f32;
-            #[unroll]
-            for j in 0..16usize {
-                let i = row * 16 + j;
-                mean += a[i] * z[i];
-            }
-            mean = sum(mean);
-            #[unroll]
-            for j in 0..16usize {
-                let i = row * 16 + j;
-                let difference = z[i] - mean;
-                z[i] = a[i] * difference;
-                total[i] += z[i];
-            }
-        }
-        // All planes finished reading V. P replaces it.
-        sync_cube();
-        publish_rows(&a, &mut stage[3 * PADDED..4 * PADDED]);
-        let mut result = Array::<f32>::new(32usize);
-        tile_held(&z, &stage[PADDED..2 * PADDED], &mut result);
+        correct(&a, &mut z);
         #[unroll]
         for i in 0..32usize {
-            result[i] /= 8.0;
+            total[i] += z[i];
         }
-        probe += store_bf16(&result, dq, base, width);
-        // All planes finished reading K. dS replaces it.
-        sync_cube();
-        publish_rows(&z, &mut stage[PADDED..2 * PADDED]);
-        sync_cube();
-        tile(
-            &stage[3 * PADDED..4 * PADDED],
-            &stage[2 * PADDED..3 * PADDED],
-            &mut result,
-            true,
-            true,
+        probe += products(
+            &a,
+            &z,
+            stage.as_mut_slice(),
+            dq,
+            dk,
+            dv,
+            row_base(first, width),
+            width,
         );
-        probe += store_bf16(&result, dv, base, width);
-        tile(
-            &stage[PADDED..2 * PADDED],
-            &stage[0..PADDED],
-            &mut result,
-            true,
-            true,
-        );
-        #[unroll]
-        for i in 0..32usize {
-            result[i] /= 8.0;
-        }
-        probe += store_bf16(&result, dk, base, width);
-        // Every plane has read all panels before the next board lands.
-        sync_cube();
         board += stripes;
     }
     let base = row_base(stripe * KEYS * width + head * CHANNELS, width);
+    probe += store_parts(&total, parts, base, width);
+    report(invalid(probe), bad, UNITS);
+}
+
+// As attn_square_backward with the saved bank map. Bank heads also write
+// their FP32 dS in the compact bank layout.
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_square_map_backward(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    shift: &[f32],
+    saved: &[u16],
+    dy: &[u16],
+    dq: &mut [u16],
+    dk: &mut [u16],
+    dv: &mut [u16],
+    parts: &mut [f32],
+    ds: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] bank: usize,
+) {
+    let heads = shift.len() / OFFSETS;
+    let width = heads * CHANNELS;
+    let head = CUBE_POS % heads;
+    let biased = head * CHANNELS / WIDTH == bank;
+    let stripe = CUBE_POS / heads;
+    let stripes = CUBE_COUNT / heads;
+    let boards = dq.len() / (KEYS * width);
+    let mut stage = Shared::<[u16]>::new_aligned_slice(4 * PADDED, 16usize);
+    let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
+    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    table(shift, head, slots.as_mut_slice());
+    let mut probe = 0.0f32;
+    let mut total = Array::<f32>::new(32usize);
     #[unroll]
     for i in 0..32usize {
-        parts[base + rest(width, i)] = total[i];
-        probe += total[i] * 0.0;
+        total[i] = 0.0;
     }
+    let mut board = stripe;
+    while board < boards {
+        let first = board * KEYS * width + head * CHANNELS;
+        let target = row_base(board * KEYS * WIDTH + head * CHANNELS % WIDTH, WIDTH);
+        load_reverse(q, k, dy, v, first, width, stage.as_mut_slice(), &landed);
+        let mut a = Array::<f32>::new(32usize);
+        tile(
+            &stage[0..PADDED],
+            &stage[PADDED..2 * PADDED],
+            &mut a,
+            false,
+            false,
+        );
+        probe += shift_rows(&mut a, slots.as_slice());
+        if biased {
+            bias_rows(&mut a, saved, target, WIDTH);
+        }
+        probe += softmax_rows(&mut a);
+        let mut z = Array::<f32>::new(32usize);
+        tile(
+            &stage[2 * PADDED..3 * PADDED],
+            &stage[3 * PADDED..4 * PADDED],
+            &mut z,
+            false,
+            false,
+        );
+        correct(&a, &mut z);
+        if biased {
+            #[unroll]
+            for i in 0..32usize {
+                ds[target + rest(WIDTH, i)] = z[i];
+            }
+        }
+        #[unroll]
+        for i in 0..32usize {
+            total[i] += z[i];
+        }
+        probe += products(
+            &a,
+            &z,
+            stage.as_mut_slice(),
+            dq,
+            dk,
+            dv,
+            row_base(first, width),
+            width,
+        );
+        board += stripes;
+    }
+    let base = row_base(stripe * KEYS * width + head * CHANNELS, width);
+    probe += store_parts(&total, parts, base, width);
     report(invalid(probe), bad, UNITS);
 }
 
@@ -443,8 +709,8 @@ mod tests {
     use super::*;
     use crate::test_support::{self, BUFFER};
 
-    // Both kernels as launched: 128 units, four planes.
-    fn kernels() -> [KernelDefinition; 2] {
+    // All four kernels as launched: 128 units, four planes, bank 1.
+    fn kernels() -> [KernelDefinition; 4] {
         let (settings, device, target) = test_support::setup(128);
         let forward = attn_square::AttnSquare::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
@@ -454,9 +720,21 @@ mod tests {
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
             BUFFER, BUFFER, BUFFER,
         );
+        let (settings, device, target) = test_support::setup(128);
+        let map = attn_square_map::AttnSquareMap::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+            BUFFER, 1,
+        );
+        let (settings, device, target) = test_support::setup(128);
+        let map_backward = attn_square_map_backward::AttnSquareMapBackward::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+            BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1,
+        );
         return [
             define_kernel(&forward).unwrap(),
             define_kernel(&backward).unwrap(),
+            define_kernel(&map).unwrap(),
+            define_kernel(&map_backward).unwrap(),
         ];
     }
 
@@ -491,19 +769,35 @@ mod tests {
     fn lowers_board_products_to_sm120() {
         use BufferIOAttr::{ReadOnly, WriteOnly};
 
-        let [forward, backward] = kernels();
+        let [forward, backward, map, map_backward] = kernels();
+        let read = [ReadOnly, ReadOnly, ReadOnly, ReadOnly];
+        let reverse = [WriteOnly, WriteOnly, WriteOnly, WriteOnly, WriteOnly];
         println!("attn_square");
         test_support::compile(
             forward,
-            &[ReadOnly, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+            &[read.as_slice(), &[WriteOnly, WriteOnly]].concat(),
         );
         println!("attn_square_backward");
+        test_support::compile(backward, &[read.as_slice(), &[ReadOnly], &reverse].concat());
+        println!("attn_square_map bank=1");
         test_support::compile(
-            backward,
+            map,
             &[
-                ReadOnly, ReadOnly, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly,
-                WriteOnly, WriteOnly,
-            ],
+                read.as_slice(),
+                &[ReadOnly, WriteOnly, WriteOnly, WriteOnly],
+            ]
+            .concat(),
+        );
+        println!("attn_square_map_backward bank=1");
+        test_support::compile(
+            map_backward,
+            &[
+                read.as_slice(),
+                &[ReadOnly, ReadOnly],
+                &reverse,
+                &[WriteOnly],
+            ]
+            .concat(),
         );
     }
 }

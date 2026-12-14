@@ -9,7 +9,7 @@ mod update;
 use crate::attention::CHANNELS;
 use crate::expansion::{UNITS, invalid, philox, widen};
 use crate::{KEYS, maps, policy, rows};
-use block::{Board, Feed, History, SavedRead};
+use block::{Board, Feed, History, SavedRead, Scores};
 use checkpoint::Checkpoint;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
@@ -239,8 +239,8 @@ impl Dispatch {
         heads: &TensorHandle,
         shift: &TensorHandle,
         a: &TensorHandle,
-        map: Map,
-    ) -> io::Result<Option<MapUpdate>> {
+        route: Option<(TensorHandle, usize)>,
+    ) -> io::Result<MapUpdate> {
         self.sync_writes()?;
         self.write(a);
         let n = a.shape()[0];
@@ -249,18 +249,18 @@ impl Dispatch {
         let raw = arg(a);
         let bad = arg(&bad);
         let (width, _, _, pairs, _) = self.size.shape();
-        let next = match map {
-            Map::Prepare => {
+        let next = match route {
+            None => {
                 let t = self.empty::<f32>(n)?;
                 let e = self.empty::<u16>(n)?;
                 maps::prepare::launch(&self.client, grid, units, shift, raw, arg(&t), arg(&e), bad);
-                Some(MapUpdate {
+                MapUpdate {
                     e,
                     t,
                     transport: None,
-                })
+                }
             }
-            Map::Route(e, bank) => {
+            Some((e, bank)) => {
                 let n = n / pairs;
                 let sc = self.empty::<f32>(n)?;
                 maps::route::launch(
@@ -292,28 +292,30 @@ impl Dispatch {
                     width,
                     bank,
                 );
-                Some(MapUpdate {
+                MapUpdate {
                     e,
                     t,
                     transport: Some(transport),
-                })
-            }
-            Map::Apply(e, bank) => {
-                maps::apply::launch(
-                    &self.client,
-                    grid,
-                    units,
-                    shift,
-                    raw,
-                    arg(&e),
-                    bad,
-                    width,
-                    bank,
-                );
-                None
+                }
             }
         };
         return Ok(next);
+    }
+
+    // Prepare and route blocks keep A for backward.
+    fn saved_read(
+        &mut self,
+        heads: &[&TensorHandle; 2],
+        shift: &TensorHandle,
+        [q, k, v]: [&TensorHandle; 3],
+        route: Option<(TensorHandle, usize)>,
+    ) -> io::Result<(TensorHandle, TensorHandle, MapUpdate)> {
+        let [heads, bank_heads] = *heads;
+        let a = self.dot(heads, q, k, KEYS)?;
+        let next = self.normalize(bank_heads, shift, &a, route)?;
+        let joined = self.empty::<f32>(q.shape()[0])?;
+        self.read(heads, &a, v, &joined, false)?;
+        return Ok((self.cast(&joined)?, a, next));
     }
 
     fn forward(
@@ -339,14 +341,23 @@ impl Dispatch {
             |d: &mut Self, weights: &Block<Projection>, x: &TensorHandle, map| -> io::Result<_> {
                 let (norm, inv) = d.norm(x, &weights.read.gain, rows)?;
                 let (q, k, v) = d.project_read(&norm, &weights.read, rows)?;
-                let (joined, a, next) = match map {
-                    None => (d.board_read(&model.shift, &q, &k, &v)?, None, None),
-                    Some(map) => {
-                        let a = d.dot(&heads, &q, &k, KEYS)?;
-                        let next = d.normalize(&bank_heads, &model.shift, &a, map)?;
-                        let joined = d.empty::<f32>(n)?;
-                        d.read(&heads, &a, &v, &joined, false)?;
-                        (d.cast(&joined)?, Some(a), next)
+                let heads = [&heads, &bank_heads];
+                let (joined, scores, next) = match map {
+                    None => (d.board_read(&model.shift, &q, &k, &v)?, Scores::Fused, None),
+                    Some(Map::Apply(e, bank)) => {
+                        let (y, saved) = d.board_map(&model.shift, &q, &k, &v, &e, bank)?;
+                        (y, Scores::Map(saved, bank), None)
+                    }
+                    Some(Map::Prepare) => {
+                        let (y, a, next) =
+                            d.saved_read(&heads, &model.shift, [&q, &k, &v], None)?;
+                        (y, Scores::Saved(a), Some(next))
+                    }
+                    Some(Map::Route(e, bank)) => {
+                        let route = Some((e, bank));
+                        let (y, a, next) =
+                            d.saved_read(&heads, &model.shift, [&q, &k, &v], route)?;
+                        (y, Scores::Saved(a), Some(next))
                     }
                 };
                 let update = d.project(&joined, &weights.read.o, rows)?;
@@ -367,7 +378,7 @@ impl Dispatch {
                     inv: ff_inv,
                     z,
                 };
-                Ok((out, next, Board { read, ff, a }))
+                Ok((out, next, Board { read, ff, scores }))
             };
         let (spatial, _, first) = block(self, &model.spatial, &board, None)?;
         let (combined, history) =
@@ -692,13 +703,13 @@ impl Dispatch {
                      prep: Option<&TensorHandle>|
          -> io::Result<_> {
             let f = d.board_feedback(heads, w, g, &board, incoming, step, visit)?;
-            if let Some(a) = &board.a {
+            if let Scores::Saved(a) = &board.scores {
                 d.backward(heads, a, f.scores()?, n / KEYS)?;
             }
             if let Some(t) = prep {
                 d.prepare_backward(t, &h, f.scores()?)?;
             }
-            let dx = d.board_backward(
+            d.board_backward(
                 heads,
                 w,
                 g,
@@ -707,8 +718,7 @@ impl Dispatch {
                 (&model.shift, &grad.shift),
                 step,
                 visit,
-            )?;
-            Ok((dx, f.z))
+            )
         };
 
         let duw = self.policy_backward(&saved.targets, &saved.logits, &saved.uw, roots)?;
@@ -752,19 +762,23 @@ impl Dispatch {
             for (([w, apply], [g, dg]), pair) in weights.iter().zip(grads).zip(v.pairs).rev() {
                 let (routed, b) = block(self, apply, dg, pair.use_block, &dx, visit, None)?;
                 let b = b.ok_or(ErrorKind::InvalidInput)?;
-                let a = pair.route.a.as_ref().ok_or(ErrorKind::InvalidInput)?;
+                let Scores::Saved(a) = &pair.route.scores else {
+                    return Err(ErrorKind::InvalidInput.into());
+                };
                 let f = self.board_feedback(heads, w, g, &pair.route, &routed, step, visit)?;
                 self.map_backward(heads, a, f.scores()?, &b, &pair.t, &h, &pair.transport)?;
-                dx = self.board_backward(
-                    heads,
-                    w,
-                    g,
-                    &pair.route,
-                    &f,
-                    (&model.shift, &grad.shift),
-                    step,
-                    visit,
-                )?;
+                dx = self
+                    .board_backward(
+                        heads,
+                        w,
+                        g,
+                        &pair.route,
+                        &f,
+                        (&model.shift, &grad.shift),
+                        step,
+                        visit,
+                    )?
+                    .0;
             }
             dx = fixed(self, &v.entry, &dx)?;
             self.sync_writes()?;

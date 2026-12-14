@@ -201,28 +201,6 @@ pub(crate) fn write(
     }
 }
 
-#[cube(launch, no_contraction)]
-pub(crate) fn apply(
-    shift: &[f32],
-    raw: &mut [f32],
-    e: &[u16],
-    bad: &mut [u32],
-    #[comptime] width: usize,
-    #[comptime] bank: usize,
-) {
-    let u = ABSOLUTE_POS;
-    let mut tile = Shared::<[f32]>::new_slice(KEYS * STRIDE);
-    load_rows(raw, tile.as_mut_slice());
-    if u < bad.len() {
-        let start = u * KEYS;
-        let local = u % KEYS * STRIDE;
-        let row = &mut tile.as_mut_slice()[local..local + KEYS];
-        board_scores(row, shift, u);
-        bad[u] = biased(row, e, start, start % width / WIDTH == bank);
-    }
-    store_rows(tile.as_slice(), raw);
-}
-
 #[cube]
 fn through_tanh(dy: f32, t: f32) -> f32 {
     return dy * (1.0 - t * t);
@@ -241,7 +219,8 @@ fn write_gradient(value: f32, t: f32) -> f32 {
 }
 
 // One unit per key walks the cube's KEYS rows, so every access is coalesced.
-// The row mean of G folds its keys in order, as center does.
+// The row mean of G folds its keys in order, as center does. B is the use
+// block's compact bank dS.
 #[cube(launch, no_contraction)]
 pub(crate) fn write_backward(
     b: &[f32],
@@ -261,7 +240,7 @@ pub(crate) fn write_backward(
         if u < bad.len() {
             let i = u * KEYS + key;
             let j = full(i, width, bank);
-            let value = write_value(h[j], b[j]);
+            let value = write_value(h[j], b[i]);
             let g = write_gradient(value, t[i]);
             h[j] = value;
             l[i] = g * 0.5;
@@ -411,15 +390,6 @@ mod tests {
             compile(
                 define_kernel(&kernel).unwrap(),
                 &[ReadOnly, ReadOnly, ReadWrite, WriteOnly, WriteOnly],
-            );
-
-            let (settings, device, target) = setup(64);
-            let kernel = apply::Apply::new(
-                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
-            );
-            compile(
-                define_kernel(&kernel).unwrap(),
-                &[ReadOnly, ReadWrite, ReadOnly, WriteOnly],
             );
 
             let (settings, device, target) = setup(64);
