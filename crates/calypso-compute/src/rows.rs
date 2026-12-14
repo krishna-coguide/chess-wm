@@ -25,14 +25,25 @@ fn gelu_backward(z: f32, g: f32, e: f32, b: f32) -> f32 {
 
 // All board and time widths divide into whole cubes, at most 2^30 elements.
 #[cube]
-fn store(value: f32, rejected: bool, out: &mut [u16], bad: &mut [u32]) {
-    let bits = narrow(value);
-    let failed = rejected || invalid(value) || invalid(widen(bits));
-    out[ABSOLUTE_POS] = select(failed, 0u16, bits);
+fn report(failed: bool, bad: &mut [u32]) {
     let total = count(select(failed, 1u32, 0u32), UNITS, UNITS);
     if UNIT_POS == 0 {
         bad[CUBE_POS] = total;
     }
+}
+
+#[cube]
+fn write_bf16(value: f32, rejected: bool, out: &mut [u16], i: usize) -> bool {
+    let bits = narrow(value);
+    let failed = rejected || invalid(value) || invalid(widen(bits));
+    out[i] = select(failed, 0u16, bits);
+    return failed;
+}
+
+#[cube]
+fn store(value: f32, rejected: bool, out: &mut [u16], bad: &mut [u32]) {
+    let failed = write_bf16(value, rejected, out, ABSOLUTE_POS);
+    report(failed, bad);
 }
 
 #[cube(launch, no_contraction)]
@@ -56,6 +67,141 @@ pub(crate) fn ff_gelu_backward(z: &[f32], g: &[f32], out: &mut [u16], bad: &mut 
         out,
         bad,
     );
+}
+
+#[cube]
+fn sum(values: &[f32]) -> f32 {
+    return values.iter().sum::<f32>();
+}
+
+// Only unit zero reads the original slots. Broadcast after its ordered fold.
+#[cube]
+fn cube_sum(partial: f32) -> f32 {
+    let mut slots = Shared::<[f32]>::new_slice(UNITS);
+    slots[ABSOLUTE_POS % UNITS] = partial;
+    sync_cube();
+    if UNIT_POS == 0 {
+        let total = sum(slots.as_slice());
+        slots[0] = total;
+    }
+    sync_cube();
+    return slots[0];
+}
+
+#[cube]
+fn inverse_rms(squares: f32, width: f32) -> f32 {
+    return 1.0 / (squares / width + 1e-6).sqrt();
+}
+
+#[cube]
+fn scaled(x: f32, a: f32, scale: f32) -> f32 {
+    return (a * x) * scale;
+}
+
+#[cube]
+fn feedback(x: f32, a: f32, g: f32, mean: f32) -> f32 {
+    return a * (g - scaled(x, a, mean));
+}
+
+// One cube per real row. Products and sums propagate nonfinites, but
+// the reciprocal of an overflowed sum of squares would look like zero.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_norm(x: &[u16], gain: &[f32], y: &mut [u16], inv: &mut [f32], bad: &mut [u32]) {
+    let width = gain.len();
+    let start = CUBE_POS * width;
+    let unit = ABSOLUTE_POS % UNITS;
+    let mut squares = 0.0f32;
+    for step in 0..width / UNITS {
+        let value = widen(x[start + step * UNITS + unit]);
+        squares += value * value;
+    }
+    let total = cube_sum(squares);
+    let rejected = invalid(total);
+    let a = inverse_rms(total, f32::cast_from(width));
+    if UNIT_POS == 0 {
+        inv[CUBE_POS] = a;
+    }
+    let mut failed = rejected || invalid(a);
+    for step in 0..width / UNITS {
+        let c = step * UNITS + unit;
+        let i = start + c;
+        let value = scaled(widen(x[i]), a, gain[c]);
+        let overflow = write_bf16(value, rejected, y, i);
+        failed = failed || overflow;
+    }
+    report(failed, bad);
+}
+
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_norm_backward(
+    x: &[u16],
+    gain: &[f32],
+    inv: &[f32],
+    dy: &[f32],
+    dx: &mut [f32],
+    bad: &mut [u32],
+) {
+    let width = gain.len();
+    let start = CUBE_POS * width;
+    let a = inv[CUBE_POS];
+    let unit = ABSOLUTE_POS % UNITS;
+    let mut dot = 0.0f32;
+    for step in 0..width / UNITS {
+        let c = step * UNITS + unit;
+        let i = start + c;
+        dot += scaled(widen(x[i]), a, dy[i] * gain[c]);
+    }
+    let mean = cube_sum(dot) / f32::cast_from(width);
+    let mut failed = invalid(mean);
+    for step in 0..width / UNITS {
+        let c = step * UNITS + unit;
+        let i = start + c;
+        let value = feedback(widen(x[i]), a, dy[i] * gain[c], mean);
+        dx[i] = value;
+        failed = failed || invalid(value);
+    }
+    report(failed, bad);
+}
+
+// One cube per channel. Each lane visits disjoint rows, including a short tail.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_gain(x: &[u16], inv: &[f32], dy: &[f32], dgain: &mut [f32], bad: &mut [u32]) {
+    let mut row = ABSOLUTE_POS % UNITS;
+    let mut dot = 0.0f32;
+    while row < inv.len() {
+        let i = row * dgain.len() + CUBE_POS;
+        dot += scaled(widen(x[i]), inv[row], dy[i]);
+        row += UNITS;
+    }
+    let total = cube_sum(dot);
+    if UNIT_POS == 0 {
+        dgain[CUBE_POS] = total;
+    }
+    report(invalid(dot) || (UNIT_POS == 0 && invalid(total)), bad);
+}
+
+#[cube]
+fn add(left: f32, right: f32) -> f32 {
+    return left + right;
+}
+
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_skip(x: &[u16], update: &[f32], out: &mut [u16], bad: &mut [u32]) {
+    let i = ABSOLUTE_POS;
+    store(add(widen(x[i]), update[i]), false, out, bad);
+}
+
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_add(left: &[f32], right: &[f32], out: &mut [f32], bad: &mut [u32]) {
+    let i = ABSOLUTE_POS;
+    let value = add(left[i], right[i]);
+    out[i] = value;
+    report(invalid(value), bad);
+}
+
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_cast(input: &[f32], out: &mut [u16], bad: &mut [u32]) {
+    store(input[ABSOLUTE_POS], false, out, bad);
 }
 
 #[cfg(test)]
@@ -90,6 +236,142 @@ mod tests {
             assert!((gradient - f32::from_bits(dz)).abs() <= tolerance, "{z}");
         }
         assert!(invalid(gelu_backward(1.0, f32::MAX, e, b)));
+    }
+
+    #[test]
+    fn normalizes_and_returns_feedback() {
+        // Zero row: four ulps around 1000 cover sqrt and reciprocal rounding.
+        let zero = inverse_rms(0.0, 128.0);
+        assert!((zero - 1000.0).abs() <= 0.000_25);
+        assert_eq!(
+            feedback(0.0, zero, 2.0, 0.0).to_bits(),
+            (zero * 2.0).to_bits()
+        );
+        let largest = f32::from_bits(0x7f7f_0000);
+        let squares = sum(&[largest * largest]);
+        assert!(invalid(squares));
+        assert_eq!(inverse_rms(squares, 128.0).to_bits(), 0);
+
+        // Pilot time: up[0,0..2] = [1, 1/512], down[2,0] = 2, only dX2[2].
+        // Two constant rows. Supply known BF16 boundaries, not
+        // host casts. At ±257/256 use binary64 erf and exp rounded to FP32.
+        let e = f32::from_bits(0x3f2f_4063);
+        let b = f32::from_bits(0x3f1a_aa52);
+        let mut down = 0.0f32;
+        let mut up = 0.0f32;
+        let mut gain = 0.0f32;
+        for (x, direct, g, act, dz, skip, y_bits, dz_bits, dx_bits) in [
+            (
+                1.0,
+                1.0 + 1.0 / 1024.0,
+                1.0,
+                0.84375,
+                2.171_875,
+                2.6875,
+                0x3f58_77d2,
+                0x400a_c8df,
+                0x3f7b_e3a8,
+            ),
+            (
+                -1.0,
+                3.0,
+                3.0,
+                -81.0 / 512.0,
+                -129.0 / 256.0,
+                -337.0 / 256.0,
+                0xbe22_20ba,
+                0xbf01_6a78,
+                0x4040_40c0,
+            ),
+        ] {
+            let a = inverse_rms(sum(&[x * x; UNITS]), 128.0);
+            // a rounds to 0x3f7ffff8. Gain 2 at channel 1, 1 elsewhere.
+            let expected = f32::from_bits(0x3f7f_fff8) * x;
+            assert_eq!(
+                scaled(x, a, 2.0).to_bits(),
+                (expected * 2.0).to_bits(),
+                "{x}"
+            );
+            let z = x + 2.0 * x / 512.0;
+            // As at ±1, scaled up for |z| < 1.004 and feedback up to 6.
+            assert!(
+                (gelu(z, x * e) - f32::from_bits(y_bits)).abs() <= 1e-6,
+                "{x}"
+            );
+            let gradient = gelu_backward(z, 2.0 * g, x * e, b);
+            assert!((gradient - f32::from_bits(dz_bits)).abs() <= 3e-6, "{x}");
+            assert_eq!(add(x, 2.0 * act).to_bits(), f32::to_bits(skip), "{x}");
+            down += g * act;
+            up += dz * x;
+            gain += scaled(x, a, dz);
+
+            let mean = sum(&[scaled(x, a, dz), scaled(x, a, 2.0 * dz / 512.0)]) / 128.0;
+            let dx = add(direct, feedback(x, a, 0.0, mean));
+            // direct − a³·dz·257/32768 and gain[0] = a·dUp[0,0]:
+            // fewer than 20 roundings on sparse terms of magnitude below 2.68.
+            assert!((dx - f32::from_bits(dx_bits)).abs() <= 5e-6, "{x}");
+            assert_eq!(add(x, 0.0).to_bits(), x.to_bits(), "{x}");
+            assert_eq!(add(direct, 0.0).to_bits(), direct.to_bits(), "{x}");
+        }
+        assert_eq!(down.to_bits(), f32::to_bits(189.0 / 512.0));
+        assert_eq!(up.to_bits(), f32::to_bits(685.0 / 256.0));
+        assert!((gain - f32::from_bits(0x402b_3ffa)).abs() <= 5e-6);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn lowers_rows_to_sm120() {
+        use crate::test_support::{compile, setup};
+        use BufferIOAttr::{ReadOnly, WriteOnly};
+        let units = u32::try_from(UNITS).unwrap();
+        let (settings, device, target) = setup(units);
+        let kernel = ff_norm::FfNorm::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        println!("ff_norm units={units}");
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly],
+        );
+        let (settings, device, target) = setup(units);
+        let kernel = ff_norm_backward::FfNormBackward::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        println!("ff_norm_backward units={units}");
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+        let (settings, device, target) = setup(units);
+        let kernel = ff_gain::FfGain::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        println!("ff_gain units={units}");
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+        let (settings, device, target) = setup(units);
+        let kernel = ff_skip::FfSkip::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
+        println!("ff_skip units={units}");
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+        let (settings, device, target) = setup(units);
+        let kernel = ff_add::FfAdd::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
+        println!("ff_add units={units}");
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+        let (settings, device, target) = setup(units);
+        let kernel = ff_cast::FfCast::new(settings, device, target, BUFFER, BUFFER, BUFFER);
+        println!("ff_cast units={units}");
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, WriteOnly, WriteOnly],
+        );
     }
 
     fn gelu_kernel(backward: bool) -> KernelDefinition {
