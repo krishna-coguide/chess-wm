@@ -28,14 +28,30 @@ fn invalid_pair(word: u32) -> bool {
     return word & 0x7f80 == 0x7f80 || word & 0x7f80_0000 == 0x7f80_0000;
 }
 
-// One plane per 16x32 tile. Lane 4h+t owns columns 2t and 2t+1 of each
-// eight-column piece on rows h and h+8. All lanes issue even for M=1.
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_wide(
     left: &[u16],
     right: &[u16],
     out: &mut [f32],
     bad: &mut [u32],
+    #[comptime] i: usize,
+    #[comptime] o: usize,
+    #[comptime] dx: bool,
+    #[comptime] dw: bool,
+) {
+    tile(left, right, out, bad, CUBE_POS, i, o, dx, dw);
+}
+
+// One plane per 16x32 tile. Lane 4h+t owns columns 2t and 2t+1 of each
+// eight-column piece on rows h and h+8. All lanes issue even for M=1.
+// The tile is local to a projection; its status always belongs to the cube.
+#[cube]
+pub(crate) fn tile(
+    left: &[u16],
+    right: &[u16],
+    out: &mut [f32],
+    bad: &mut [u32],
+    slot: usize,
     #[comptime] i: usize,
     #[comptime] o: usize,
     #[comptime] dx: bool,
@@ -51,8 +67,8 @@ pub(crate) fn ff_wide(
     let lane = ABSOLUTE_POS % 32;
     let h = lane / 4;
     let t = lane % 4;
-    let row = CUBE_POS / (n / 32) * 16 + h;
-    let col = CUBE_POS % (n / 32) * 32;
+    let row = slot / (n / 32) * 16 + h;
+    let col = slot % (n / 32) * 32;
     let mut sums = Array::<Vector<f32, Const<2>>>::new(8usize);
     let mut failed = false;
     for step in 0..depth.div_ceil(16usize) {
