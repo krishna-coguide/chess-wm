@@ -247,6 +247,7 @@ re-points its row.
 | CUDA math at test runtime | `nix/calypso.nix::{nativeBuildInputs,installPhase}`. Pinned nixpkgs `pkgs/by-name/je/jedit/package.nix::{nativeBuildInputs,installPhase}` (`makeWrapper` and `wrapProgram --set` with a package path only). |
 | Host services and timers | `nix/xl.nix::{script,systemd.services,systemd.timers}`. `nix/tools-update.nix::update` (`writeShellApplication`); pinned nixpkgs `nixos/modules/services/backup/restic.nix::config.systemd.{services,timers}` (unit, oneshot, environment file and timer). |
 | Host state directories | `nix/xl.nix::systemd.tmpfiles.rules`. Pinned nixpkgs `nixos/modules/services/backup/btrbk.nix::config.systemd.tmpfiles.rules` (directory rules). |
+| Host data mount | `nix/gpu.nix::fileSystems` and `nix/xl.nix::{systemd.services,window}`. Pinned nixpkgs `nixos/modules/`: `tasks/filesystems.nix::coreFileSystemOpts` (device, fsType, options), `services/network-filesystems/samba.nix::systemd.services.samba-smbd` (`unitConfig.RequiresMountsFor`), `services/security/tor.nix::systemd.services.tor.serviceConfig.ExecStartPre` (`install -d -m 0700`). |
 
 ## 1. Layer map
 

@@ -238,12 +238,20 @@ verify `/run/opengl-driver/lib/libcuda.so.1` after the switch. The system
 no longer runs the initial user data at boot. Check the approved build
 supports `train xl run`, then as root run `nix-env -p /nix/var/nix/profiles/calypso-train --set "$out"`.
 Use `umask 077`, no tracing or core dumps, and persistent private storage.
-Work from `/var/lib/calypso-xl` (root only). Keep the host up.
+Work from `/var/lib/calypso-xl` (root only). Keep `env`, `run.list` and
+`run/` (including saves) on the root EBS volume.
+
+Stage games in `/data/calypso-xl/data` on the instance-store NVMe.
+Boot can continue without `/data`, but training and prefetch require the
+mount. Keep the host up: a reboot preserves the NVMe, an instance stop
+erases it. After a stop the lead must recreate the ext4 filesystem with
+label `calypso-data`, mount it at `/data` and let prefetch restage from
+the last sealed cursor before resuming.
 
 **Before a restore, rollback or production start after drills or probes,**
 stop training, both timers and both copy jobs before switching `run`,
 `run.list` or `env`. Keep prior run history intact. Resolve any `.bad`
-markers, then start with fresh, empty `data/` and `data/heldout/` directories
+markers, then start with fresh, empty `/data/calypso-xl/data/` and its `heldout/`
 (root, mode 0700). A cached file beyond the new pair would escape the
 startup hash check. Once the new run is in place, let prefetch stage from
 its sealed cursor (or the list start) before starting training.
@@ -256,7 +264,7 @@ Write `env` privately (root, mode 0600), one `NAME=value` per line:
   separate. Never put these values in Git, the Nix store or logs.
 - `MULTIPLIER`: approved rate multiplier (1 for the first measurement).
   `PASS_ROOTS` and `UPDATE_MOVES`: approved sizes, fixed on resume.
-- `CAP_GB`: data reserve in whole GiB, at least 10. Download only with that
+- `CAP_GB`: reserve on `/data` in whole GiB, at least 10. Download only with that
   much plus 4 GiB free, over 100 GiB free and under 90% used.
 
 Check host and bucket regions, read access to the stages, read/write access
@@ -272,7 +280,8 @@ copy for recovery. Use only immutable stages: `S<k>/report` arrives last,
 with `file <basename.uci.zst> <sha256> <games> <plies>` followed by any
 source counts. Prefetch checks the compressed hash, decodes and checks
 the plain copy before publishing it. It keeps the current and next training
-file from the last sealed cursor, plus validation files in `data/heldout`.
+file from the last sealed cursor, plus validation files in
+`/data/calypso-xl/data/heldout`.
 A `.bad` marker needs investigation. Stop training and check the stage
 with the data team. Remove the bad local file, its `.sha256` and marker,
 then let prefetch verify a fresh copy before resuming.
@@ -293,8 +302,8 @@ Treat `paused`, missing, unreadable or 30-minute-old status as an alert.
 Check rising held-out loss and the last upload's attempt and time too.
 
 Upload keeps the newest three local states and every unuploaded state. It
-checks space before copying. Below 2 × 1.1 GB plus 5 GiB free, `run/disk-low`
-stops the trainer before its next save. With hourly saves, a bucket outage
+checks free space on the root volume. Below 2 × 1.1 GB plus 5 GiB free,
+`run/disk-low` stops training before the next save. An outage with hourly saves
 costs about 1.03 GB/hour: 31 GB above the reserve gives about 30 hours,
 less with extra saves or other disk use. Failed copies retry next tick.
 
