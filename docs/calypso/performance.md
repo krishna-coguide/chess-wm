@@ -448,6 +448,11 @@ Q, K, V and dY panels land in shared memory padded to 72 BF16 per row.
   prepare block. Forward also writes the BF16 map tanh(center(S)) for every
   head. Backward replays S and adds center(H(1 − tanh²)) to dS after the row
   correction, so neither FP32 scores nor tanh are saved.
+- Every flash kernel also scans the BF16 tiles it stores for the packs that
+  read them: Y forward, dQ, dK and dV backward, each plain and rotated, as
+  `ff_scan` would. The rotation's three lane stages run as XOR shuffles
+  within a plane, the last within the thread. Each cube leaves one part
+  per board and head; `ff_settle_parts` then settles each board.
 - Status is one count per cube from an FP32 probe (`x·0` is zero only for
   finite x) over scores, sums, outputs and parts.
 

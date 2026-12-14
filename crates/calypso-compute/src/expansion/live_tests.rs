@@ -534,6 +534,136 @@ fn producer_scans_on_sm120() {
     });
 }
 
+// Parts and a settle per board give the scales of `ff_scan` with one cube per board.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn matrix_scan_on_sm120() {
+    test_support::on_cuda(|client| {
+        let n = 256 * 512;
+        let parts = n / (GROUP * REDUCE);
+        let reduce = CubeDim::new_1d(u32::try_from(REDUCE).unwrap());
+        let mut failing = random(n, 8);
+        failing[n - 3] = f32::NAN;
+        for (values, boards) in [
+            (random(n, 8), 1),
+            (failing.clone(), 1),
+            (vec![0.0; n], 1),
+            (failing, 2),
+        ] {
+            let mut trial = Trial::new(client.clone());
+            let source = trial.upload(bits(values));
+            let peaks = trial.upload(vec![f32::NAN; parts]);
+            let failures = trial.upload(vec![7u32; parts]);
+            let [old, new] = [(); 2].map(|()| {
+                (
+                    trial.upload(vec![f32::NAN; boards]),
+                    trial.upload(vec![7u32; boards]),
+                )
+            });
+            trial.wait();
+            ff_scan::launch(
+                &client,
+                grid(boards),
+                reduce,
+                arg(&source),
+                arg(&old.0),
+                arg(&old.1),
+                false,
+            );
+            ff_scan_parts::launch(
+                &client,
+                grid(parts),
+                reduce,
+                arg(&source),
+                arg(&peaks),
+                arg(&failures),
+            );
+            ff_settle_parts::launch(
+                &client,
+                grid(boards),
+                reduce,
+                arg(&peaks),
+                arg(&failures),
+                arg(&new.0),
+                arg(&new.1),
+            );
+            trial.wait();
+            let [want, got] = [&old.0, &new.0].map(|t| {
+                trial
+                    .read::<f32>(t)
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(got, want, "scale, {boards} boards");
+            assert_eq!(
+                trial.read::<u32>(&new.1),
+                trial.read::<u32>(&old.1),
+                "failures, {boards} boards"
+            );
+        }
+    });
+}
+
+#[cube(launch)]
+fn philox32_answers(input: &[u32], out: &mut [u32]) {
+    let base = ABSOLUTE_POS * 6;
+    let mut words = Array::<u32>::new(4usize);
+    for j in 0..4usize {
+        words[j] = input[base + j];
+    }
+    philox32(words.as_mut_slice(), input[base + 4], input[base + 5]);
+    for j in 0..4usize {
+        out[ABSOLUTE_POS * 4 + j] = words[j];
+    }
+}
+
+// The device generator meets the Random123 answers that `philox` replays on the host.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn philox32_on_sm120() {
+    test_support::on_cuda(|client| {
+        let cases: [([u32; 4], [u32; 2], [u32; 4]); 3] = [
+            (
+                [0; 4],
+                [0; 2],
+                [0x6627_e8d5, 0xe169_c58d, 0xbc57_ac4c, 0x9b00_dbd8],
+            ),
+            (
+                [u32::MAX; 4],
+                [u32::MAX; 2],
+                [0x408f_276d, 0x41c8_3b0e, 0xa20b_c7c6, 0x6d54_51fd],
+            ),
+            (
+                [0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344],
+                [0xa409_3822, 0x299f_31d0],
+                [0xd16c_fe09, 0x94fd_cceb, 0x5001_e420, 0x2412_6ea1],
+            ),
+        ];
+        let mut trial = Trial::new(client.clone());
+        let input = cases
+            .iter()
+            .flat_map(|(counter, key, _)| counter.iter().chain(key))
+            .copied();
+        let input = trial.upload(input.collect::<Vec<_>>());
+        let out = trial.upload(vec![0u32; 4 * cases.len()]);
+        trial.wait();
+        philox32_answers::launch(
+            &client,
+            grid(1),
+            CubeDim::new_1d(u32::try_from(cases.len()).unwrap()),
+            arg(&input),
+            arg(&out),
+        );
+        trial.wait();
+        let expected = cases
+            .iter()
+            .flat_map(|(.., answer)| *answer)
+            .collect::<Vec<_>>();
+        assert_eq!(trial.read::<u32>(&out), expected);
+    });
+}
+
 // Random codes and scales, a different factor pair per board and one board
 // that overflows. The 256x128 tiles reproduce v3 bit for bit, statuses included.
 #[test]
