@@ -741,7 +741,7 @@ pub(crate) fn settle(
 
 // The cube's peak and failure total, valid in unit zero.
 #[cube]
-fn share(maximum: f32, failures: u32, #[comptime] units: usize) -> (f32, u32) {
+pub(crate) fn share(maximum: f32, failures: u32, #[comptime] units: usize) -> (f32, u32) {
     let unit = ABSOLUTE_POS % units;
     let mut maxima = Shared::<[f32]>::new_slice(units);
     maxima[unit] = maximum;
@@ -766,18 +766,20 @@ pub(crate) fn ff_scan_parts(input: &[u16], peaks: &mut [f32], failures: &mut [u3
     }
 }
 
-// The outer scale and failures of a whole matrix from its parts.
+// One cube per board (or whole matrix) folds its equal share of the parts'
+// peaks and failures into the outer scale.
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_settle(peaks: &[f32], failures: &[u32], g: &mut [f32], bad: &mut [u32]) {
+    let parts = peaks.len() / g.len();
     let mut maximum = 0.0f32;
     let mut total = 0u32;
     let mut i = UNIT_POS as usize;
-    while i < peaks.len() {
-        maximum = maximum.max(peaks[i]);
-        total += failures[i];
+    while i < parts {
+        maximum = maximum.max(peaks[CUBE_POS * parts + i]);
+        total += failures[CUBE_POS * parts + i];
         i += REDUCE;
     }
-    settle(maximum, total, g, bad, 0usize, REDUCE);
+    settle(maximum, total, g, bad, CUBE_POS, REDUCE);
 }
 
 // Fold one or two independent count fields, each bounded by 2^30 elements.
