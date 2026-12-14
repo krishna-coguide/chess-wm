@@ -35,7 +35,8 @@ pub(crate) struct Dispatch {
 
 // Statuses below SHARED slots take aligned views of one zeroed slab. At the
 // next sync each slot becomes a 0/1 flag, so the single fold of the slab,
-// gaps included, stays far below 2^30. Larger statuses fold alone.
+// gaps included, stays far below 2^30. Larger statuses fold one level into
+// the slab first.
 const SLAB: usize = 1 << 18;
 const SHARED: usize = 1 << 16;
 
@@ -270,6 +271,24 @@ impl Dispatch {
     // Check every write before releasing scratch. Keep the folded evidence
     // on the device until the whole evaluation or update is ready.
     pub(crate) fn sync_writes(&mut self) -> io::Result<()> {
+        // Large flag statuses fold once into the open slab, so one fold
+        // finishes all of them.
+        for (values, limit) in std::mem::take(&mut self.statuses) {
+            if limit.is_some() {
+                self.statuses.push((values, limit));
+                continue;
+            }
+            let n = values.shape()[0].div_ceil(16 * REDUCE);
+            let next = self.bad(n)?;
+            ff_totals::launch(
+                &self.client,
+                grid(n)?,
+                CubeDim::new_1d(threads(REDUCE)),
+                arg(&values),
+                arg(&next),
+                1,
+            );
+        }
         let open = self.slab.take();
         self.seal(open)?;
         while let Some((mut values, limit)) = self.statuses.pop() {
@@ -1334,7 +1353,6 @@ impl Dispatch {
         };
         let out = self.empty::<u16>(x.shape()[0])?;
         self.project_shared(&activation, &[(down, Then::Skip(x, &out))], rows, scan)?;
-        self.sync_writes()?;
         return Ok((out, inv, z));
     }
 }
