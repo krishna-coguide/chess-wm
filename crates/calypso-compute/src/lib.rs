@@ -2,6 +2,7 @@ use cubecl::prelude::*;
 
 mod attention;
 mod expansion;
+mod grouped;
 mod position;
 mod rows;
 mod wide;
