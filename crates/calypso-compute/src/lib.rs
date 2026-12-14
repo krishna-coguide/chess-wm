@@ -1,5 +1,6 @@
 use cubecl::prelude::*;
 
+mod attention;
 mod expansion;
 mod rows;
 
