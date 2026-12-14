@@ -223,9 +223,9 @@ Worker and reviewer are roles inside the orchestrator skill.
   private games. The [operator](README.md#private-game-records) owns source
   verification, decompression, publication and integrity checks before reuse.
 - [crates/calypso-compute](crates/calypso-compute/src/lib.rs) owns the CubeCL
-  score row and private kernels for feedforward expansion and both gradients,
-  not device selection or task lifetime. [Check all three products](docs/calypso/performance.md#what-cubecl-supplies)
-  alongside centering. `nix build` packages only `chess-wm` without tests.
+  score row and private [feedforward kernels and gradients](docs/calypso/performance.md#what-cubecl-supplies),
+  including shared projections, normalization and skips. The application owns
+  device selection and task lifetime. `nix build` packages only `chess-wm` without tests.
   To check all members on stable,
   run `nix develop .#stable -c cargo test --locked --workspace`.
 - A new crate is a directory under `crates/`; the workspace takes every one.
@@ -294,26 +294,44 @@ set `system` to the printed store path and run
 `nix-env -p /nix/var/nix/profiles/system --set "$system"`, then
 `"$system/bin/switch-to-configuration" switch`. Reboot to load the new kernel.
 
-On x86_64-linux with pinned submodules and a local Nix sandbox, prepare
-[Calypso](docs/calypso/performance.md#what-cubecl-supplies) without a GPU, driver or toolkit:
+The optional [SM120 check](docs/calypso/performance.md#what-cubecl-supplies) requires prior acceptance of the
+[NVIDIA CUDA 12.8.1 license](https://docs.nvidia.com/cuda/archive/12.8.1/eula/index.html)
+for local NVIDIA GPU targeting. Nix supplies `libdevice.10.bc` from the unfree
+`cuda_nvcc` 12.8.93 via `CUDA_PATH` for the linked tests; it does not run nvcc.
+Don't distribute the SDK, package or PTX. Use x86_64-linux, pinned submodules
+and a local Nix sandbox. No GPU, driver or host toolkit is needed:
 `nix build --no-write-lock-file --no-link --print-out-paths -L --cores 4 .#calypso-sm120`.
 This stable package opts into `calypso-compute/cuda`; `just` and default builds don't.
-It verifies pinned Tracel LLVM and runs linked tests. Require `tests::lowers_scores_to_sm120`
-to pass and inspect `share/center_scores.ptx` under the printed path. With all inputs
+It verifies pinned Tracel LLVM and runs linked tests. Inspect all emitted PTX
+under `share/` at the printed path against the logs. With all inputs
 resident, repeat with `--offline --rebuild`; require identical output and no fetches.
-A cache hit alone cannot prove a local build. Review licenses before redistribution.
+A cache hit alone proves nothing about local builds. Device checks need separate approval.
 
 The build installs `libexec/calypso-compute-tests` under the printed path.
-Run it with `--exact scores_live_tests::centers_on_sm120` and require one
+Its wrapper sets `CUDA_PATH` to the same pinned input for runtime compilation.
+Run it with `--list`. For `scores_live_tests::centers_on_sm120` and each
+`expansion::live_tests` name below, run `--exact NAME` separately and require one
 ignored test, not zero matches. This confirms preparation, not GPU execution.
 
 Only with separate approval, verify the reviewed build and its full Nix closure
-on one isolated full RTX PRO 6000 Blackwell Server Edition. Enable just that
-ignored test in two fresh processes under external deadlines. In each run,
+on one isolated full RTX PRO 6000 Blackwell Server Edition. Enable just the
+score test in two fresh processes under external deadlines. In each run,
 trace all four launches to completion on the verified card. Require exact finite
 answers for synthetic Pilot and XL scores and direct feedback. Check the drain
 and shutdown message, clean exit and device release independently. Stop on
 failure or missing evidence.
+
+Only after the score check and with approval for expansion, use the same
+executable with `--exact --ignored --no-capture --test-threads=1 NAME`.
+Run `expansion::live_tests::pilot_on_sm120` first. Require driver JIT of the
+verified `sm_120a` products, matching results, one test passed, drain and
+shutdown, clean exit and device release before `expansion::live_tests::xl_on_sm120`.
+Check XL the same way. Stop on failure or missing evidence. Neither trial
+establishes production safety or speed.
+
+With separate approval, check `expansion::live_tests::feedforward_on_sm120`
+the same way. Require both the native down projection and the two-row
+Pilot time case, including all gradients and status checks.
 
 ## Testing and validation
 

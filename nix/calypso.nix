@@ -3,7 +3,9 @@
   src,
   cargoLock,
   fetchurl,
+  cuda_nvcc,
   autoPatchelfHook,
+  makeWrapper,
   stdenv,
   lib,
 }:
@@ -34,7 +36,10 @@ rustPlatform.buildRustPackage {
   buildFeatures = [ "cuda" ];
   cargoTestFlags = cargoBuildFlags;
   checkFlags = [ "--show-output" ];
-  nativeBuildInputs = [ autoPatchelfHook ];
+  nativeBuildInputs = [
+    autoPatchelfHook
+    makeWrapper
+  ];
   buildInputs = [ stdenv.cc.cc.lib ];
   env = {
     CUDARC_CUDA_VERSION = "12080";
@@ -63,6 +68,8 @@ rustPlatform.buildRustPackage {
   preCheck = ''
     cargo clippy --frozen --release --target x86_64-unknown-linux-gnu -j "$NIX_BUILD_CORES" \
       -p ${package.name} --features cuda --all-targets -- -D warnings
+    export CUDA_PATH=${cuda_nvcc}
+    test -s "$CUDA_PATH/nvvm/libdevice/libdevice.10.bc"
     CUBECL_DEBUG_PLIRON=$(mktemp -d)
     export CUBECL_DEBUG_PLIRON
   '';
@@ -84,6 +91,7 @@ rustPlatform.buildRustPackage {
     done
     install -Dm755 "$testbin" "$out/libexec/calypso-compute-tests"
     test -s "$out/libexec/calypso-compute-tests"
+    wrapProgram "$out/libexec/calypso-compute-tests" --set CUDA_PATH ${cuda_nvcc}
     runHook postInstall
   '';
 }
