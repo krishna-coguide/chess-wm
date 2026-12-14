@@ -293,30 +293,30 @@ impl Dispatch {
             |d: &mut Self, weights: &Block<Projection>, x: &TensorHandle, map| -> io::Result<_> {
                 let (norm, inv) = d.norm(x, &weights.read.gain, rows)?;
                 let (q, k, v) = d.project_read(&norm, &weights.read, rows)?;
-                let (joined, scores, next) = match map {
-                    None => (
-                        d.board_read(&model.shift, &q, &k, &v)?,
-                        Scores::Ordinary,
-                        None,
-                    ),
+                let (joined, [plain, turned], scores, next) = match map {
+                    None => {
+                        let (y, scans) = d.board_read(&model.shift, &q, &k, &v)?;
+                        (y, scans, Scores::Ordinary, None)
+                    }
                     Some(Map::Apply(e, bank)) => {
-                        let (y, saved) = d.board_map(&model.shift, &q, &k, &v, &e, bank)?;
-                        (y, Scores::Map(saved, bank), None)
+                        let (y, saved, scans) = d.board_map(&model.shift, &q, &k, &v, &e, bank)?;
+                        (y, scans, Scores::Map(saved, bank), None)
                     }
                     Some(Map::Route(e, bank)) => {
-                        let [y, saved, sc, a] =
+                        let ([y, saved, sc, a], scans) =
                             d.board_route(&model.shift, &q, &k, &v, &e, bank)?;
                         let next = d.route_map(&a, &sc, e, bank)?;
-                        (y, Scores::Map(saved, bank), Some(next))
+                        (y, scans, Scores::Map(saved, bank), Some(next))
                     }
                     Some(Map::Prepare) => {
-                        let (y, e) = d.board_prepare(&model.shift, &q, &k, &v)?;
-                        (y, Scores::Prepare, Some(MapUpdate { e, route: None }))
+                        let (y, e, scans) = d.board_prepare(&model.shift, &q, &k, &v)?;
+                        let next = Some(MapUpdate { e, route: None });
+                        (y, scans, Scores::Prepare, next)
                     }
                 };
                 let middle = d.empty::<u16>(x.shape()[0])?;
                 let o = [(&weights.read.o, Then::Skip(x, &middle))];
-                d.project_shared(&joined, &o, rows, None)?;
+                d.project_shared(&joined, &o, rows, Some(plain))?;
                 let (out, ff_inv, z) =
                     d.feed_forward(&middle, &weights.gain, &weights.up, &weights.down, rows)?;
                 let read = SavedRead {
@@ -326,6 +326,7 @@ impl Dispatch {
                     k,
                     v,
                     joined,
+                    scan: Some(turned),
                 };
                 let ff = Feed {
                     middle,

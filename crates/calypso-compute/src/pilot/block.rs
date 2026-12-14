@@ -1,4 +1,4 @@
-use super::dispatch::{Dispatch, Projection, Then, arg, grid, input, threads};
+use super::dispatch::{Dispatch, Projection, Scan, Then, arg, grid, input, threads};
 use super::model::{Block, Model, Read};
 use crate::KEYS;
 use crate::attention::square::{
@@ -9,6 +9,7 @@ use crate::attention::square::{
 use crate::attention::{
     CHANNELS, attn_backward, attn_dot, attn_history, attn_keys, attn_read, attn_shift,
 };
+use crate::expansion::{REDUCE, ff_settle_parts};
 use crate::grouped::{ff_cross, ff_cross_dx, ff_time, ff_time_dx};
 use crate::maps::WIDTH;
 use crate::position::{attn_rotate, attn_tag, attn_tags};
@@ -60,6 +61,8 @@ pub(crate) struct SavedRead {
     pub(crate) k: TensorHandle,
     pub(crate) v: TensorHandle,
     pub(crate) joined: TensorHandle,
+    // The rotated pack scan of joined, from its flash producer.
+    pub(crate) scan: Option<Scan>,
 }
 
 pub(crate) struct Feed {
@@ -436,6 +439,7 @@ impl Dispatch {
                     k,
                     v,
                     joined,
+                    scan: None,
                 },
             ))
         };
@@ -506,7 +510,7 @@ impl Dispatch {
     ) -> io::Result<TensorHandle> {
         let dy = self.empty::<u16>(read.joined.shape()[0])?;
         let o = [(&w.o, g, &grad.o, None, Then::Cast(&dy))];
-        self.shared_backward(&read.joined, None, &o, step, visit)?;
+        self.shared_backward(&read.joined, read.scan.clone(), &o, step, visit)?;
         return Ok(dy);
     }
 
@@ -588,6 +592,7 @@ impl Dispatch {
         gain: &TensorHandle,
         dgain: &TensorHandle,
         products: &[(&TensorHandle, &Projection, &TensorHandle)],
+        scans: Option<&[[Scan; 2]; 3]>,
         direct: Option<&TensorHandle>,
         step: u32,
         visit: usize,
@@ -599,9 +604,9 @@ impl Dispatch {
         let dn = if gain.shape()[0] == h {
             self.grouped_backward(&norm, inv.shape()[0], products)?
         } else {
-            let shared = products
-                .iter()
-                .map(|&(g, w, dw)| (w, g, dw, None, Then::Keep))
+            let shared = (0..)
+                .zip(products)
+                .map(|(i, &(g, w, dw))| (w, g, dw, scans.map(|s| &s[i]), Then::Keep))
                 .collect::<Vec<_>>();
             self.shared_backward(&norm, None, &shared, step, visit)?
         };
@@ -619,6 +624,7 @@ impl Dispatch {
         dq: &TensorHandle,
         dk: &TensorHandle,
         dv: &TensorHandle,
+        scans: Option<&[[Scan; 2]; 3]>,
         step: u32,
         visit: usize,
     ) -> io::Result<TensorHandle> {
@@ -632,6 +638,7 @@ impl Dispatch {
                 (dk, &w.k, &grad.k),
                 (dv, &w.v, &grad.v),
             ],
+            scans,
             Some(direct),
             step,
             visit,
@@ -652,6 +659,51 @@ impl Dispatch {
         return Ok(Feedback { direct, dy });
     }
 
+    // Parts of the pack scans that flash kernels write: one slab per scan of
+    // [board, head] parts, each slab at an aligned offset.
+    fn scan_parts(&mut self, scans: usize, n: usize) -> io::Result<[TensorHandle; 2]> {
+        let stride = self.scan_stride(n);
+        let peaks = self.empty::<f32>(scans.strict_mul(stride))?;
+        let failures = self.empty::<u32>(scans.strict_mul(stride))?;
+        return Ok([peaks, failures]);
+    }
+
+    fn scan_stride(&self, n: usize) -> usize {
+        let align = self.client.properties().memory.alignment as usize / size_of::<f32>();
+        return (n / (KEYS * CHANNELS)).next_multiple_of(align);
+    }
+
+    // Each scan's per-board outer scale and failures, as `ff_scan` writes them.
+    fn settle_scans<const S: usize>(
+        &mut self,
+        [peaks, failures]: &[TensorHandle; 2],
+        n: usize,
+    ) -> io::Result<[Scan; S]> {
+        let (d, ..) = self.size.shape();
+        let boards = n / KEYS.strict_mul(d);
+        let parts = n / (KEYS * CHANNELS);
+        let stride = self.scan_stride(n);
+        let mut scans = Vec::new();
+        for scan in 0..S {
+            let peaks = self.view::<f32>(peaks, scan * stride, parts)?;
+            let failures = self.view::<u32>(failures, scan * stride, parts)?;
+            let (g, bad) = self.board_scan(boards)?;
+            ff_settle_parts::launch(
+                &self.client,
+                grid(boards)?,
+                CubeDim::new_1d(threads(REDUCE)),
+                arg(&peaks),
+                arg(&failures),
+                arg(&g),
+                arg(&bad),
+            );
+            scans.push((g, bad));
+        }
+        return scans
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidData.into());
+    }
+
     // Y = softmax(Q Kᵀ / 8 + shift) V in BF16, without saved scores.
     pub(crate) fn board_read(
         &mut self,
@@ -659,11 +711,12 @@ impl Dispatch {
         q: &TensorHandle,
         k: &TensorHandle,
         v: &TensorHandle,
-    ) -> io::Result<TensorHandle> {
+    ) -> io::Result<(TensorHandle, [Scan; 2])> {
         let n = q.shape()[0];
         let (d, ..) = self.size.shape();
         let (_, cubes) = squares(n / KEYS.strict_mul(d), d);
         let y = self.empty::<u16>(n)?;
+        let found = self.scan_parts(2, n)?;
         let bad = self.bad(cubes)?;
         attn_square::launch(
             &self.client,
@@ -674,9 +727,11 @@ impl Dispatch {
             input::<u16>(v, n)?,
             arg(shift),
             arg(&y),
+            arg(&found[0]),
+            arg(&found[1]),
             arg(&bad),
         );
-        return Ok(y);
+        return Ok((y, self.settle_scans(&found, n)?));
     }
 
     // As board_read for the prepare block, which also writes the BF16 map
@@ -687,12 +742,13 @@ impl Dispatch {
         q: &TensorHandle,
         k: &TensorHandle,
         v: &TensorHandle,
-    ) -> io::Result<(TensorHandle, TensorHandle)> {
+    ) -> io::Result<(TensorHandle, TensorHandle, [Scan; 2])> {
         let n = q.shape()[0];
         let (d, ..) = self.size.shape();
         let (_, cubes) = squares(n / KEYS.strict_mul(d), d);
         let y = self.empty::<u16>(n)?;
         let map = self.empty::<u16>(n)?;
+        let found = self.scan_parts(2, n)?;
         let bad = self.bad(cubes)?;
         attn_square_prepare::launch(
             &self.client,
@@ -704,9 +760,12 @@ impl Dispatch {
             arg(shift),
             arg(&map),
             arg(&y),
+            arg(&found[0]),
+            arg(&found[1]),
             arg(&bad),
         );
-        return Ok((y, map));
+        let scans = self.settle_scans(&found, n)?;
+        return Ok((y, map, scans));
     }
 
     // As board_read with the map bias on one bank. Also returns that bank of
@@ -719,12 +778,13 @@ impl Dispatch {
         v: &TensorHandle,
         map: &TensorHandle,
         bank: usize,
-    ) -> io::Result<(TensorHandle, TensorHandle)> {
+    ) -> io::Result<(TensorHandle, TensorHandle, [Scan; 2])> {
         let n = q.shape()[0];
         let (d, ..) = self.size.shape();
         let (_, cubes) = squares(n / KEYS.strict_mul(d), d);
         let y = self.empty::<u16>(n)?;
         let saved = self.empty::<u16>(n / d * WIDTH)?;
+        let found = self.scan_parts(2, n)?;
         let bad = self.bad(cubes)?;
         attn_square_map::launch(
             &self.client,
@@ -737,10 +797,13 @@ impl Dispatch {
             input::<u16>(map, n)?,
             arg(&saved),
             arg(&y),
+            arg(&found[0]),
+            arg(&found[1]),
             arg(&bad),
             bank,
         );
-        return Ok((y, saved));
+        let scans = self.settle_scans(&found, n)?;
+        return Ok((y, saved, scans));
     }
 
     // As board_map for a route. Also returns the bank's fresh centered scores
@@ -753,7 +816,7 @@ impl Dispatch {
         v: &TensorHandle,
         map: &TensorHandle,
         bank: usize,
-    ) -> io::Result<[TensorHandle; 4]> {
+    ) -> io::Result<([TensorHandle; 4], [Scan; 2])> {
         let n = q.shape()[0];
         let (d, ..) = self.size.shape();
         let (_, cubes) = squares(n / KEYS.strict_mul(d), d);
@@ -761,6 +824,7 @@ impl Dispatch {
         let saved = self.empty::<u16>(n / d * WIDTH)?;
         let sc = self.empty::<f32>(n / d * WIDTH)?;
         let a = self.empty::<f32>(n / d * WIDTH)?;
+        let found = self.scan_parts(2, n)?;
         let bad = self.bad(cubes)?;
         attn_square_route::launch(
             &self.client,
@@ -775,10 +839,13 @@ impl Dispatch {
             arg(&sc),
             arg(&a),
             arg(&y),
+            arg(&found[0]),
+            arg(&found[1]),
             arg(&bad),
             bank,
         );
-        return Ok([y, saved, sc, a]);
+        let scans = self.settle_scans(&found, n)?;
+        return Ok(([y, saved, sc, a], scans));
     }
 
     // dS here includes any map feedback. Each flash cube sums its boards'
@@ -808,7 +875,7 @@ impl Dispatch {
             (Scores::Prepare, Some(MapFeedback::Prepare(h)), _) => Replay::Prepare(h),
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         };
-        let (dq, dk, dv) = self.square_backward(read, &feedback.dy, shifts, replay)?;
+        let ([dq, dk, dv], scans) = self.square_backward(read, &feedback.dy, shifts, replay)?;
         let dx = self.self_backward(
             &w.read,
             &grad.read,
@@ -817,21 +884,23 @@ impl Dispatch {
             &dq,
             &dk,
             &dv,
+            Some(&scans),
             step,
             visit,
         )?;
         return Ok((dx, ds));
     }
 
-    // BF16 dQ, dK and dV. Each cube leaves its board sum of dS in stripe
-    // parts; attn_shift adds stripes, then squares.
+    // BF16 dQ, dK and dV with their plain and rotated pack scans. Each cube
+    // leaves its board sum of dS in stripe parts; attn_shift adds stripes,
+    // then squares.
     fn square_backward(
         &mut self,
         read: &SavedRead,
         dy: &TensorHandle,
         (shift, dshift): (&TensorHandle, &TensorHandle),
         replay: Replay<'_>,
-    ) -> io::Result<(TensorHandle, TensorHandle, TensorHandle)> {
+    ) -> io::Result<([TensorHandle; 3], [[Scan; 2]; 3])> {
         let n = read.q.shape()[0];
         let (d, ..) = self.size.shape();
         let span = KEYS.strict_mul(d);
@@ -840,6 +909,7 @@ impl Dispatch {
         let (dq, dk, dv) = (dq?, dk?, dv?);
         self.sync_writes()?;
         let parts = self.empty::<f32>(stripes.strict_mul(span))?;
+        let found = self.scan_parts(6, n)?;
         let bad = self.bad(cubes)?;
         let (q, k, v) = (&read.q, &read.k, &read.v);
         let [q, k, v, dy] = [q, k, v, dy].map(|x| input::<u16>(x, n));
@@ -858,6 +928,8 @@ impl Dispatch {
                 arg(&dk),
                 arg(&dv),
                 arg(&parts),
+                arg(&found[0]),
+                arg(&found[1]),
                 arg(&bad),
             ),
             Replay::Map(saved, bank, ds, None) => attn_square_map_backward::launch(
@@ -875,6 +947,8 @@ impl Dispatch {
                 arg(&dv),
                 arg(&parts),
                 arg(ds),
+                arg(&found[0]),
+                arg(&found[1]),
                 arg(&bad),
                 bank,
             ),
@@ -895,6 +969,8 @@ impl Dispatch {
                 arg(&dv),
                 arg(&parts),
                 arg(ds),
+                arg(&found[0]),
+                arg(&found[1]),
                 arg(&bad),
                 bank,
             ),
@@ -912,6 +988,8 @@ impl Dispatch {
                 arg(&dk),
                 arg(&dv),
                 arg(&parts),
+                arg(&found[0]),
+                arg(&found[1]),
                 arg(&bad),
             ),
         }
@@ -926,7 +1004,14 @@ impl Dispatch {
             arg(dshift),
             arg(&bad),
         );
-        return Ok((dq, dk, dv));
+        let [plain_q, turned_q, plain_k, turned_k, plain_v, turned_v] =
+            self.settle_scans(&found, n)?;
+        let scans = [
+            [plain_q, turned_q],
+            [plain_k, turned_k],
+            [plain_v, turned_v],
+        ];
+        return Ok(([dq, dk, dv], scans));
     }
 
     fn slab_feedback(
@@ -997,6 +1082,7 @@ impl Dispatch {
             &w.gain,
             &g.gain,
             &[(&gq, &w.q, &g.q)],
+            None,
             Some(incoming),
             step,
             0,
@@ -1008,6 +1094,7 @@ impl Dispatch {
             &grad.history_gain,
             &[(&dk, &w.k, &g.k), (&dv, &w.v, &g.v)],
             None,
+            None,
             step,
             0,
         )?;
@@ -1018,7 +1105,9 @@ impl Dispatch {
         let (direct, gd) = self.feed_backward(w, g, &history.ff, &past, step, 0)?;
         let dy = self.output_backward(&w.read, &g.read, time, &gd, step, 0)?;
         let (dq, dk, dv) = self.slab_feedback(time, &dy, bounds, 1)?;
-        let dt = self.self_backward(&w.read, &g.read, time, &direct, &dq, &dk, &dv, step, 0)?;
+        let dt = self.self_backward(
+            &w.read, &g.read, time, &direct, &dq, &dk, &dv, None, step, 0,
+        )?;
         return Ok((board, dt));
     }
 }

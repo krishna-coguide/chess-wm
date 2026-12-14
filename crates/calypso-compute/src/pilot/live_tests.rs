@@ -145,9 +145,9 @@ fn check_bank(d: &mut Dispatch) {
         v[i - 6 * 1024] = 0x3f80;
     }
     let v = d.upload(v).unwrap();
-    let [route_y, _, sc, a] = d.board_route(&shift, &qk, &qk, &v, &e, 2).unwrap();
+    let ([route_y, _, sc, a], _) = d.board_route(&shift, &qk, &qk, &v, &e, 2).unwrap();
     let next = d.route_map(&a, &sc, e, 2).unwrap();
-    let (y, saved) = d.board_map(&shift, &qk, &qk, &v, &next.e, 2).unwrap();
+    let (y, saved, _) = d.board_map(&shift, &qk, &qk, &v, &next.e, 2).unwrap();
     let h = d.upload(h).unwrap();
     let b = d.zeros(n / 4).unwrap();
     let (t, transport) = next.route.as_ref().unwrap();

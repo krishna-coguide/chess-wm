@@ -1,6 +1,6 @@
 use super::{CHANNELS, OFFSETS};
 use crate::KEYS;
-use crate::expansion::{invalid, narrow, widen};
+use crate::expansion::{invalid, narrow, share, widen};
 use crate::maps::WIDTH;
 use crate::rows::report;
 use cubecl::prelude::barrier::{Barrier, copy_async};
@@ -265,7 +265,11 @@ fn products(
     dv: &mut [u16],
     base: usize,
     width: usize,
+    peaks: &mut [f32],
+    failures: &mut [u32],
+    part: usize,
 ) -> f32 {
+    let stride = peaks.len() / 6;
     // All planes finished reading V. P replaces it.
     sync_cube();
     publish_rows(a, &mut stage[3 * PADDED..4 * PADDED]);
@@ -276,6 +280,7 @@ fn products(
         result[i] /= 8.0;
     }
     let mut probe = store_bf16(&result, dq, base, width);
+    scan_held(&result, peaks, failures, part, 0, stride);
     // All planes finished reading K. dS replaces it.
     sync_cube();
     publish_rows(z, &mut stage[PADDED..2 * PADDED]);
@@ -288,6 +293,7 @@ fn products(
         true,
     );
     probe += store_bf16(&result, dv, base, width);
+    scan_held(&result, peaks, failures, part, 4, stride);
     tile(
         &stage[PADDED..2 * PADDED],
         &stage[0..PADDED],
@@ -300,6 +306,7 @@ fn products(
         result[i] /= 8.0;
     }
     probe += store_bf16(&result, dk, base, width);
+    scan_held(&result, peaks, failures, part, 2, stride);
     // Every plane has read all panels before the next board lands.
     sync_cube();
     return probe;
@@ -407,6 +414,82 @@ fn through_map(t: &mut Array<f32>, h: &[f32], base: usize, width: usize) {
     }
 }
 
+// The pack scans of the BF16 tile this thread just stored, as `ff_scan`
+// reads them: plain, then rotated over 16-row column groups. A group is
+// one column of one plane's rows: lane 4g+t holds rows g and g+8, so the
+// first three butterfly stages exchange lanes and the last stays in the
+// thread. Unit 0 writes this head's part of the board to scans `scan` and
+// `scan + 1`.
+#[cube]
+fn scan_held(
+    result: &Array<f32>,
+    peaks: &mut [f32],
+    failures: &mut [u32],
+    part: usize,
+    scan: usize,
+    stride: usize,
+) {
+    let lane = ABSOLUTE_POS % 32;
+    let g = lane / 4;
+    let mut plain = 0.0f32;
+    let mut plain_failures = 0u32;
+    // Bit c: column c of this thread's groups holds an invalid value.
+    let mut rejected = 0u32;
+    #[unroll]
+    for i in 0..32usize {
+        let value = widen(narrow(result[i]));
+        let failed = invalid(value);
+        plain_failures += select(failed, 1u32, 0u32);
+        plain = select(failed, plain, plain.max(value.abs()));
+        rejected |= select(failed, 1u32 << (i % 16) as u32, 0u32);
+    }
+    // A group with any invalid value is rejected whole.
+    rejected |= plane_shuffle_xor(rejected, 4u32);
+    rejected |= plane_shuffle_xor(rejected, 8u32);
+    rejected |= plane_shuffle_xor(rejected, 16u32);
+    let mut turned = 0.0f32;
+    let mut turned_failures = 0u32;
+    #[unroll]
+    for column in 0..16usize {
+        let mut x = Array::<f32>::new(2usize);
+        #[unroll]
+        for h in 0..2usize {
+            // Signs belong to source rows, as in `rotate`.
+            let negative = (0x7888usize >> (g + 8 * h)) & 1 == 1;
+            // The finite running peak chains the columns, which spills less.
+            let value = widen(narrow(result[h * 16 + column])) + turned * 0.0;
+            x[h] = value * select(negative, -0.25f32, 0.25f32);
+        }
+        #[unroll]
+        for stage in 0..3usize {
+            let mask = 4u32 << stage as u32;
+            let upper = (lane >> (2 + stage)) & 1 == 1;
+            #[unroll]
+            for h in 0..2usize {
+                let other = plane_shuffle_xor(x[h], mask);
+                x[h] = select(upper, other - x[h], x[h] + other);
+            }
+        }
+        let whole = (rejected >> column as u32) & 1 == 0;
+        #[unroll]
+        for h in 0..2usize {
+            let value = select(h == 0, x[0] + x[1], x[0] - x[1]);
+            let source = invalid(widen(narrow(result[h * 16 + column])));
+            let failed = select(whole, invalid(value), source);
+            turned_failures += select(failed, 1u32, 0u32);
+            turned = select(whole && !failed, turned.max(value.abs()), turned);
+        }
+    }
+    let (plain, plain_failures) = share(plain, plain_failures, UNITS);
+    let (turned, turned_failures) = share(turned, turned_failures, UNITS);
+    if UNIT_POS == 0 {
+        peaks[scan * stride + part] = plain;
+        failures[scan * stride + part] = plain_failures;
+        peaks[(scan + 1) * stride + part] = turned;
+        failures[(scan + 1) * stride + part] = turned_failures;
+    }
+}
+
 // Each cube's in-order board sum of FP32 dS, in the dS layout
 // [stripe, query, head, key] for attn_shift.
 #[cube]
@@ -475,7 +558,9 @@ pub(crate) fn publish_rows(values: &Array<f32>, panel: &mut [u16]) {
 }
 
 // Grid: heads x stripes. Cube (stripe, head) reads boards stripe, stripe +
-// stripes, ... of one head. Status per cube.
+// stripes, ... of one head. Status per cube. Peaks and failures hold equal
+// slabs of [board, head] scan parts: Y plain and rotated here; dQ, dK and dV
+// each plain and rotated in the backward kernels.
 #[cube(launch, no_contraction)]
 pub(crate) fn attn_square(
     q: &[u16],
@@ -483,6 +568,8 @@ pub(crate) fn attn_square(
     v: &[u16],
     shift: &[f32],
     y: &mut [u16],
+    peaks: &mut [f32],
+    failures: &mut [u32],
     bad: &mut [u32],
 ) {
     let heads = shift.len() / OFFSETS;
@@ -518,6 +605,9 @@ pub(crate) fn attn_square(
             y,
             row_base(first, width),
             width,
+            peaks,
+            failures,
+            board * heads + head,
         );
         board += stripes;
     }
@@ -535,6 +625,8 @@ pub(crate) fn attn_square_map(
     map: &[u16],
     saved: &mut [u16],
     y: &mut [u16],
+    peaks: &mut [f32],
+    failures: &mut [u32],
     bad: &mut [u32],
     #[comptime] bank: usize,
 ) {
@@ -571,7 +663,18 @@ pub(crate) fn attn_square_map(
             copy_map(map, base, width, saved, target);
         }
         probe += softmax_rows(&mut a);
-        probe += read(&a, stage.as_slice(), &landed, y, base, width);
+        let part = board * heads + head;
+        probe += read(
+            &a,
+            stage.as_slice(),
+            &landed,
+            y,
+            base,
+            width,
+            peaks,
+            failures,
+            part,
+        );
         board += stripes;
     }
     report(invalid(probe), bad, UNITS);
@@ -591,6 +694,8 @@ pub(crate) fn attn_square_route(
     sc: &mut [f32],
     a_bank: &mut [f32],
     y: &mut [u16],
+    peaks: &mut [f32],
+    failures: &mut [u32],
     bad: &mut [u32],
     #[comptime] bank: usize,
 ) {
@@ -631,7 +736,18 @@ pub(crate) fn attn_square_route(
         if biased {
             store_f32(&a, a_bank, target);
         }
-        probe += read(&a, stage.as_slice(), &landed, y, base, width);
+        let part = board * heads + head;
+        probe += read(
+            &a,
+            stage.as_slice(),
+            &landed,
+            y,
+            base,
+            width,
+            peaks,
+            failures,
+            part,
+        );
         board += stripes;
     }
     report(invalid(probe), bad, UNITS);
@@ -647,6 +763,8 @@ pub(crate) fn attn_square_prepare(
     shift: &[f32],
     map: &mut [u16],
     y: &mut [u16],
+    peaks: &mut [f32],
+    failures: &mut [u32],
     bad: &mut [u32],
 ) {
     let heads = shift.len() / OFFSETS;
@@ -679,7 +797,18 @@ pub(crate) fn attn_square_prepare(
         probe += centered_tanh(&a, &mut t);
         probe += store_bf16(&t, map, base, width);
         probe += softmax_rows(&mut a);
-        probe += read(&a, stage.as_slice(), &landed, y, base, width);
+        let part = board * heads + head;
+        probe += read(
+            &a,
+            stage.as_slice(),
+            &landed,
+            y,
+            base,
+            width,
+            peaks,
+            failures,
+            part,
+        );
         board += stripes;
     }
     report(invalid(probe), bad, UNITS);
@@ -722,11 +851,16 @@ fn read(
     y: &mut [u16],
     base: usize,
     width: usize,
+    peaks: &mut [f32],
+    failures: &mut [u32],
+    part: usize,
 ) -> f32 {
     landed.arrive_and_wait();
     let mut result = Array::<f32>::new(32usize);
     tile_held(a, &stage[2 * PADDED..3 * PADDED], &mut result);
     let probe = store_bf16(&result, y, base, width);
+    let stride = peaks.len() / 2;
+    scan_held(&result, peaks, failures, part, 0, stride);
     // Every plane has read Q, K and V before the next board lands.
     sync_cube();
     return probe;
@@ -744,6 +878,8 @@ pub(crate) fn attn_square_backward(
     dk: &mut [u16],
     dv: &mut [u16],
     parts: &mut [f32],
+    peaks: &mut [f32],
+    failures: &mut [u32],
     bad: &mut [u32],
 ) {
     let heads = shift.len() / OFFSETS;
@@ -798,6 +934,9 @@ pub(crate) fn attn_square_backward(
             dv,
             row_base(first, width),
             width,
+            peaks,
+            failures,
+            board * heads + head,
         );
         board += stripes;
     }
@@ -820,6 +959,8 @@ pub(crate) fn attn_square_prepare_backward(
     dk: &mut [u16],
     dv: &mut [u16],
     parts: &mut [f32],
+    peaks: &mut [f32],
+    failures: &mut [u32],
     bad: &mut [u32],
 ) {
     let heads = shift.len() / OFFSETS;
@@ -871,7 +1012,20 @@ pub(crate) fn attn_square_prepare_backward(
             z[i] += g[i];
             total[i] += z[i];
         }
-        probe += products(&a, &z, stage.as_mut_slice(), dq, dk, dv, base, width);
+        let part = board * heads + head;
+        probe += products(
+            &a,
+            &z,
+            stage.as_mut_slice(),
+            dq,
+            dk,
+            dv,
+            base,
+            width,
+            peaks,
+            failures,
+            part,
+        );
         board += stripes;
     }
     let base = row_base(stripe * KEYS * width + head * CHANNELS, width);
@@ -894,6 +1048,8 @@ pub(crate) fn attn_square_map_backward(
     dv: &mut [u16],
     parts: &mut [f32],
     ds: &mut [f32],
+    peaks: &mut [f32],
+    failures: &mut [u32],
     bad: &mut [u32],
     #[comptime] bank: usize,
 ) {
@@ -957,6 +1113,9 @@ pub(crate) fn attn_square_map_backward(
             dv,
             row_base(first, width),
             width,
+            peaks,
+            failures,
+            board * heads + head,
         );
         board += stripes;
     }
@@ -983,6 +1142,8 @@ pub(crate) fn attn_square_route_backward(
     dv: &mut [u16],
     parts: &mut [f32],
     ds: &mut [f32],
+    peaks: &mut [f32],
+    failures: &mut [u32],
     bad: &mut [u32],
     #[comptime] bank: usize,
 ) {
@@ -1050,6 +1211,9 @@ pub(crate) fn attn_square_route_backward(
             dv,
             row_base(first, width),
             width,
+            peaks,
+            failures,
+            board * heads + head,
         );
         board += stripes;
     }
@@ -1068,41 +1232,43 @@ mod tests {
         let setup = || test_support::setup(128);
         let (settings, device, target) = setup();
         let forward = attn_square::AttnSquare::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+            BUFFER,
         );
         let (settings, device, target) = setup();
         let backward = attn_square_backward::AttnSquareBackward::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-            BUFFER, BUFFER, BUFFER,
+            BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
         );
         let (settings, device, target) = setup();
         let map = attn_square_map::AttnSquareMap::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-            BUFFER, 1,
+            BUFFER, BUFFER, BUFFER, 1,
         );
         let (settings, device, target) = setup();
         let map_backward = attn_square_map_backward::AttnSquareMapBackward::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-            BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1,
+            BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1,
         );
         let (settings, device, target) = setup();
         let route = attn_square_route::AttnSquareRoute::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-            BUFFER, BUFFER, BUFFER, 1,
+            BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1,
         );
         let (settings, device, target) = setup();
         let route_backward = attn_square_route_backward::AttnSquareRouteBackward::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-            BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1,
+            BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1,
         );
         let (settings, device, target) = setup();
         let prepare = attn_square_prepare::AttnSquarePrepare::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+            BUFFER, BUFFER,
         );
         let (settings, device, target) = setup();
         let prepare_backward = attn_square_prepare_backward::AttnSquarePrepareBackward::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-            BUFFER, BUFFER, BUFFER, BUFFER,
+            BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
         );
         return [
             define_kernel(&forward).unwrap(),
@@ -1157,48 +1323,60 @@ mod tests {
             prepare,
             prepare_backward,
         ] = kernels();
-        let read = [ReadOnly, ReadOnly, ReadOnly, ReadOnly];
-        let reverse = [WriteOnly, WriteOnly, WriteOnly, WriteOnly, WriteOnly];
+        let read = [ReadOnly; 4];
+        let scanned = [WriteOnly; 3];
         for (name, kernel, access) in [
             (
                 "attn_square",
                 forward,
-                [read.as_slice(), &[WriteOnly; 2]].concat(),
+                [read.as_slice(), &[WriteOnly], &[WriteOnly; 3]].concat(),
             ),
             (
                 "attn_square_backward",
                 backward,
-                [read.as_slice(), &[ReadOnly], &reverse].concat(),
+                [read.as_slice(), &[ReadOnly], &scanned, &[WriteOnly; 4]].concat(),
             ),
             (
                 "attn_square_map bank=1",
                 map,
-                [read.as_slice(), &[ReadOnly], &[WriteOnly; 3]].concat(),
+                [
+                    read.as_slice(),
+                    &[ReadOnly, WriteOnly, WriteOnly],
+                    &[WriteOnly; 3],
+                ]
+                .concat(),
             ),
             (
                 "attn_square_map_backward bank=1",
                 map_backward,
-                [read.as_slice(), &[ReadOnly; 2], &reverse, &[WriteOnly]].concat(),
+                [read.as_slice(), &[ReadOnly; 2], &scanned, &[WriteOnly; 5]].concat(),
             ),
             (
                 "attn_square_route bank=1",
                 route,
-                [read.as_slice(), &[ReadOnly], &[WriteOnly; 5]].concat(),
+                [
+                    read.as_slice(),
+                    &[ReadOnly],
+                    &[WriteOnly; 3],
+                    &[WriteOnly],
+                    &[WriteOnly; 3],
+                ]
+                .concat(),
             ),
             (
                 "attn_square_route_backward bank=1",
                 route_backward,
-                [read.as_slice(), &[ReadOnly; 4], &reverse, &[WriteOnly]].concat(),
+                [read.as_slice(), &[ReadOnly; 4], &scanned, &[WriteOnly; 5]].concat(),
             ),
             (
                 "attn_square_prepare",
                 prepare,
-                [read.as_slice(), &[WriteOnly; 3]].concat(),
+                [read.as_slice(), &[WriteOnly, WriteOnly], &[WriteOnly; 3]].concat(),
             ),
             (
                 "attn_square_prepare_backward",
                 prepare_backward,
-                [read.as_slice(), &[ReadOnly; 2], &reverse].concat(),
+                [read.as_slice(), &[ReadOnly; 2], &scanned, &[WriteOnly; 4]].concat(),
             ),
         ] {
             println!("{name}");
