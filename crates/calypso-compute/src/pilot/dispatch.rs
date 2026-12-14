@@ -771,6 +771,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lowers_zero_to_sm120() {
+        use crate::test_support::{BUFFER, compile, setup};
+        use BufferIOAttr::WriteOnly;
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = zero::Zero::new(settings, device, target, BUFFER);
+        compile(define_kernel(&kernel).unwrap(), &[WriteOnly]);
+    }
+
+    #[test]
     fn addresses_gradient_draws() {
         for (step, matrix, visit, expected) in [
             (0, 0, 0, None),

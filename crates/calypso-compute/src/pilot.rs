@@ -1002,6 +1002,36 @@ mod tests {
     use std::io::ErrorKind;
 
     #[test]
+    fn lowers_visits_to_sm120() {
+        use crate::test_support::{BUFFER, compile, setup};
+        use BufferIOAttr::{ReadOnly, ReadWrite, WriteOnly};
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = recall::Recall::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel =
+            recall_backward::RecallBackward::new(settings, device, target, BUFFER, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadWrite, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = merge_visits::MergeVisits::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+    }
+
+    #[test]
     fn samples_visits_per_update() {
         // Philox4x32-10 with counter [step,0,0,0] and key [0,1] gives
         // first words 3438479210, 2671459428 and 3625778440 respectively.

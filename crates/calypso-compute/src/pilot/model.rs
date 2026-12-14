@@ -582,6 +582,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lowers_inputs_to_sm120() {
+        use crate::test_support::{BUFFER, compile, setup};
+        use BufferIOAttr::{ReadOnly, WriteOnly};
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel =
+            initialize::Initialize::new(settings, device, target, BUFFER, BUFFER, BUFFER, ());
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = pad::Pad::new(settings, device, target, BUFFER, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel =
+            position::Position::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = history::History::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(64);
+        let kernel = event_feedback::EventFeedback::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(64);
+        let kernel = board_feedback::BoardFeedback::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly],
+        );
+    }
+
+    #[test]
     fn packs_aligned_groups() {
         let model = layout();
         let (groups, _) = model.offsets.as_chunks::<2>();

@@ -178,10 +178,31 @@ mod tests {
         }
     }
 
-    const PRODUCTS: [(usize, usize, bool, bool); 6] = [
+    // Fixed features need only a forward product and a weight gradient.
+    const PRODUCTS: [(usize, usize, bool, bool); 26] = [
+        (64, 256, false, false),
+        (64, 256, false, true),
+        (128, 128, false, false),
+        (128, 128, true, false),
+        (128, 128, false, true),
         (128, 256, false, false),
         (128, 256, true, false),
         (128, 256, false, true),
+        (256, 128, false, false),
+        (256, 128, true, false),
+        (256, 128, false, true),
+        (256, 256, false, false),
+        (256, 256, true, false),
+        (256, 256, false, true),
+        (256, 384, false, false),
+        (256, 384, true, false),
+        (256, 384, false, true),
+        (256, 512, false, false),
+        (256, 512, true, false),
+        (256, 512, false, true),
+        (512, 256, false, false),
+        (512, 256, true, false),
+        (512, 256, false, true),
         (1024, 256, false, false),
         (1024, 256, true, false),
         (1024, 256, false, true),
