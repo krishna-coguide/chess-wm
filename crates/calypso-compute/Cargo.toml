@@ -6,10 +6,12 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-cuda = ["cubecl/cuda"]
+cuda = ["cubecl/cuda", "dep:game", "dep:game-records"]
 
 [dependencies]
 cubecl.workspace = true
+game = { workspace = true, optional = true }
+game-records = { workspace = true, optional = true }
 
 [lints]
 workspace = true

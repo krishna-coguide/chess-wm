@@ -2,6 +2,9 @@ use cubecl::prelude::*;
 
 mod expansion;
 
+#[cfg(feature = "cuda")]
+mod pilot;
+
 #[cfg(test)]
 mod test_support;
 
