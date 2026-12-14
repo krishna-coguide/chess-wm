@@ -22,7 +22,7 @@ let
     url = "${url}/linux-x64.checksums.json";
     hash = "sha256-V3gLlscC0qxZXFLaYZYVSUUGSLjRj1uBt6HQavqDaC0=";
   };
-  cargoBuildFlags = [
+  cargoTestFlags = [
     "--locked"
     "-p"
     package.name
@@ -32,9 +32,12 @@ in
 rustPlatform.buildRustPackage {
   pname = "calypso-sm120";
   inherit (package) version;
-  inherit src cargoLock cargoBuildFlags;
+  inherit src cargoLock cargoTestFlags;
   buildFeatures = [ "cuda" ];
-  cargoTestFlags = cargoBuildFlags;
+  cargoBuildFlags = cargoTestFlags ++ [
+    "--example"
+    "train"
+  ];
   checkFlags = [ "--show-output" ];
   nativeBuildInputs = [
     autoPatchelfHook
@@ -92,6 +95,9 @@ rustPlatform.buildRustPackage {
     install -Dm755 "$testbin" "$out/libexec/calypso-compute-tests"
     test -s "$out/libexec/calypso-compute-tests"
     wrapProgram "$out/libexec/calypso-compute-tests" --set CUDA_PATH ${cuda_nvcc}
+    install -Dm755 target/x86_64-unknown-linux-gnu/release/examples/train "$out/bin/train"
+    test -s "$out/bin/train"
+    wrapProgram "$out/bin/train" --set CUDA_PATH ${cuda_nvcc}
     runHook postInstall
   '';
 }

@@ -41,7 +41,7 @@ fn write_bf16(value: f32, rejected: bool, out: &mut [u16], i: usize) -> bool {
 }
 
 #[cube]
-fn store(value: f32, rejected: bool, out: &mut [u16], bad: &mut [u32]) {
+pub(crate) fn store(value: f32, rejected: bool, out: &mut [u16], bad: &mut [u32]) {
     let failed = write_bf16(value, rejected, out, ABSOLUTE_POS);
     report(failed, bad);
 }

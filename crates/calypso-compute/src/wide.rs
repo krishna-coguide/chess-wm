@@ -2,7 +2,7 @@ use crate::expansion::{count, invalid};
 use cubecl::prelude::*;
 
 // Only the real slot count M can tail: rows in X Wᵀ and G W, depth in Gᵀ X.
-// Widths are multiples of 128. Even rounding M up to 16 fits 2^30 elements.
+// Widths are multiples of 64. Even rounding M up to 16 fits 2^30 elements.
 #[cube]
 fn operand(input: &[u16], row: usize, k: usize, width: usize, #[comptime] turn: bool) -> u16 {
     let index = if comptime!(turn) {

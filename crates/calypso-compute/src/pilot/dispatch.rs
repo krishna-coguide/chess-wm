@@ -18,17 +18,18 @@ pub(crate) const H: usize = 128;
 // The largest Pilot array is the board FF pre-activation.
 const ELEMENTS: usize = 64 * BATCH_ROOTS * (2 * D);
 
-// One caller and stream. Never rebind a write for another write until read_totals:
+// One caller and stream. Never rebind a write for another write until sync_writes:
 // a successful overwrite can clear the claim on a failed launch.
 pub(crate) struct Dispatch {
     pub(crate) client: Client,
     writes: Vec<Handle>,
     statuses: Vec<(TensorHandle, Option<u32>)>,
+    totals: Vec<(Handle, Option<u32>)>,
     pub(crate) underflows: u64,
     pub(crate) clips: u64,
 }
 
-fn threads(units: usize) -> u32 {
+pub(crate) fn threads(units: usize) -> u32 {
     return u32::try_from(units).expect("Pilot cube widths fit in u32");
 }
 
@@ -95,6 +96,7 @@ impl Dispatch {
             client: client.clone(),
             writes: Vec::new(),
             statuses: Vec::new(),
+            totals: Vec::new(),
             underflows: 0,
             clips: 0,
         });
@@ -129,7 +131,48 @@ impl Dispatch {
         {
             return Err(ErrorKind::InvalidData.into());
         }
-        self.writes.push(handle.clone());
+        let tensor = TensorHandle::new_contiguous([n], handle, T::cube_type());
+        self.write(&tensor);
+        return Ok(tensor);
+    }
+
+    pub(crate) fn write(&mut self, tensor: &TensorHandle) {
+        self.writes.push(tensor.handle.clone());
+    }
+
+    // Both offsets add to the original handle. Its end can already trim
+    // allocator padding. Trim further to scope lengths and failure claims.
+    pub(crate) fn view<T: CubeElement>(
+        &self,
+        parent: &TensorHandle,
+        start: usize,
+        n: usize,
+    ) -> io::Result<TensorHandle> {
+        let len = parent.shape()[0];
+        if parent.dtype != T::cube_type()
+            || parent.handle.offset_start.unwrap_or(0) != 0
+            || start >= len
+            || n == 0
+            || n > len.strict_sub(start)
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let bytes = |count: usize| {
+            u64::try_from(count.strict_mul(size_of::<T>())).expect("Pilot tensors fit in u64")
+        };
+        let offset = bytes(start);
+        if !offset.is_multiple_of(self.client.properties().memory.alignment) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let tail = len.strict_sub(start).strict_sub(n);
+        let handle = parent
+            .handle
+            .clone()
+            .offset_start(offset)
+            .offset_end(bytes(tail));
+        if handle.size_in_used() != bytes(n) {
+            return Err(ErrorKind::InvalidData.into());
+        }
         return Ok(TensorHandle::new_contiguous([n], handle, T::cube_type()));
     }
 
@@ -157,9 +200,9 @@ impl Dispatch {
         return Ok(counts);
     }
 
-    pub(crate) fn read_totals(&mut self) -> io::Result<()> {
-        let mut totals = Vec::new();
-        let mut limits = Vec::new();
+    // Check every write before releasing scratch. Keep the folded evidence
+    // on the device until the whole evaluation or update is ready.
+    pub(crate) fn sync_writes(&mut self) -> io::Result<()> {
         while let Some((mut values, limit)) = self.statuses.pop() {
             let fields = if limit.is_some() { 2 } else { 1 };
             while values.shape()[0] > fields {
@@ -176,22 +219,36 @@ impl Dispatch {
                 );
                 values = next;
             }
-            totals.push(values.handle);
-            limits.push(limit);
+            self.totals.push((values.handle, limit));
         }
-        block_on(self.client.sync_buffers(&self.writes)).map_err(io::Error::other)?;
-        if !totals.is_empty() {
-            let results = self.client.read(totals).map_err(io::Error::other)?;
-            if results.len() != limits.len() {
-                return Err(ErrorKind::UnexpectedEof.into());
-            }
-            for (bytes, limit) in results.into_iter().zip(limits) {
-                let (low, high) = read_status(&bytes, limit)?;
-                self.underflows = self.underflows.strict_add(low);
-                self.clips = self.clips.strict_add(high);
-            }
+        if !self.writes.is_empty() {
+            block_on(self.client.sync_buffers(&self.writes)).map_err(io::Error::other)?;
+            self.writes.clear();
         }
-        self.writes.clear();
+        return Ok(());
+    }
+
+    // A failed candidate must be discarded, never published or reused.
+    pub(crate) fn read_totals(&mut self) -> io::Result<()> {
+        self.sync_writes()?;
+        if self.totals.is_empty() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let handles = self.totals.iter().map(|(h, _)| h.clone()).collect();
+        let results = self.client.read(handles).map_err(io::Error::other)?;
+        if results.len() != self.totals.len() {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        let mut underflows = self.underflows;
+        let mut clips = self.clips;
+        for (bytes, (_, limit)) in results.into_iter().zip(&self.totals) {
+            let (low, high) = read_status(&bytes, *limit)?;
+            underflows = underflows.strict_add(low);
+            clips = clips.strict_add(high);
+        }
+        self.underflows = underflows;
+        self.clips = clips;
+        self.totals.clear();
         return Ok(());
     }
 }
@@ -258,7 +315,10 @@ impl Dispatch {
         native: bool,
     ) -> io::Result<Projection> {
         let board = [(D, D), (D, 2 * D), (2 * D, D)].contains(&(i, o));
-        if !board && (native || ![(64, D), (H, H), (H, D), (D, H), (D, 384)].contains(&(i, o))) {
+        if !board
+            && (native
+                || ![(64, D), (H, H), (H, D), (D, H), (D, crate::policy::WIDTH)].contains(&(i, o)))
+        {
             return Err(ErrorKind::InvalidInput.into());
         }
         let n = i.strict_mul(o);
@@ -454,7 +514,7 @@ impl Dispatch {
         );
         let update = self.project(&activation, down, rows)?;
         let out = self.skip(x, &update)?;
-        self.read_totals()?;
+        self.sync_writes()?;
         return Ok((out, inv, z));
     }
 }

@@ -10,7 +10,7 @@ player. The `chess-wm` binary only starts, logs and stops.
  crates/game/         checked replay, decision inputs and legal move selection
  crates/game-records/ private monthly selection and whole-game replay
  crates/calypso-compute/
-                      centers board scores and their gradients over keys
+                      CubeCL kernels and opt-in Pilot scoring
  libs/                every direct dependency, a git submodule at a release tag
  nix/                 the dev shells' tools: Prime Agent, the Firecrawl CLI
  skills/              agent skills: planner, orchestrator, orchestration-lead, ...
@@ -153,6 +153,30 @@ For every ply `t` from zero, including forced and last moves, use only
 `record.decisions[t].rows` (current and up to three previous boards in mover
 frame, actual side). The mover-frame `target` is for loss only. No future
 length, other games, metadata or legal hints. See [one decision](docs/calypso/player.md#one-decision).
+
+## Pilot scoring
+
+With separate approval, use the [SM120 package and device checks](AGENTS.md#development-environment)
+on one isolated full RTX PRO 6000 Blackwell Server Edition. This is a finite
+score run, not training. Use the lead's verified, frozen Stockfish self-play
+samples outside Git: 4,096 whole training games and 64 different games from
+validation, in the one-game-per-line UCI format above. Leave test untouched.
+Check private hashes before reuse; the scorer cannot prove provenance.
+
+Use a clean, private working directory and environment, warnings enabled,
+no optional CubeCL logging, unprotected swap or core dumps. With `out` the
+verified package path, run separately under external deadlines:
+
+```bash
+"$out/bin/train" score sample.uci
+"$out/bin/train" score reserved.uci
+```
+
+Each run scores the first 64 games at three visits. It prints the decision
+count, total loss in nats and mean per decision across all 20,480 move choices.
+Require the approved device at CUDA index zero, matching PCI address, finite
+results, successful drain and shutdown, clean diagnostics, exit and device
+release. Reject the run on failure or missing evidence.
 
 ## Skills
 
