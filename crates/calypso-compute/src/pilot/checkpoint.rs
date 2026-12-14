@@ -113,7 +113,7 @@ fn xl_size() -> u32 {
 
 // Version 2: XL header and the exact list prefix, then the same three
 // FP32 slabs as Pilot. The cursor points past committed games, not read-ahead.
-#[derive(Default, PartialEq)]
+#[derive(Default)]
 pub(super) struct Progress {
     pub file: usize,
     pub line: u64,
@@ -238,7 +238,10 @@ mod tests {
             assert_eq!(loaded.is_ok(), ok, "{version} {roots} {moves} {len}");
             if let Ok((p, step, multiplier)) = loaded {
                 assert_eq!((step, multiplier.to_bits()), (2, 0.5f64.to_bits()));
-                assert!(p == saved);
+                let mut again = Vec::new();
+                p.write_header(&mut again, roots, moves, multiplier, step)
+                    .unwrap();
+                assert_eq!(again, bytes);
             }
         }
     }

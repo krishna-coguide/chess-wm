@@ -369,6 +369,10 @@ source counts. Prefetch checks the compressed hash, decodes and checks
 the plain copy before publishing it. It keeps the current and next training
 file from the last sealed cursor, plus validation files in
 `/data/calypso-xl/data/heldout`.
+The trainer checks markers and the list prefix at each file boundary and
+save. A marker on a later training file or a held-out file, or a changed
+prefix, seals the work since the last save before exit 65; a marker on a
+file already read stops without a save.
 A `.bad` marker needs investigation. Stop training and check the stage
 with the data team. Remove the bad local file, its `.sha256` and marker,
 then let prefetch verify a fresh copy before resuming.

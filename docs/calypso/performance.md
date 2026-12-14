@@ -635,8 +635,8 @@ for the [run](../../README.md#xl-run). Do not ramp either one.
 Use each peak below times the chosen multiplier times one
 [schedule factor](../../crates/calypso-compute/src/pilot/run.rs). Compare
 0.5, 1 and 2 on the same first-stage prefix using held-out loss; discard
-probe weights. Count real moves and games through the current update,
-including skips. Warm up linearly from zero to 1 over 2²¹ moves, so an
+probe weights. Count real moves through the current update, including
+skips. Warm up linearly from zero to 1 over 2²¹ moves, so an
 8,192-move first update gets 1/256. Stay at 1 after warmup, without
 resetting between stages. Only a separate evaluation copy cools down. For
 its `D` applied updates multiply the factor by `(D−k)/D`, where `k` starts
