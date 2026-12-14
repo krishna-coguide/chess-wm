@@ -1,4 +1,4 @@
-use crate::expansion::{UNITS, count, invalid, narrow, widen};
+use crate::expansion::{PLANE, UNITS, count, invalid, narrow, widen};
 use cubecl::prelude::*;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
@@ -54,19 +54,29 @@ pub(crate) fn ff_gelu(z: &[f32], out: &mut [u16], bad: &mut [u32]) {
     store(gelu(x, e), invalid(x), out, bad);
 }
 
+// Rebuild the forward BF16 activation from the same Z while reversing it.
 #[cube(launch, no_contraction)]
-pub(crate) fn ff_gelu_backward(z: &[f32], g: &[f32], out: &mut [u16], bad: &mut [u32]) {
-    let x = z[ABSOLUTE_POS];
-    let dy = g[ABSOLUTE_POS];
+pub(crate) fn ff_gelu_backward(
+    z: &[f32],
+    g: &[f32],
+    activation: &mut [u16],
+    out: &mut [u16],
+    bad: &mut [u32],
+) {
+    let i = ABSOLUTE_POS;
+    let x = z[i];
+    let dy = g[i];
     let t = x.clamp(-TAIL, TAIL);
     let e = Erf::erf(t * FRAC_1_SQRT_2);
     let b = ((-0.5f32 * t) * t).exp();
-    store(
+    let forward = write_bf16(gelu(x, e), invalid(x), activation, i);
+    let reverse = write_bf16(
         gelu_backward(x, dy, e, b),
         invalid(x) || invalid(dy),
         out,
-        bad,
+        i,
     );
+    report(forward || reverse, bad, UNITS);
 }
 
 #[cube]
@@ -132,14 +142,39 @@ pub(crate) fn ff_norm(x: &[u16], gain: &[f32], y: &mut [u16], inv: &mut [f32], b
     report(failed, bad, UNITS);
 }
 
+// Up to three input gradients join as ((first + second) + third).
+#[cube]
+fn joined(first: &[f32], second: &[f32], third: &[f32], i: usize, #[comptime] terms: usize) -> f32 {
+    let pair = if comptime!(terms > 1) {
+        add(first[i], second[i])
+    } else {
+        first[i]
+    };
+    let sum = if comptime!(terms > 2) {
+        add(pair, third[i])
+    } else {
+        pair
+    };
+    return sum;
+}
+
+// A residual adds the direct path after the reverse; a cast also stores
+// the BF16 copy of the result for the next product.
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_norm_backward(
     x: &[u16],
     gain: &[f32],
     inv: &[f32],
-    dy: &[f32],
+    first: &[f32],
+    second: &[f32],
+    third: &[f32],
+    direct: &[f32],
     dx: &mut [f32],
+    g: &mut [u16],
     bad: &mut [u32],
+    #[comptime] terms: usize,
+    #[comptime] residual: bool,
+    #[comptime] cast: bool,
 ) {
     let width = gain.len();
     let start = CUBE_POS * width;
@@ -149,30 +184,64 @@ pub(crate) fn ff_norm_backward(
     for step in 0..width / UNITS {
         let c = step * UNITS + unit;
         let i = start + c;
-        dot += scaled(widen(x[i]), a, dy[i] * gain[c]);
+        let dy = joined(first, second, third, i, terms);
+        dot += scaled(widen(x[i]), a, dy * gain[c]);
     }
     let mean = cube_sum(dot, UNITS) / f32::cast_from(width);
     let mut failed = invalid(mean);
     for step in 0..width / UNITS {
         let c = step * UNITS + unit;
         let i = start + c;
-        let value = feedback(widen(x[i]), a, dy[i] * gain[c], mean);
+        let dy = joined(first, second, third, i, terms);
+        let branch = feedback(widen(x[i]), a, dy * gain[c], mean);
+        let value = if comptime!(residual) {
+            add(direct[i], branch)
+        } else {
+            branch
+        };
         dx[i] = value;
         failed = failed || invalid(value);
+        if comptime!(cast) {
+            let overflow = write_bf16(value, false, g, i);
+            failed = failed || overflow;
+        }
     }
     report(failed, bad, UNITS);
 }
 
-// One cube per channel. Each lane visits disjoint rows, including a short tail.
+// Lane l sums rows l, l + UNITS, ... of one channel, in row order. Adjacent
+// units read adjacent channels of one row: unit u of cube b serves lane
+// b / chunks * 4 + u / 32 and channel b % chunks * 32 + u % 32.
 #[cube(launch, no_contraction)]
-pub(crate) fn ff_gain(x: &[u16], inv: &[f32], dy: &[f32], dgain: &mut [f32], bad: &mut [u32]) {
-    let mut row = ABSOLUTE_POS % UNITS;
+pub(crate) fn ff_gain(
+    x: &[u16],
+    inv: &[f32],
+    first: &[f32],
+    second: &[f32],
+    third: &[f32],
+    partials: &mut [f32],
+    #[comptime] terms: usize,
+) {
+    let width = partials.len() / UNITS;
+    let chunks = width / PLANE;
+    let unit = ABSOLUTE_POS % UNITS;
+    let lane = CUBE_POS / chunks * (UNITS / PLANE) + unit / PLANE;
+    let c = CUBE_POS % chunks * PLANE + unit % PLANE;
+    let mut row = lane;
     let mut dot = 0.0f32;
     while row < inv.len() {
-        let i = row * dgain.len() + CUBE_POS;
-        dot += scaled(widen(x[i]), inv[row], dy[i]);
+        let i = row * width + c;
+        let dy = joined(first, second, third, i, terms);
+        dot += scaled(widen(x[i]), inv[row], dy);
         row += UNITS;
     }
+    partials[lane * width + c] = dot;
+}
+
+// One cube per channel folds its lane sums in lane order.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_gain_total(partials: &[f32], dgain: &mut [f32], bad: &mut [u32]) {
+    let dot = partials[ABSOLUTE_POS % UNITS * dgain.len() + CUBE_POS];
     let total = cube_sum(dot, UNITS);
     if UNIT_POS == 0 {
         dgain[CUBE_POS] = total;
@@ -326,7 +395,7 @@ mod tests {
     #[test]
     fn lowers_rows_to_sm120() {
         use crate::test_support::{compile, setup};
-        use BufferIOAttr::{ReadOnly, WriteOnly};
+        use BufferIOAttr::{Dead, ReadOnly, WriteOnly};
         let units = u32::try_from(UNITS).unwrap();
         let (settings, device, target) = setup(units);
         let kernel = ff_norm::FfNorm::new(
@@ -337,23 +406,56 @@ mod tests {
             define_kernel(&kernel).unwrap(),
             &[ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly],
         );
+        for (terms, residual, cast) in [
+            (1, false, false),
+            (1, true, true),
+            (2, true, false),
+            (3, true, false),
+        ] {
+            let (settings, device, target) = setup(units);
+            let kernel = ff_norm_backward::FfNormBackward::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                BUFFER, BUFFER, BUFFER, terms, residual, cast,
+            );
+            println!(
+                "ff_norm_backward units={units} terms={terms} residual={residual} cast={cast}"
+            );
+            let used = |on: bool, attr| if on { attr } else { Dead };
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[
+                    ReadOnly,
+                    ReadOnly,
+                    ReadOnly,
+                    ReadOnly,
+                    used(terms > 1, ReadOnly),
+                    used(terms > 2, ReadOnly),
+                    used(residual, ReadOnly),
+                    WriteOnly,
+                    used(cast, WriteOnly),
+                    WriteOnly,
+                ],
+            );
+        }
+        for terms in [1, 3] {
+            let (settings, device, target) = setup(units);
+            let kernel = ff_gain::FfGain::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, terms,
+            );
+            println!("ff_gain units={units} terms={terms}");
+            let used = if terms > 1 { ReadOnly } else { Dead };
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadOnly, ReadOnly, used, used, WriteOnly],
+            );
+        }
         let (settings, device, target) = setup(units);
-        let kernel = ff_norm_backward::FfNormBackward::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-        );
-        println!("ff_norm_backward units={units}");
+        let kernel =
+            ff_gain_total::FfGainTotal::new(settings, device, target, BUFFER, BUFFER, BUFFER);
+        println!("ff_gain_total units={units}");
         compile(
             define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
-        );
-        let (settings, device, target) = setup(units);
-        let kernel = ff_gain::FfGain::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-        );
-        println!("ff_gain units={units}");
-        compile(
-            define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+            &[ReadOnly, WriteOnly, WriteOnly],
         );
         let (settings, device, target) = setup(units);
         let kernel = ff_skip::FfSkip::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
@@ -382,7 +484,7 @@ mod tests {
         let (settings, device, target) = test_support::setup(u32::try_from(UNITS).unwrap());
         if backward {
             let kernel = ff_gelu_backward::FfGeluBackward::new(
-                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
             );
             return define_kernel(&kernel).unwrap();
         }
@@ -415,7 +517,7 @@ mod tests {
         println!("ff_gelu_backward units={UNITS}");
         test_support::compile(
             gelu_kernel(true),
-            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly],
         );
     }
 }

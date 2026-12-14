@@ -3,7 +3,7 @@ use cubecl::prelude::*;
 use cubecl::{e2m1x2, e4m3};
 
 const TILE: usize = 64;
-const PLANE: usize = 32;
+pub(crate) const PLANE: usize = 32;
 const GROUP: usize = 16;
 pub(crate) const REDUCE: usize = 256;
 pub(crate) const UNITS: usize = 128;
