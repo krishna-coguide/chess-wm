@@ -426,13 +426,18 @@ fn draws(
 
 #[cube(launch, no_contraction)]
 fn clear(values: &mut [u32]) {
-    values[ABSOLUTE_POS] = 0u32;
+    let i = ABSOLUTE_POS;
+    if i < values.len() {
+        values[i] = 0u32;
+    }
 }
 
 #[cube(launch, no_contraction)]
 fn flag(values: &mut [u32]) {
     let i = ABSOLUTE_POS;
-    values[i] = select(values[i] == 0, 0u32, 1u32);
+    if i < values.len() {
+        values[i] = select(values[i] == 0, 0u32, 1u32);
+    }
 }
 
 #[cube(launch, no_contraction)]

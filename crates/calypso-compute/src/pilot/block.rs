@@ -104,6 +104,23 @@ impl Dispatch {
         return Ok(());
     }
 
+    // Q, K and V of one normalized X share its packed rows. Returns them in BF16.
+    pub(crate) fn project_read(
+        &mut self,
+        x: &TensorHandle,
+        w: &Read<Projection>,
+        rows: usize,
+    ) -> io::Result<(TensorHandle, TensorHandle, TensorHandle)> {
+        let mut casts = Vec::new();
+        for out in self.project_shared(x, &[&w.q, &w.k, &w.v], rows)? {
+            casts.push(self.cast(&out)?);
+        }
+        let [q, k, v] = casts.as_slice() else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        return Ok((q.clone(), k.clone(), v.clone()));
+    }
+
     pub(crate) fn dot(
         &mut self,
         layout: &TensorHandle,
