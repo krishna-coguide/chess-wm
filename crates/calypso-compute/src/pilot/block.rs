@@ -14,12 +14,15 @@ use std::io;
 // maps.rs stages one score row per unit: a cube has exactly KEYS units.
 const UNITS: usize = KEYS;
 
-// read_batch sorts intact games by length. Budget b·R·P ≤ 64M against
-// the longest game, then trim P to the visible prefixes of this slab.
-fn slab(slots: &[[u32; 2]], questions: usize, first: usize) -> (usize, usize) {
+// Scores [b,R,heads,P] for b slots, R questions and the longest game P
+// stay within SCRATCH FP32 values; read_batch sorts intact games by length.
+// Then trim P to the visible prefixes of this slab.
+const SCRATCH: usize = 1 << 25;
+
+fn slab(slots: &[[u32; 2]], heads: usize, questions: usize, first: usize) -> (usize, usize) {
     let &[start, end] = slots.last().expect("nonempty Pilot batch");
     let longest = usize::try_from(end.strict_sub(start)).expect("Pilot indices fit in usize");
-    let mut width = slots.len().strict_mul(KEYS) / questions.strict_mul(longest);
+    let mut width = SCRATCH / questions.strict_mul(heads).strict_mul(longest);
     if questions == 1 {
         // Time has at least 64 available slots per slab. Two BF16 rows
         // together keep the next query start aligned to 512 bytes.
@@ -229,7 +232,7 @@ impl Dispatch {
         let result = self.empty::<f32>(slots.len().strict_mul(stride))?;
         let mut first = 0usize;
         while first < slots.len() {
-            let (count, pitch) = slab(slots, questions, first);
+            let (count, pitch) = slab(slots, h / CHANNELS, questions, first);
             let layout = self.upload(timeline(h, bounds, questions, first, count))?;
             let start = first.strict_mul(stride);
             let n = count.strict_mul(stride);
@@ -808,18 +811,22 @@ mod tests {
         let mut small = vec![[0, 3]; 3];
         small.extend([[3, 7]; 4]);
         small.extend([[7, 12]; 5]);
-        let mut long = [[2, 101]; 101];
-        long[0] = [0, 2];
-        long[1] = [0, 2];
-        for (slots, questions, first, expected) in [
-            (&small[..], 64, 2, (2, 3)),
-            (&small[..3], 64, 2, (1, 3)),
-            (&small, 64, 10, (2, 5)),
-            (&long, 1, 0, (64, 62)),
-            (&long, 1, 64, (37, 99)),
+        let mut long = vec![[0, 2]; 2];
+        for start in [2, 1026, 2050] {
+            long.extend(vec![[start, start + 1024]; 1024]);
+        }
+        // XL has 16 heads: 32 cross or 2048 time slots of 1024-slot games.
+        for (slots, heads, questions, first, expected) in [
+            (&small[..], 1, 64, 2, (10, 5)),
+            (&small[..3], 1, 64, 2, (1, 3)),
+            (&long, 16, 64, 0, (32, 30)),
+            (&long, 16, 64, 1026, (32, 32)),
+            (&long, 16, 64, 3060, (14, 1024)),
+            (&long, 16, 1, 0, (2048, 1024)),
+            (&long, 16, 1, 2048, (1026, 1024)),
         ] {
             assert_eq!(
-                slab(slots, questions, first),
+                slab(slots, heads, questions, first),
                 expected,
                 "{questions} {first}"
             );
