@@ -485,6 +485,33 @@ fn tiled(
         #[comptime]
         match &mut bf16 {
             ComptimeOption::Some((out, flags)) => {
+                // Issue every load of the row segment before the first use.
+                let mut inputs = Array::<f32>::new(32usize);
+                #[comptime]
+                match &mut saved {
+                    ComptimeOption::Some((z, _)) =>
+                    {
+                        #[unroll]
+                        for r in 0..32usize {
+                            inputs[r] = z[(top + row + 32 * q + r) * n + column + lane];
+                        }
+                    }
+                    ComptimeOption::None =>
+                    {
+                        #[comptime]
+                        match skip {
+                            ComptimeOption::Some(x) =>
+                            {
+                                #[unroll]
+                                for r in 0..32usize {
+                                    inputs[r] =
+                                        widen(x[(top + row + 32 * q + r) * n + column + lane]);
+                                }
+                            }
+                            ComptimeOption::None => {}
+                        }
+                    }
+                }
                 let mut consumed = 0u32;
                 let mut peaks = Array::<f32>::new(3usize);
                 let mut fails = Array::<u32>::new(3usize);
@@ -510,8 +537,8 @@ fn tiled(
                         let mut also = false;
                         #[comptime]
                         match &mut saved {
-                            ComptimeOption::Some((z, rebuilt)) => {
-                                let x = z[i];
+                            ComptimeOption::Some((_, rebuilt)) => {
+                                let x = inputs[r];
                                 let t = x.clamp(-TAIL, TAIL);
                                 let e = Erf::erf(t * FRAC_1_SQRT_2);
                                 let b = ((-0.5f32 * t) * t).exp();
@@ -531,8 +558,8 @@ fn tiled(
                                 } else {
                                     #[comptime]
                                     match skip {
-                                        ComptimeOption::Some(x) => {
-                                            stored = add(widen(x[i]), v);
+                                        ComptimeOption::Some(_) => {
+                                            stored = add(inputs[r], v);
                                         }
                                         ComptimeOption::None => {}
                                     }
