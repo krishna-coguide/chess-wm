@@ -353,7 +353,8 @@ Use this order and round to nearest even at BF16 boundaries:
 2. Keep dX₂ in FP32. `ff_cast` rounds it once for both down gradients.
    `ff_gelu_backward` takes FP32 down dX and the **same z**, emitting BF16
    for both up gradients. The up product's epilogue rounds up dX once to
-   BF16; `ff_gain` and `ff_norm_backward` widen it and use X₁ and a.
+   BF16; `ff_norm_gain` widens it and uses X₁ and a for both the reverse
+   and the gain partials (see step 5 of ordinary attention).
    `ff_add` adds untouched dX₂ to the indirect path in FP32.
    Sum groups and tied calls at fixed weights and gain. Don't divide by visits.
 
@@ -421,8 +422,13 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
    Cast dQ,dK,dV to BF16 for projection gradients. The D-wide input
    gradients (board Q,K,V and cross Q) round once to BF16 in their product's
    epilogue; H-wide ones (time Q,K,V, cross K,V) stay FP32. `ff_add` combines
-   input gradients per source, widened, as ((Q + K) + V) in FP32 before
-   `ff_gain` and `ff_norm_backward` on the original input and saved inverse RMS.
+   input gradients per source, widened, as ((Q + K) + V) in FP32 before the
+   reverse on the original input and saved inverse RMS. With a gain gradient,
+   `ff_norm_gain` does both in one read: of 512 cubes, cube l reverses rows
+   l, l + 512, ... with `ff_norm_backward`'s row math, so dX and its BF16
+   copy are unchanged, and sums its rows' gain products in row order.
+   `ff_gain_total` folds the 512 lane sums in a fixed order. Without a gain
+   gradient, `ff_norm_backward` takes one row per cube.
    Add direct feedback once. Sum shared gradients in FP32 and finish cross
    history feedback before [reversing time once](player.md#where-feedback-goes).
 

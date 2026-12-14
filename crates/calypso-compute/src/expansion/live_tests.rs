@@ -1,6 +1,7 @@
 use super::*;
 use crate::rows::{
-    ff_cast, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
+    GAIN_LANES, ff_cast, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward,
+    ff_norm_gain, ff_skip,
 };
 use crate::test_support::{self, Trial, arg, grid};
 use crate::wide::test_support::ff_wide;
@@ -315,6 +316,198 @@ fn fused_tiles_on_sm120() {
             println!(
                 "{mode} K={depth} N={n}: fused epilogue matches, {consumed} consumer failures"
             );
+        }
+    });
+}
+
+// The fused reverse matches ff_norm_backward bit for bit, and dgain matches a
+// binary64 sum of the same products: FP32 and BF16 parts, three terms and one,
+// with a NaN row and an overflowing row, over 1100 rows so lanes take 2 or 3.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn norm_gain_on_sm120() {
+    use crate::rows::{ff_norm_backward_narrow, ff_norm_gain_narrow};
+    // Per channel, relative to the sum of the products' magnitudes.
+    const TOLERANCE: f64 = 1e-5;
+    test_support::on_cuda(|client| {
+        const ROWS: usize = 1100;
+        const WIDTH: usize = 1024;
+        let n = ROWS * WIDTH;
+        let units = CubeDim::new_1d(128);
+        let widen = |b: &u16| f32::from_bits(u32::from(*b) << 16);
+        let sixteenths = |stream| {
+            random(n, stream)
+                .iter()
+                .map(|v| v / 16.0)
+                .collect::<Vec<f32>>()
+        };
+        let mut x = sixteenths(1);
+        x[5 * WIDTH + 17] = f32::NAN;
+        let host_x = bits(x);
+        let mut parts = [2, 3, 4].map(sixteenths);
+        parts[0][7 * WIDTH..8 * WIDTH].fill(3e38);
+        let gain: Vec<f32> = random(WIDTH, 5).iter().map(|v| 1.0 + v / 64.0).collect();
+        let host_inv: Vec<f32> = random(ROWS, 6).iter().map(|v| 1.0 / (17.0 + v)).collect();
+        for narrow in [false, true] {
+            // The values the kernels widen.
+            let parts = parts.clone().map(|p| {
+                if narrow {
+                    bits(p).iter().map(widen).collect()
+                } else {
+                    p
+                }
+            });
+            for terms in [1, 3] {
+                let mut trial = Trial::new(client.clone());
+                let x = trial.upload(host_x.clone());
+                let gain = trial.upload(gain.clone());
+                let inv = trial.upload(host_inv.clone());
+                let direct = trial.upload(sixteenths(7));
+                let [first, second, third] = parts.clone().map(|p| {
+                    if narrow {
+                        trial.upload(bits(p))
+                    } else {
+                        trial.upload(p)
+                    }
+                });
+                let [dx0, dx1] = [(); 2].map(|()| trial.upload(vec![f32::NAN; n]));
+                let [g0, g1] = [(); 2].map(|()| trial.upload(vec![0x7fc0u16; n]));
+                let partials = trial.upload(vec![f32::NAN; GAIN_LANES * WIDTH]);
+                let dgain = trial.upload(vec![f32::NAN; WIDTH]);
+                let b0 = trial.upload(vec![7u32; ROWS]);
+                let b1 = trial.upload(vec![7u32; GAIN_LANES]);
+                let total = trial.upload(vec![7u32; WIDTH]);
+                trial.wait();
+                if narrow {
+                    ff_norm_backward_narrow::launch(
+                        &client,
+                        grid(ROWS),
+                        units,
+                        arg(&x),
+                        arg(&gain),
+                        arg(&inv),
+                        arg(&first),
+                        arg(&second),
+                        arg(&third),
+                        arg(&direct),
+                        arg(&dx0),
+                        arg(&g0),
+                        arg(&b0),
+                        terms,
+                        true,
+                        true,
+                    );
+                    ff_norm_gain_narrow::launch(
+                        &client,
+                        grid(GAIN_LANES),
+                        units,
+                        arg(&x),
+                        arg(&gain),
+                        arg(&inv),
+                        arg(&first),
+                        arg(&second),
+                        arg(&third),
+                        arg(&direct),
+                        arg(&dx1),
+                        arg(&g1),
+                        arg(&partials),
+                        arg(&b1),
+                        (terms, true, true),
+                        WIDTH / 128,
+                    );
+                } else {
+                    ff_norm_backward::launch(
+                        &client,
+                        grid(ROWS),
+                        units,
+                        arg(&x),
+                        arg(&gain),
+                        arg(&inv),
+                        arg(&first),
+                        arg(&second),
+                        arg(&third),
+                        arg(&direct),
+                        arg(&dx0),
+                        arg(&g0),
+                        arg(&b0),
+                        terms,
+                        true,
+                        true,
+                    );
+                    ff_norm_gain::launch(
+                        &client,
+                        grid(GAIN_LANES),
+                        units,
+                        arg(&x),
+                        arg(&gain),
+                        arg(&inv),
+                        arg(&first),
+                        arg(&second),
+                        arg(&third),
+                        arg(&direct),
+                        arg(&dx1),
+                        arg(&g1),
+                        arg(&partials),
+                        arg(&b1),
+                        (terms, true, true),
+                        WIDTH / 128,
+                    );
+                }
+                ff_gain_total::launch(
+                    &client,
+                    grid(WIDTH),
+                    units,
+                    arg(&partials),
+                    arg(&dgain),
+                    arg(&total),
+                );
+                trial.wait();
+                let label = format!("narrow {narrow}, terms {terms}");
+                let f32_bits = |t: &TensorHandle| {
+                    trial
+                        .read::<f32>(t)
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(f32_bits(&dx1), f32_bits(&dx0), "dx, {label}");
+                assert_eq!(trial.read::<u16>(&g1), trial.read::<u16>(&g0), "g, {label}");
+                // Rows 5 and 7 fail, in lanes 5 and 7; only channel 17 sees the NaN.
+                let failing = |t: &TensorHandle| {
+                    (0..)
+                        .zip(trial.read::<u32>(t))
+                        .filter(|&(_, b)| b > 0)
+                        .map(|r| r.0)
+                        .collect::<Vec<usize>>()
+                };
+                assert_eq!(failing(&b0), [5, 7], "{label}");
+                assert_eq!(failing(&b1), [5, 7], "{label}");
+                assert_eq!(failing(&total), [17], "{label}");
+                let dgain = trial.read::<f32>(&dgain);
+                for (c, &got) in dgain.iter().enumerate() {
+                    let (mut sum, mut magnitude) = (0.0f64, 0.0f64);
+                    for (row, &a) in host_inv.iter().enumerate() {
+                        let i = row * WIDTH + c;
+                        let dy = if terms == 1 {
+                            parts[0][i]
+                        } else {
+                            (parts[0][i] + parts[1][i]) + parts[2][i]
+                        };
+                        let product = f64::from(widen(&host_x[i])) * f64::from(a) * f64::from(dy);
+                        sum += product;
+                        magnitude += product.abs();
+                    }
+                    if c == 17 {
+                        assert!(got.is_nan(), "dgain[17] = {got}, {label}");
+                    } else {
+                        let error = (f64::from(got) - sum).abs();
+                        assert!(
+                            error <= TOLERANCE * magnitude,
+                            "dgain[{c}] = {got}, expected {sum}, error {error}, {label}"
+                        );
+                    }
+                }
+            }
         }
     });
 }
@@ -1394,11 +1587,11 @@ fn pilot_time(client: Client) {
     let [norm, act, skip, g, dz, gd, rebuilt] =
         [2 * C, 2 * H, 2 * C, 2 * C, 2 * H, 2 * C, 2 * H].map(|n| trial.upload(vec![0x7fc0u16; n]));
     let [inv, dg, indirect, dx, partials] =
-        [2, C, 2 * C, 2 * C, 128 * C].map(|n| trial.upload(vec![f32::NAN; n]));
+        [2, C, 2 * C, 2 * C, GAIN_LANES * C].map(|n| trial.upload(vec![f32::NAN; n]));
     let z = trial.upload(vec![f32::NAN; 2 * H]);
     // The trainer's fused GELU forms: one 128-row tile, H / 32 planes.
     let [bn, ba, fa, bs, bg, bz, fz, b_gain, b_norm, b_add] =
-        [2, 8, 8, 2, 2, 8, 8, C, 2, 2].map(|n| trial.status(n, 1, 0));
+        [2, 8, 8, 2, 2, 8, 8, C, GAIN_LANES, 2].map(|n| trial.status(n, 1, 0));
     trial.wait();
 
     let wide = |trial: &mut Trial,
@@ -1492,30 +1685,10 @@ fn pilot_time(client: Client) {
     );
     let d_up = wide(&mut trial, &dz, &norm, C, H, false, true);
     let dn = wide(&mut trial, &dz, &up, C, H, true, false);
-    ff_gain::launch(
+    // The branch alone with the gain partials: 510 of the cubes have no rows.
+    ff_norm_gain::launch(
         &client,
-        grid(C),
-        units,
-        arg(&x),
-        arg(&inv),
-        arg(&dn),
-        arg(&dn),
-        arg(&dn),
-        arg(&partials),
-        1,
-    );
-    ff_gain_total::launch(
-        &client,
-        grid(C),
-        units,
-        arg(&partials),
-        arg(&dg),
-        arg(&b_gain),
-    );
-    // The branch alone, then the fused residual add and BF16 copy.
-    ff_norm_backward::launch(
-        &client,
-        grid(2),
+        grid(GAIN_LANES),
         units,
         arg(&x),
         arg(&gain),
@@ -1526,11 +1699,20 @@ fn pilot_time(client: Client) {
         arg(&dn),
         arg(&indirect),
         arg(&x),
+        arg(&partials),
         arg(&b_norm),
-        1,
-        false,
-        false,
+        (1, false, false),
+        C / 128,
     );
+    ff_gain_total::launch(
+        &client,
+        grid(C),
+        units,
+        arg(&partials),
+        arg(&dg),
+        arg(&b_gain),
+    );
+    // Then the fused residual add and BF16 copy.
     ff_norm_backward::launch(
         &client,
         grid(2),

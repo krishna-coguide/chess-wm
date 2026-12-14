@@ -545,8 +545,10 @@ fn same_scans(
     }
 }
 
-// Scans of busy outputs. Board 1 has a NaN in V's head 1, board 2 values
-// near 1e38, so its rotated groups overflow. Exact BF16 sixteenths elsewhere.
+// Scans of busy outputs. Board 1 has a NaN in V's head 1. Board 2 has
+// eightfold Q and K, so each row nearly picks one key, and V up to 3e38: its
+// Y keeps the spread and some rotated groups overflow. Exact BF16 sixteenths
+// elsewhere.
 fn flash_scans(client: Client) {
     const D: usize = 256;
     const N: usize = KEYS * D;
@@ -559,9 +561,14 @@ fn flash_scans(client: Client) {
                 (word % 33) as f32 / 16.0 - 1.0
             })
             .collect();
+        let scale = match stream {
+            1 | 2 => 8.0,
+            3 => 3e38,
+            _ => 1.0,
+        };
+        values[2 * N..].iter_mut().for_each(|x| *x *= scale);
         if stream == 3 {
             values[N + 9 * D + 70] = f32::NAN;
-            values[2 * N..].iter_mut().for_each(|x| *x *= 1e38);
         }
         return values
             .into_iter()
@@ -609,6 +616,11 @@ fn flash_scans(client: Client) {
         arg(&bd),
     );
     trial.wait();
+    // Parts are [scan, board, head]. The NaN fails Y's plain scan in board
+    // 1 head 1; board 2 overflows some rotated groups of Y.
+    let failures = trial.read::<u32>(&ff);
+    assert!(failures[4 + 1] > 0, "{failures:?}");
+    assert!(failures[12 + 8..].iter().any(|&f| f > 0), "{failures:?}");
     same_scans(&client, &mut trial, &[&y], &fp, &ff, BOARDS);
     same_scans(&client, &mut trial, &[&dq, &dk, &dv], &bp, &bf, BOARDS);
     println!("Flash scans: checked plain and rotated scans of Y, dQ, dK and dV");
