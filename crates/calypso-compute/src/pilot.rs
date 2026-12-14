@@ -7,6 +7,7 @@ mod uci;
 mod update;
 
 use crate::attention::CHANNELS;
+use crate::attention::transport::{attn_transport, attn_transport_backward};
 use crate::expansion::{UNITS, invalid, philox, widen};
 use crate::{KEYS, maps, policy, rows};
 use block::{Board, Feed, History, SavedRead, Scores};
@@ -129,7 +130,6 @@ enum Map {
 
 struct Transport {
     bank: usize,
-    heads: TensorHandle,
     r: TensorHandle,
     f: TensorHandle,
     partner: TensorHandle,
@@ -191,7 +191,6 @@ fn recall(x: &[u16], root: &[u16], out: &mut [u16], bad: &mut [u32]) {
 impl Dispatch {
     fn transport(
         &mut self,
-        heads: &TensorHandle,
         a: &TensorHandle,
         e: &TensorHandle,
         bank: usize,
@@ -215,15 +214,25 @@ impl Dispatch {
             width,
             bank,
         );
-        let u = self.empty::<f32>(n)?;
-        self.read(heads, &r, &f, &u, false)?;
-        let u = self.cast(&u)?;
-        let m = self.dot(heads, &u, &partner, KEYS)?;
+        let u = self.empty::<u16>(n)?;
+        let m = self.empty::<f32>(n)?;
+        let cubes = n / (KEYS * CHANNELS);
+        let bad = self.bad(cubes)?;
+        attn_transport::launch(
+            &self.client,
+            dispatch::grid(cubes)?,
+            CubeDim::new_1d(128),
+            arg(&r),
+            arg(&f),
+            arg(&partner),
+            arg(&u),
+            arg(&m),
+            arg(&bad),
+        );
         return Ok((
             m,
             Transport {
                 bank,
-                heads: heads.clone(),
                 r,
                 f,
                 partner,
@@ -261,7 +270,6 @@ impl Dispatch {
     // route read the old map before this write.
     fn route_map(
         &mut self,
-        heads: &TensorHandle,
         a: &TensorHandle,
         sc: &TensorHandle,
         e: TensorHandle,
@@ -271,7 +279,7 @@ impl Dispatch {
         self.sync_writes()?;
         let (width, ..) = self.size.shape();
         let n = sc.shape()[0];
-        let (m, transport) = self.transport(heads, a, &e, bank)?;
+        let (m, transport) = self.transport(a, &e, bank)?;
         let t = self.empty::<f32>(n)?;
         self.write(&e);
         let (grid, units, bad) = self.owners(n)?;
@@ -323,10 +331,8 @@ impl Dispatch {
         let absolute = self.upload(batch.absolute)?;
         let (board, time, padded) =
             self.read_inputs(model, batch.features, &events, &bounds, roots)?;
-        let [heads, bank_heads] = [width, maps::WIDTH]
-            .map(|n| u32::try_from(n / CHANNELS).expect("head count fits in u32"));
+        let heads = u32::try_from(width / CHANNELS).expect("head count fits in u32");
         let heads = self.upload(vec![heads])?;
-        let bank_heads = self.upload(vec![bank_heads])?;
         let block =
             |d: &mut Self, weights: &Block<Projection>, x: &TensorHandle, map| -> io::Result<_> {
                 let (norm, inv) = d.norm(x, &weights.read.gain, rows)?;
@@ -340,7 +346,7 @@ impl Dispatch {
                     Some(Map::Route(e, bank)) => {
                         let [y, saved, sc, a] =
                             d.board_route(&model.shift, &q, &k, &v, &e, bank)?;
-                        let next = d.route_map(&bank_heads, &a, &sc, e, bank)?;
+                        let next = d.route_map(&a, &sc, e, bank)?;
                         (y, Scores::Map(saved, bank), Some(next))
                     }
                     Some(Map::Prepare) => {
@@ -602,13 +608,26 @@ impl Dispatch {
             width,
             bank,
         );
-        let du = self.empty::<f32>(n)?;
-        self.read(&transport.heads, &l, &transport.partner, &du, false)?;
-        let du = self.cast(&du)?;
-        let dr = self.dot(&transport.heads, &du, &transport.f, KEYS)?;
+        let dr = self.empty::<f32>(n)?;
+        let cubes = n / (KEYS * CHANNELS);
         self.sync_writes()?;
-        self.keys(&transport.heads, &transport.r, &du, &df, false)?;
-        self.keys(&transport.heads, &l, &transport.u, &drp, false)?;
+        self.write(&df);
+        self.write(&drp);
+        let bad = self.bad(cubes)?;
+        attn_transport_backward::launch(
+            &self.client,
+            dispatch::grid(cubes)?,
+            CubeDim::new_1d(128),
+            arg(&transport.r),
+            arg(&transport.f),
+            arg(&transport.partner),
+            arg(&transport.u),
+            arg(&l),
+            arg(&dr),
+            arg(&df),
+            arg(&drp),
+            arg(&bad),
+        );
         let x = self.empty::<f32>(n)?;
         let (grid, units, bad) = self.owners(n / KEYS)?;
         maps::transport_backward::launch(
