@@ -3,11 +3,13 @@ use crate::test_support;
 use cubecl::future::block_on;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-fn check(run: impl FnOnce(&mut Dispatch) + std::panic::UnwindSafe) {
-    test_support::on_cuda(|client| {
+fn check(run: impl Fn(&mut Dispatch) + std::panic::UnwindSafe) {
+    test_support::on_cuda(move |client| {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let mut d = Dispatch::new(&client).unwrap();
-            run(&mut d);
+            for size in [Size::Xl, Size::Pilot] {
+                let mut d = Dispatch::new(&client, size).unwrap();
+                run(&mut d);
+            }
         }));
         block_on(client.sync()).expect("drain CUDA stream");
         if let Err(payload) = result {
@@ -17,11 +19,14 @@ fn check(run: impl FnOnce(&mut Dispatch) + std::panic::UnwindSafe) {
 }
 
 fn cell(h: usize, i: usize, j: usize) -> usize {
-    return i.strict_mul(D).strict_add(h.strict_mul(KEYS)).strict_add(j);
+    return i
+        .strict_mul(maps::WIDTH)
+        .strict_add(h.strict_mul(KEYS))
+        .strict_add(j);
 }
 
 fn paired(d: &mut Dispatch) -> (TensorHandle, TensorHandle, TensorHandle) {
-    let mut a = vec![1.0f32 / 64.0; KEYS * D];
+    let mut a = vec![1.0f32 / 64.0; KEYS * maps::WIDTH];
     for (h, i, j) in [(0, 0usize, 2usize), (1, 4, 6)] {
         let x = i.strict_add(1);
         let y = j.strict_add(1);
@@ -30,7 +35,7 @@ fn paired(d: &mut Dispatch) -> (TensorHandle, TensorHandle, TensorHandle) {
         a[cell(h, i, y)] -= 1.0 / 128.0;
         a[cell(h, x, j)] -= 1.0 / 128.0;
     }
-    let mut e = vec![0u16; KEYS * D];
+    let mut e = vec![0u16; KEYS * maps::WIDTH];
     e[cell(1, 2, 6)] = 0x3f80;
     let heads = d.upload(vec![4u32]).unwrap();
     let a = d.upload(a).unwrap();
@@ -42,11 +47,11 @@ fn paired(d: &mut Dispatch) -> (TensorHandle, TensorHandle, TensorHandle) {
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn forward() {
     check(|d| {
-        let layout = layout();
+        let layout = layout(d.size);
         let offsets = d.upload(layout.offsets.clone()).unwrap();
         let master = d.read_initial(&layout, &offsets, SEED).unwrap();
         let model = d.read_model(&layout, &master).unwrap();
-        for visits in [1, MAIN] {
+        for visits in [1, d.size.shape().4] {
             // Two companion slots precede the four-ply game. Its
             // first three inputs agree, including the changed target.
             let [a, b, c] = [
@@ -55,7 +60,7 @@ fn forward() {
                 "e2e4 e7e5 g1f3 b8c6\ng1f3 g8f6\n",
             ]
             .map(|line| {
-                let batch = read_batch(&mut line.as_bytes(), &mut None, 2)
+                let batch = read_batch(&mut line.as_bytes(), &mut None, 2, BATCH_ROOTS)
                     .unwrap()
                     .unwrap();
                 let Forward { logits, .. } = d.forward(&model, batch, visits).unwrap();
@@ -75,13 +80,17 @@ fn forward() {
             );
         }
 
+        if d.size == Size::Xl {
+            check_bank(d);
+            return;
+        }
         // Disjoint row and column contrasts select one old cell
         // through the odd transpose and its neighbor's right factor.
         let (heads, a, e) = paired(d);
-        let (m, _) = d.transport(&heads, &a, &e).unwrap();
+        let (m, _) = d.transport(&heads, &a, &e, 0).unwrap();
         d.read_totals().unwrap();
         let values = d.read_values(&m).unwrap();
-        let mut expected = vec![0.0f32; KEYS * D];
+        let mut expected = vec![0.0f32; KEYS * maps::WIDTH];
         for (i, j, sign) in [(4, 0, 1.0f32), (4, 1, -1.0), (5, 0, -1.0), (5, 1, 1.0)] {
             expected[cell(1, i, j)] = sign / 16_384.0;
         }
@@ -109,6 +118,61 @@ fn forward() {
     });
 }
 
+fn check_bank(d: &mut Dispatch) {
+    // Head 8 has a nonzero map, but partner 9 has uniform attention.
+    // M and fresh S vanish, so that map halves exactly. The same impulses
+    // in other banks must survive without affecting either softmax.
+    let n = 2 * 64 * 1024;
+    let row = 70usize.strict_mul(1024);
+    let active = row.strict_add(512);
+    let others = [0, 256, 768].map(|i| row.strict_add(i));
+    let mut e = vec![0u16; n];
+    let mut h = vec![0.0f32; n];
+    for i in others.into_iter().chain([active]) {
+        e[i] = 0x3f80;
+        h[i] = 1.0;
+    }
+    let compact = d.upload(vec![4u32]).unwrap();
+    let shift = d.zeros(16 * 225).unwrap();
+    let a = d.zeros(n).unwrap();
+    let e = d.upload(e).unwrap();
+    let next = d
+        .normalize(&compact, &shift, &a, Map::Route(e, 2))
+        .unwrap()
+        .unwrap();
+    let used = d.zeros(n).unwrap();
+    d.normalize(&compact, &shift, &used, Map::Apply(next.e.clone(), 2))
+        .unwrap();
+    let heads = d.upload(vec![16u32]).unwrap();
+    let h = d.upload(h).unwrap();
+    let z = d.zeros(n).unwrap();
+    let b = d.zeros(n).unwrap();
+    d.map_backward(&heads, &a, &z, &b, &next.t, &h, &next.transport.unwrap())
+        .unwrap();
+    d.read_totals().unwrap();
+    let bytes = d.client.read_one(next.e.handle).unwrap();
+    let e = u16::from_bytes(&bytes);
+    let de = d.read_values(&h).unwrap();
+    let ds = d.read_values(&z).unwrap();
+    assert_eq!(e[active], 0x3f00);
+    // With partner 9 uniform and receiving no feedback, only the half
+    // carry and the centered half through tanh(0) reach head 8.
+    assert_eq!(de[active].to_bits(), 0.5f32.to_bits());
+    assert_eq!(ds[active].to_bits(), (63.0f32 / 128.0).to_bits());
+    for i in others {
+        assert_eq!(e[i], 0x3f80, "{i}");
+        assert_eq!(de[i].to_bits(), 1.0f32.to_bits(), "{i}");
+        assert_eq!(ds[i].to_bits(), 0, "{i}");
+    }
+    for scores in [a, used] {
+        let p = d.read_values(&scores).unwrap();
+        assert!(p[active] > p[active.strict_add(1)]);
+        for i in others {
+            assert_eq!(p[i].to_bits(), (1.0f32 / 64.0).to_bits(), "{i}");
+        }
+    }
+}
+
 fn check_policy(d: &mut Dispatch) {
     // Orthogonal U and W give uniform scores. The last origin and last
     // suffix carry 2 and 1 in different channels on both boards.
@@ -134,8 +198,8 @@ fn check_policy(d: &mut Dispatch) {
 
 fn check_maps(d: &mut Dispatch) {
     let (heads, a, e) = paired(d);
-    let (_, transport) = d.transport(&heads, &a, &e).unwrap();
-    let n = KEYS * D;
+    let (_, transport) = d.transport(&heads, &a, &e, 0).unwrap();
+    let n = KEYS * maps::WIDTH;
     let mut t = vec![0.0f32; n];
     let mut h = vec![0.0f32; n];
     let mut b = vec![0.0f32; n];
@@ -185,7 +249,7 @@ fn check_maps(d: &mut Dispatch) {
 }
 
 fn check_update(d: &mut Dispatch) {
-    let layout = layout();
+    let layout = layout(d.size);
     let offsets = d.upload(layout.offsets.clone()).unwrap();
     let n = layout.values;
     let adam = n.strict_sub(layout.adam);
@@ -245,18 +309,20 @@ fn check_update(d: &mut Dispatch) {
 }
 
 fn check_training(d: &mut Dispatch) {
-    let layout = layout();
+    let layout = layout(d.size);
     let offsets = d.upload(layout.offsets.clone()).unwrap();
     let n = layout.values;
     let master = d.read_initial(&layout, &offsets, SEED).unwrap();
     let mut model = d.read_model(&layout, &master).unwrap();
     let batch = || {
         let mut input = "e2e4 e7e5 g1f3 b8c6\nd2d4 d7d5\n".as_bytes();
-        read_batch(&mut input, &mut None, 2).unwrap().unwrap()
+        read_batch(&mut input, &mut None, 2, BATCH_ROOTS)
+            .unwrap()
+            .unwrap()
     };
     // Independent pre-clip probe. Do not split the real train_step's
     // terminal check or read intermediate results while an update is pending.
-    let saved = d.forward(&model, batch(), MAIN).unwrap();
+    let saved = d.forward(&model, batch(), d.size.shape().4).unwrap();
     d.loss(&saved.logits, &saved.targets).unwrap();
     let slab = d.zeros(n).unwrap();
     d.sync_writes().unwrap();
@@ -264,20 +330,30 @@ fn check_training(d: &mut Dispatch) {
     let calls = d.reverse(&layout, &model, &grad, saved, 1).unwrap();
     d.merge_tied(&slab, &grad, &calls).unwrap();
     d.read_totals().unwrap();
-    // Logical groups 37..53 are route and use. Read them independently
-    // of the physical spans chosen for the merge.
+    // Read each logical group independently of the physical merge spans.
+    let (middle, steps) = match d.size {
+        Size::Pilot => (37usize..53, &[3, 1][..]),
+        Size::Xl => (53..117, &[4][..]),
+    };
+    assert_eq!(calls.len(), steps[0]);
     let (groups, _) = layout.offsets.as_chunks::<2>();
-    for (i, pair) in (37..).zip(&groups[37..53]) {
-        let [start, n] = pair.map(|x| usize::try_from(x).unwrap());
-        let [a, b, c, actual] = [&calls[0], &calls[1], &calls[2], &slab].map(|parent| {
+    for i in middle.clone() {
+        let [start, n] = groups[i].map(|x| usize::try_from(x).unwrap());
+        let read = |parent| {
             let view = d.view::<f32>(parent, start, n).unwrap();
             d.read_values(&view).unwrap()
-        });
-        for j in 0..actual.len() {
-            let sum = (a[j] + b[j]) + c[j];
-            assert_eq!(actual[j].to_bits(), sum.to_bits(), "{i} {j}");
+        };
+        let mut sum = read(&calls[0]);
+        for call in &calls[1..] {
+            for (value, contribution) in sum.iter_mut().zip(read(call)) {
+                *value += contribution;
+            }
+        }
+        for (j, (actual, expected)) in (0..).zip(read(&slab).into_iter().zip(sum)) {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{i} {j}");
         }
     }
+    drop((grad, calls, slab));
     let mut before = d.read_values(&master).unwrap();
     let mut state = Training {
         second: d.zeros(n.strict_sub(layout.adam)).unwrap(),
@@ -287,7 +363,7 @@ fn check_training(d: &mut Dispatch) {
         master,
         step: 0,
     };
-    for expected in [MAIN, 1] {
+    for &expected in steps {
         let (next, depth, mean) = d.train_step(&mut state, model, batch()).unwrap();
         model = next;
         assert_eq!(depth, expected);
@@ -295,9 +371,16 @@ fn check_training(d: &mut Dispatch) {
         let after = d.read_values(&state.master).unwrap();
         // Feature, start event, final gain, policy, route Q and use Q.
         let (groups, _) = state.layout.offsets.as_chunks::<2>();
-        for group in [0, 3, 11, 12, 39, 47] {
+        for group in [
+            0,
+            3,
+            11,
+            12,
+            middle.start.strict_add(2),
+            middle.start.strict_add(10),
+        ] {
             let [start, len] = groups[group].map(|x| usize::try_from(x).unwrap());
-            let len = if group == 3 { dispatch::H } else { len };
+            let len = if group == 3 { d.size.shape().1 } else { len };
             assert!(
                 (start..start.strict_add(len)).any(|i| before[i].to_bits() != after[i].to_bits()),
                 "{group} {depth}"
@@ -312,10 +395,14 @@ fn check_training(d: &mut Dispatch) {
 fn step() {
     check(|d| {
         block::live_tests::check_history(d);
-        check_policy(d);
-        check_maps(d);
+        if d.size == Size::Pilot {
+            check_policy(d);
+            check_maps(d);
+        }
         check_training(d);
         // Last: intentionally poison a candidate. Nothing may reuse it.
-        check_update(d);
+        if d.size == Size::Pilot {
+            check_update(d);
+        }
     });
 }

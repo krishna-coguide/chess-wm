@@ -1,4 +1,4 @@
-use super::dispatch::{Dispatch, H, Projection, arg, grid, input, threads};
+use super::dispatch::{Dispatch, Projection, arg, grid, input, threads};
 use super::model::{Block, Model, Read};
 use crate::KEYS;
 use crate::attention::{
@@ -34,8 +34,8 @@ fn slab(slots: &[[u32; 2]], questions: usize, first: usize) -> (usize, usize) {
     return (count, pitch);
 }
 
-fn timeline(bounds: &[u32], questions: usize, first: usize, count: usize) -> Vec<u32> {
-    let mut layout = [H / CHANNELS, questions, first, count]
+fn timeline(h: usize, bounds: &[u32], questions: usize, first: usize, count: usize) -> Vec<u32> {
+    let mut layout = [h / CHANNELS, questions, first, count]
         .map(|x| u32::try_from(x).expect("Pilot indices fit in u32"))
         .to_vec();
     layout.extend_from_slice(bounds);
@@ -203,13 +203,14 @@ impl Dispatch {
         questions: usize,
         feedback: Option<(&TensorHandle, &TensorHandle, &TensorHandle)>,
     ) -> io::Result<TensorHandle> {
+        let (_, h, ..) = self.size.shape();
         let (slots, _) = bounds.as_chunks::<2>();
-        let stride = questions.strict_mul(H);
+        let stride = questions.strict_mul(h);
         let result = self.empty::<f32>(slots.len().strict_mul(stride))?;
         let mut first = 0usize;
         while first < slots.len() {
             let (count, pitch) = slab(slots, questions, first);
-            let layout = self.upload(timeline(bounds, questions, first, count))?;
+            let layout = self.upload(timeline(h, bounds, questions, first, count))?;
             let start = first.strict_mul(stride);
             let n = count.strict_mul(stride);
             let left = self.view::<u16>(q, start, n)?;
@@ -244,8 +245,9 @@ impl Dispatch {
         absolute: &TensorHandle,
         bounds: &[u32],
     ) -> io::Result<(TensorHandle, History)> {
+        let (_, h, ..) = self.size.shape();
         let m = bounds.len() / 2;
-        let bank = self.upload(timeline(bounds, 1, 0, m))?;
+        let bank = self.upload(timeline(h, bounds, 1, 0, m))?;
         let read = |d: &mut Self,
                     weights: &Read<Projection>,
                     x: &TensorHandle,
@@ -257,18 +259,18 @@ impl Dispatch {
             let q = d.project(&norm, &weights.q, rows)?;
             let (kv, layout) = if let Some(t) = past {
                 d.sync_writes()?;
-                let (grid, units, bad) = d.owners(rows.strict_mul(H))?;
+                let (grid, units, bad) = d.owners(rows.strict_mul(h))?;
                 d.write(&q);
                 attn_tag::launch(
                     &d.client,
                     grid,
                     units,
                     input::<u32>(absolute, rows)?,
-                    input::<f32>(&model.tags, KEYS * H)?,
+                    input::<f32>(&model.tags, h.strict_mul(KEYS))?,
                     arg(&q),
                     arg(&bad),
                 );
-                (t, d.upload(timeline(bounds, questions, 0, m))?)
+                (t, d.upload(timeline(h, bounds, questions, 0, m))?)
             } else {
                 (&norm, bank.clone())
             };
@@ -487,9 +489,10 @@ impl Dispatch {
     ) -> io::Result<(TensorHandle, TensorHandle, TensorHandle)> {
         // These totals belong to the full bank, not to a slab. A later
         // reader still contributes to a key before its own slab start.
+        let (_, h, ..) = self.size.shape();
         let m = bounds.len() / 2;
-        let dk = self.zeros(m.strict_mul(H))?;
-        let dv = self.zeros(m.strict_mul(H))?;
+        let dk = self.zeros(m.strict_mul(h))?;
+        let dv = self.zeros(m.strict_mul(h))?;
         let dq = self.read_slabs(
             &read.q,
             &read.k,
@@ -499,11 +502,11 @@ impl Dispatch {
             Some((dy, &dk, &dv)),
         )?;
         self.sync_writes()?;
-        let bank = self.upload(timeline(bounds, 1, 0, m))?;
+        let bank = self.upload(timeline(h, bounds, 1, 0, m))?;
         let layout = if questions == 1 {
             bank.clone()
         } else {
-            self.upload(timeline(bounds, questions, 0, m))?
+            self.upload(timeline(h, bounds, questions, 0, m))?
         };
         self.rotate(&layout, &dq, true)?;
         self.rotate(&bank, &dk, true)?;
@@ -520,12 +523,13 @@ impl Dispatch {
         incoming: &TensorHandle,
         step: u32,
     ) -> io::Result<(TensorHandle, TensorHandle)> {
+        let (_, h, ..) = self.size.shape();
         let w = &model.cross;
         let g = &grad.cross;
         let cross = &history.cross;
         let dy = self.output_backward(w, g, cross, incoming, step, 0)?;
         let (dq, dk, dv) = self.slab_feedback(cross, &dy, bounds, KEYS)?;
-        let (grid, units, bad) = self.owners(KEYS * H)?;
+        let (grid, units, bad) = self.owners(h.strict_mul(KEYS))?;
         self.write(&grad.tags);
         attn_tags::launch(
             &self.client,
@@ -574,15 +578,16 @@ pub(crate) mod live_tests {
     pub(crate) fn check_history(d: &mut Dispatch) {
         // Games of length 2 and 3 force one cross decision per slab. The
         // first slot gets 64 then another 32. Every term is exactly dyadic.
+        let (_, h, ..) = d.size.shape();
         let bounds = [0, 2, 0, 2, 2, 5, 2, 5, 2, 5];
-        let q = d.upload(vec![0u16; 5 * KEYS * H]).unwrap();
-        let k = d.upload(vec![0u16; 5 * H]).unwrap();
-        let v = d.upload(vec![0u16; 5 * H]).unwrap();
-        let mut values = vec![0x3f80u16; 2 * KEYS * H];
-        values.extend(vec![0u16; 3 * KEYS * H]);
+        let q = d.upload(vec![0u16; h.strict_mul(5 * KEYS)]).unwrap();
+        let k = d.upload(vec![0u16; h.strict_mul(5)]).unwrap();
+        let v = d.upload(vec![0u16; h.strict_mul(5)]).unwrap();
+        let mut values = vec![0x3f80u16; h.strict_mul(2 * KEYS)];
+        values.extend(vec![0u16; h.strict_mul(3 * KEYS)]);
         let dy = d.upload(values).unwrap();
-        let dk = d.zeros(5 * H).unwrap();
-        let dv = d.zeros(5 * H).unwrap();
+        let dk = d.zeros(h.strict_mul(5)).unwrap();
+        let dv = d.zeros(h.strict_mul(5)).unwrap();
         let dq = d
             .read_slabs(&q, &k, &v, &bounds, KEYS, Some((&dy, &dk, &dv)))
             .unwrap();
@@ -596,7 +601,7 @@ pub(crate) mod live_tests {
             );
         }
         let values = d.read_values(&dv).unwrap();
-        for (row, expected) in values.chunks(H).zip([96.0f32, 32.0, 0.0, 0.0, 0.0]) {
+        for (row, expected) in values.chunks(h).zip([96.0f32, 32.0, 0.0, 0.0, 0.0]) {
             for value in row {
                 assert_eq!(value.to_bits(), expected.to_bits(), "{expected}");
             }

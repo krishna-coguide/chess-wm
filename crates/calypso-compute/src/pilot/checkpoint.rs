@@ -1,3 +1,4 @@
+use super::model::{Size, layout};
 use super::{BATCH_GAMES, SAMPLE_GAMES, SEED};
 use std::fs::File;
 use std::io::{self, BufRead, BufWriter, ErrorKind, Read, Write};
@@ -8,7 +9,10 @@ const STEPS_PER_PASS: std::ops::RangeInclusive<usize> =
     SAMPLE_GAMES.div_ceil(BATCH_GAMES)..=SAMPLE_GAMES;
 // Six little-endian words (24 bytes), then 24,711,216 bytes in model order:
 // FP32 masters, one momentum per weight and the AdamW second moments.
-const VALUES: usize = 3_009_540usize.strict_mul(2).strict_add(158_724);
+fn values(size: Size) -> usize {
+    let model = layout(size);
+    return model.values.strict_mul(3).strict_sub(model.adam);
+}
 
 pub(crate) struct Checkpoint {
     pub(crate) pass: u32,
@@ -35,7 +39,7 @@ fn validate(saved: &Checkpoint) -> io::Result<()> {
 }
 
 fn write_checkpoint(output: &mut impl Write, saved: &Checkpoint) -> io::Result<()> {
-    if saved.values.len() != VALUES {
+    if saved.values.len() != values(Size::Pilot) {
         return Err(ErrorKind::InvalidData.into());
     }
     validate(saved)?;
@@ -65,7 +69,7 @@ pub(crate) fn read_checkpoint(input: &mut impl BufRead) -> io::Result<Checkpoint
     if version != VERSION || seed != SEED {
         return Err(ErrorKind::InvalidData.into());
     }
-    let values = (0..VALUES)
+    let values = (0..values(Size::Pilot))
         .map(|_| {
             let mut word = [0; 4];
             input.read_exact(&mut word)?;
@@ -100,8 +104,10 @@ mod tests {
     #[test]
     fn saved_update() {
         // Distinct finite bit patterns expose any reordering or loss of precision.
-        let layout = crate::pilot::layout();
-        let n = layout.values.strict_mul(3).strict_sub(layout.adam);
+        for (size, bytes) in [(Size::Pilot, 24_711_216), (Size::Xl, 1_023_311_040)] {
+            assert_eq!(values(size).strict_mul(size_of::<f32>()), bytes, "{bytes}");
+        }
+        let n = values(Size::Pilot);
         let mut saved = Checkpoint {
             pass: 2,
             step: 132,

@@ -11,16 +11,15 @@ use block::{Board, Feed, History, SavedRead};
 use checkpoint::Checkpoint;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
-use dispatch::{D, Dispatch, Projection, arg, grid, input, threads};
+use dispatch::{Dispatch, Projection, arg, grid, input, threads};
 use game::MOVE_COUNT;
 use game_records::{Record, read_game};
-use model::{Block, Layout, Model, layout};
+use model::{Block, Layout, Model, Size, layout};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;
 
 const SEED: u32 = 0;
-const MAIN: usize = 3;
 
 const SAMPLE_GAMES: usize = 4096;
 const BATCH_GAMES: usize = 64;
@@ -42,11 +41,12 @@ struct Batch {
 fn read_batch(
     input: &mut impl BufRead,
     pending: &mut Option<Record>,
-    remaining: usize,
+    game_limit: usize,
+    root_limit: usize,
 ) -> io::Result<Option<Batch>> {
     let mut games = Vec::new();
     let mut roots = 0usize;
-    while games.len() < remaining.min(BATCH_GAMES) && roots < BATCH_ROOTS {
+    while games.len() < game_limit && roots < root_limit {
         if pending.is_none() {
             *pending = read_game(input)?;
         }
@@ -54,7 +54,7 @@ fn read_batch(
             break;
         };
         let next = roots.strict_add(game.decisions.len());
-        if next > BATCH_ROOTS {
+        if next > root_limit {
             *pending = Some(game);
             break;
         }
@@ -114,11 +114,13 @@ fn read_batch(
 enum Map {
     Ordinary,
     Prepare,
-    Route(TensorHandle),
-    Apply(TensorHandle),
+    Route(TensorHandle, usize),
+    Apply(TensorHandle, usize),
 }
 
 struct Transport {
+    bank: usize,
+    heads: TensorHandle,
     r: TensorHandle,
     f: TensorHandle,
     partner: TensorHandle,
@@ -136,12 +138,16 @@ struct Norm {
     inv: TensorHandle,
 }
 
-struct Visit {
-    entry: Norm,
+struct Pair {
     route: Board,
     t: TensorHandle,
     transport: Transport,
     use_block: Board,
+}
+
+struct Visit {
+    entry: Norm,
+    pairs: Vec<Pair>,
     exit: Norm,
 }
 
@@ -154,12 +160,12 @@ struct Forward {
     heads: TensorHandle,
     spatial: Board,
     history: History,
-    prepare: Board,
+    prepare: Vec<Board>,
     initial: TensorHandle,
     ones: TensorHandle,
     root: Norm,
     visits: Vec<Visit>,
-    finish: Board,
+    finish: Vec<Board>,
     final_norm: Norm,
     norm: TensorHandle,
     uw: TensorHandle,
@@ -179,8 +185,10 @@ impl Dispatch {
         heads: &TensorHandle,
         a: &TensorHandle,
         e: &TensorHandle,
+        bank: usize,
     ) -> io::Result<(TensorHandle, Transport)> {
-        let n = a.shape()[0];
+        let (width, _, _, pairs, _) = self.size.shape();
+        let n = a.shape()[0] / pairs;
         let r = self.empty::<f32>(n)?;
         let f = self.empty::<u16>(n)?;
         let partner = self.empty::<u16>(n)?;
@@ -195,12 +203,24 @@ impl Dispatch {
             arg(&f),
             arg(&partner),
             arg(&bad),
+            width,
+            bank,
         );
         let u = self.empty::<f32>(n)?;
         self.read(heads, &r, &f, &u, false)?;
         let u = self.cast(&u)?;
         let m = self.dot(heads, &u, &partner, KEYS)?;
-        return Ok((m, Transport { r, f, partner, u }));
+        return Ok((
+            m,
+            Transport {
+                bank,
+                heads: heads.clone(),
+                r,
+                f,
+                partner,
+                u,
+            },
+        ));
     }
 
     // The score buffer becomes probabilities in place. The write sees
@@ -219,6 +239,7 @@ impl Dispatch {
         let shift = arg(shift);
         let raw = arg(a);
         let bad = arg(&bad);
+        let (width, _, _, pairs, _) = self.size.shape();
         let next = match map {
             Map::Ordinary => {
                 attn_board::launch(&self.client, grid, units, shift, raw, bad);
@@ -234,7 +255,8 @@ impl Dispatch {
                     transport: None,
                 })
             }
-            Map::Route(e) => {
+            Map::Route(e, bank) => {
+                let n = n / pairs;
                 let sc = self.empty::<f32>(n)?;
                 maps::route::launch(
                     &self.client,
@@ -245,10 +267,13 @@ impl Dispatch {
                     arg(&e),
                     arg(&sc),
                     bad,
+                    width,
+                    bank,
                 );
-                let (m, transport) = self.transport(heads, a, &e)?;
+                let (m, transport) = self.transport(heads, a, &e, bank)?;
+                self.sync_writes()?;
                 let t = self.empty::<f32>(n)?;
-                let next = self.empty::<u16>(n)?;
+                self.write(&e);
                 let (grid, units, bad) = self.owners(n)?;
                 maps::write::launch(
                     &self.client,
@@ -258,17 +283,28 @@ impl Dispatch {
                     arg(&m),
                     arg(&e),
                     arg(&t),
-                    arg(&next),
                     arg(&bad),
+                    width,
+                    bank,
                 );
                 Some(MapUpdate {
-                    e: next,
+                    e,
                     t,
                     transport: Some(transport),
                 })
             }
-            Map::Apply(e) => {
-                maps::apply::launch(&self.client, grid, units, shift, raw, arg(&e), bad);
+            Map::Apply(e, bank) => {
+                maps::apply::launch(
+                    &self.client,
+                    grid,
+                    units,
+                    shift,
+                    raw,
+                    arg(&e),
+                    bad,
+                    width,
+                    bank,
+                );
                 None
             }
         };
@@ -283,14 +319,17 @@ impl Dispatch {
     ) -> io::Result<Forward> {
         let roots = batch.targets.len();
         let rows = roots.strict_mul(KEYS);
-        let n = rows.strict_mul(D);
+        let (width, ..) = self.size.shape();
+        let n = rows.strict_mul(width);
         let events = self.upload(batch.events)?;
         let bounds = self.upload(batch.bounds.clone())?;
         let absolute = self.upload(batch.absolute)?;
         let (board, time, padded) =
             self.read_inputs(model, batch.features, &events, &bounds, roots)?;
-        let heads = u32::try_from(D / CHANNELS).expect("Pilot head count fits in u32");
+        let [heads, bank_heads] = [width, maps::WIDTH]
+            .map(|n| u32::try_from(n / CHANNELS).expect("head count fits in u32"));
         let heads = self.upload(vec![heads])?;
+        let bank_heads = self.upload(vec![bank_heads])?;
         let block =
             |d: &mut Self, weights: &Block<Projection>, x: &TensorHandle, map| -> io::Result<_> {
                 let (norm, inv) = d.norm(x, &weights.read.gain, rows)?;
@@ -302,7 +341,7 @@ impl Dispatch {
                 let k = project(&weights.read.k)?;
                 let v = project(&weights.read.v)?;
                 let a = d.dot(&heads, &q, &k, KEYS)?;
-                let next = d.normalize(&heads, &model.shift, &a, map)?;
+                let next = d.normalize(&bank_heads, &model.shift, &a, map)?;
                 let joined = d.empty::<f32>(n)?;
                 d.read(&heads, &a, &v, &joined, false)?;
                 let joined = d.cast(&joined)?;
@@ -329,9 +368,20 @@ impl Dispatch {
         let (spatial, _, first) = block(self, &model.spatial, &board, Map::Ordinary)?;
         let (combined, history) =
             self.read_history(model, &spatial, &time, &absolute, &batch.bounds)?;
-        let (prepared, map, prepare) = block(self, &model.prepare, &combined, Map::Prepare)?;
+        let [before @ .., last] = model.prepare.as_slice() else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        let mut x = combined;
+        let mut prepare = Vec::new();
+        for w in before {
+            let (out, _, board) = block(self, w, &x, Map::Ordinary)?;
+            x = out;
+            prepare.push(board);
+        }
+        let (prepared, map, board) = block(self, last, &x, Map::Prepare)?;
+        prepare.push(board);
         let initial = map.expect("preparation creates a map");
-        let ones = self.upload(vec![1.0f32; D])?;
+        let ones = self.upload(vec![1.0f32; width])?;
         let mut e = initial.e;
         let mut saved = Vec::new();
         let (root, root_inv) = self.norm(&prepared, &ones, rows)?;
@@ -348,19 +398,26 @@ impl Dispatch {
                 arg(&sum),
                 arg(&bad),
             );
-            let (entry, inv) = self.norm(&sum, &ones, rows)?;
-            let (routed, next, route) = block(self, &model.route, &entry, Map::Route(e))?;
-            let update = next.expect("route updates the map");
-            e = update.e;
-            let (used, _, use_block) =
-                block(self, &model.use_block, &routed, Map::Apply(e.clone()))?;
+            let (mut used, inv) = self.norm(&sum, &ones, rows)?;
+            let mut pairs = Vec::new();
+            let (middle, _) = model.middle.as_chunks::<2>();
+            for (bank, [route, apply]) in (0..).zip(middle) {
+                let (routed, next, route) = block(self, route, &used, Map::Route(e, bank))?;
+                let update = next.expect("route updates the map");
+                e = update.e;
+                let (out, _, use_block) = block(self, apply, &routed, Map::Apply(e.clone(), bank))?;
+                used = out;
+                pairs.push(Pair {
+                    route,
+                    t: update.t,
+                    transport: update.transport.expect("route reads its partner"),
+                    use_block,
+                });
+            }
             let (next_x, exit_inv) = self.norm(&used, &ones, rows)?;
             saved.push(Visit {
                 entry: Norm { x: sum, inv },
-                route,
-                t: update.t,
-                transport: update.transport.expect("route reads its partner"),
-                use_block,
+                pairs,
                 exit: Norm {
                     x: used,
                     inv: exit_inv,
@@ -368,8 +425,13 @@ impl Dispatch {
             });
             x = next_x;
         }
-        let (finish, _, last) = block(self, &model.finish, &x, Map::Ordinary)?;
-        let (norm, inv) = self.norm(&finish, &model.gain, rows)?;
+        let mut finish = Vec::new();
+        for w in &model.finish {
+            let (out, _, board) = block(self, w, &x, Map::Ordinary)?;
+            x = out;
+            finish.push(board);
+        }
+        let (norm, inv) = self.norm(&x, &model.gain, rows)?;
         let projected = self.project(&norm, &model.policy, rows)?;
         let uw = self.cast(&projected)?;
         let cells = roots.strict_mul(MOVE_COUNT);
@@ -393,8 +455,8 @@ impl Dispatch {
                 inv: root_inv,
             },
             visits: saved,
-            finish: last,
-            final_norm: Norm { x: finish, inv },
+            finish,
+            final_norm: Norm { x, inv },
             norm,
             uw,
             logits,
@@ -444,9 +506,22 @@ fn recall_backward(dx: &[f32], root: &mut [f32], bad: &mut [u32]) {
 }
 
 #[cube(launch, no_contraction)]
-fn merge_visits(third: &[f32], second: &[f32], first: &[f32], out: &mut [f32], bad: &mut [u32]) {
+fn merge_visits(
+    fourth: &[f32],
+    third: &[f32],
+    second: &[f32],
+    first: &[f32],
+    out: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] four: bool,
+) {
     let i = ABSOLUTE_POS;
-    let sum = (third[i] + second[i]) + first[i];
+    let start = if comptime!(four) {
+        fourth[i] + third[i]
+    } else {
+        third[i]
+    };
+    let sum = (start + second[i]) + first[i];
     out[i] = sum;
     rows::report(invalid(sum), bad, UNITS);
 }
@@ -496,7 +571,9 @@ impl Dispatch {
         h: &TensorHandle,
         transport: &Transport,
     ) -> io::Result<()> {
-        let n = a.shape()[0];
+        let n = t.shape()[0];
+        let (width, ..) = self.size.shape();
+        let bank = transport.bank;
         self.sync_writes()?;
         self.write(h);
         let l = self.empty::<f32>(n)?;
@@ -516,14 +593,16 @@ impl Dispatch {
             arg(&df),
             arg(&drp),
             arg(&bad),
+            width,
+            bank,
         );
         let du = self.empty::<f32>(n)?;
-        self.read(heads, &l, &transport.partner, &du, false)?;
+        self.read(&transport.heads, &l, &transport.partner, &du, false)?;
         let du = self.cast(&du)?;
-        let dr = self.dot(heads, &du, &transport.f, KEYS)?;
+        let dr = self.dot(&transport.heads, &du, &transport.f, KEYS)?;
         self.sync_writes()?;
-        self.keys(heads, &transport.r, &du, &df, false)?;
-        self.keys(heads, &l, &transport.u, &drp, false)?;
+        self.keys(&transport.heads, &transport.r, &du, &df, false)?;
+        self.keys(&transport.heads, &l, &transport.u, &drp, false)?;
         self.write(z);
         let (grid, units, bad) = self.owners(n / KEYS)?;
         maps::transport_backward::launch(
@@ -534,10 +613,12 @@ impl Dispatch {
             arg(&drp),
             arg(z),
             arg(&bad),
+            width,
+            bank,
         );
         // Both routes through R contribute before softmax. Only the direct
         // score path receives GC after that correction; E sees the original B.
-        self.backward(heads, a, z, n / KEYS)?;
+        self.backward(heads, a, z, a.shape()[0] / KEYS)?;
         self.sync_writes()?;
         self.write(h);
         self.write(z);
@@ -551,6 +632,8 @@ impl Dispatch {
             arg(h),
             arg(z),
             arg(&bad),
+            width,
+            bank,
         );
         return Ok(());
     }
@@ -617,16 +700,16 @@ impl Dispatch {
         let dy = self.norm_backward(&last.x, &model.gain, &last.inv, &dn, Some(&grad.gain))?;
         self.sync_writes()?;
         drop((duw, g, dn, last, saved.norm));
-        let (mut dx, _) = block(
-            self,
-            &model.finish,
-            &grad.finish,
-            saved.finish,
-            &dy,
-            0,
-            None,
-        )?;
-        drop(dy);
+        let mut dx = dy;
+        for ((w, g), board) in model
+            .finish
+            .iter()
+            .zip(&grad.finish)
+            .zip(saved.finish)
+            .rev()
+        {
+            dx = block(self, w, g, board, &dx, 0, None)?.0;
+        }
 
         // Each call has distinct scratch only at main depth. Displacement
         // always accumulates directly into the one shared final table.
@@ -644,22 +727,16 @@ impl Dispatch {
                 None
             };
             let grads = scratch.as_ref().unwrap_or(grad);
-            let used = fixed(self, &v.exit, &dx)?;
-            let (routed, b) = block(
-                self,
-                &model.use_block,
-                &grads.use_block,
-                v.use_block,
-                &used,
-                visit,
-                None,
-            )?;
-            let w = &model.route;
-            let g = &grads.route;
-            let f = self.board_feedback(heads, w, g, &v.route, &routed, step, visit)?;
-            self.map_backward(heads, &v.route.a, &f.z, &b, &v.t, &h, &v.transport)?;
-            let entry = self.board_backward(heads, w, g, &v.route, &f, &grad.shift, step, visit)?;
-            dx = fixed(self, &v.entry, &entry)?;
+            dx = fixed(self, &v.exit, &dx)?;
+            let (weights, _) = model.middle.as_chunks::<2>();
+            let (grads, _) = grads.middle.as_chunks::<2>();
+            for (([w, apply], [g, dg]), pair) in weights.iter().zip(grads).zip(v.pairs).rev() {
+                let (routed, b) = block(self, apply, dg, pair.use_block, &dx, visit, None)?;
+                let f = self.board_feedback(heads, w, g, &pair.route, &routed, step, visit)?;
+                self.map_backward(heads, &pair.route.a, &f.z, &b, &pair.t, &h, &pair.transport)?;
+                dx = self.board_backward(heads, w, g, &pair.route, &f, &grad.shift, step, visit)?;
+            }
+            dx = fixed(self, &v.entry, &dx)?;
             self.sync_writes()?;
             self.write(&root);
             let bad = self.bad(n / UNITS)?;
@@ -673,16 +750,17 @@ impl Dispatch {
             );
         }
         let both = self.sum(&dx, &root)?;
-        let prepared = fixed(self, &saved.root, &both)?;
-        let (combined, _) = block(
-            self,
-            &model.prepare,
-            &grad.prepare,
-            saved.prepare,
-            &prepared,
-            0,
-            Some(&saved.initial),
-        )?;
+        let mut combined = fixed(self, &saved.root, &both)?;
+        let mut initial = Some(&saved.initial);
+        for ((w, g), board) in model
+            .prepare
+            .iter()
+            .zip(&grad.prepare)
+            .zip(saved.prepare)
+            .rev()
+        {
+            combined = block(self, w, g, board, &combined, 0, initial.take())?.0;
+        }
         let (spatial, dt) = self.history_backward(
             model,
             grad,
@@ -722,13 +800,14 @@ impl Dispatch {
         if calls.is_empty() {
             return Ok(());
         }
-        let [third, second, first] = calls else {
+        let [extra @ .., third, second, first] = calls else {
             return Err(ErrorKind::InvalidInput.into());
         };
         // Only adjacent written views can share a launch. In physical order
-        // the 16 views form four spans: square matrices, up, down and gains.
-        let mut ranges = [&grad.route, &grad.use_block]
-            .into_iter()
+        // the views form four spans: square matrices, up, down and gains.
+        let mut ranges = grad
+            .middle
+            .iter()
             .flat_map(|w| {
                 let r = &w.read;
                 [&r.gain, &w.gain, &r.q, &r.k, &r.v, &r.o, &w.up, &w.down]
@@ -736,7 +815,7 @@ impl Dispatch {
             .map(|v| {
                 let offset = v.handle.offset_start.unwrap_or(0);
                 let start =
-                    usize::try_from(offset).expect("Pilot offsets fit in usize") / size_of::<f32>();
+                    usize::try_from(offset).expect("model offsets fit in usize") / size_of::<f32>();
                 (start, start.strict_add(v.shape()[0]))
             })
             .collect::<Vec<_>>();
@@ -749,6 +828,7 @@ impl Dispatch {
             let n = end.strict_sub(start);
             let view = |slab| self.view::<f32>(slab, start, n);
             let out = view(slab)?;
+            let fourth = view(extra.first().unwrap_or(third))?;
             let a = view(third)?;
             let b = view(second)?;
             let c = view(first)?;
@@ -758,11 +838,13 @@ impl Dispatch {
                 &self.client,
                 grid(n / UNITS)?,
                 CubeDim::new_1d(threads(UNITS)),
+                arg(&fourth),
                 arg(&a),
                 arg(&b),
                 arg(&c),
                 arg(&out),
                 arg(&bad),
+                !extra.is_empty(),
             );
         }
         return Ok(());
@@ -771,13 +853,17 @@ impl Dispatch {
 
 // The draw is addressed by update alone. Reject the extra u32 value so
 // each of the three residues has the same number of preimages.
-fn visits(step: u32) -> usize {
+fn visits(size: Size, step: u32) -> usize {
     let mut retry = 0u32;
     loop {
         let mut words = [u64::from(step), u64::from(retry), 0, 0];
         philox(&mut words, u64::from(SEED), 1);
         if words[0] != u64::from(u32::MAX) {
-            return if words[0].is_multiple_of(3) { 1 } else { MAIN };
+            return if words[0].is_multiple_of(3) {
+                1
+            } else {
+                size.shape().4
+            };
         }
         retry = retry.strict_add(1);
     }
@@ -815,12 +901,17 @@ impl Dispatch {
         let mut pending = None;
         let mut losses = Vec::new();
         while remaining > 0 {
-            let batch =
-                read_batch(&mut input, &mut pending, remaining)?.ok_or(ErrorKind::UnexpectedEof)?;
+            let batch = read_batch(
+                &mut input,
+                &mut pending,
+                remaining.min(BATCH_GAMES),
+                BATCH_ROOTS,
+            )?
+            .ok_or(ErrorKind::UnexpectedEof)?;
             remaining = remaining.strict_sub(batch.games);
             let Forward {
                 logits, targets, ..
-            } = self.forward(model, batch, MAIN)?;
+            } = self.forward(model, batch, self.size.shape().4)?;
             losses.push(self.loss(&logits, &targets)?);
             self.sync_writes()?;
         }
@@ -858,7 +949,7 @@ impl Dispatch {
         batch: Batch,
     ) -> io::Result<(Model<Projection>, usize, f64)> {
         let step = state.step.strict_add(1);
-        let depth = visits(step);
+        let depth = visits(self.size, step);
         let saved = self.forward(&model, batch, depth)?;
         let losses = self.loss(&saved.logits, &saved.targets)?;
         let slab = self.zeros(state.layout.values)?;
@@ -877,8 +968,8 @@ impl Dispatch {
 /// real decisions, total loss in nats and nats per decision (docs/calypso/player.md).
 /// The caller owns the exclusive CUDA client and must drain and stop it on every exit.
 pub fn read_score(client: &Client, sample: &Path) -> io::Result<(u32, f64, f64)> {
-    let mut d = Dispatch::new(client)?;
-    let layout = layout();
+    let mut d = Dispatch::new(client, Size::Pilot)?;
+    let layout = layout(d.size);
     let offsets = d.upload(layout.offsets.clone())?;
     let master = d.read_initial(&layout, &offsets, SEED)?;
     let model = d.read_model(&layout, &master)?;
@@ -896,8 +987,8 @@ pub fn read_write_training(
     reserved: &Path,
     prior: Option<&Path>,
 ) -> io::Result<String> {
-    let mut d = Dispatch::new(client)?;
-    let layout = layout();
+    let mut d = Dispatch::new(client, Size::Pilot)?;
+    let layout = layout(d.size);
     let offsets = d.upload(layout.offsets.clone())?;
     let n = layout.values;
     let (master, first, second, step, expected) = if let Some(directory) = prior {
@@ -942,7 +1033,8 @@ pub fn read_write_training(
      -> io::Result<_> {
         let (roots, _, mean) = d.read_window(model, sample)?;
         let (validation, _, value) = d.read_window(model, reserved)?;
-        writeln!(output, "{pass},{step},{MAIN},{roots},{mean},{value}")?;
+        let main = d.size.shape().4;
+        writeln!(output, "{pass},{step},{main},{roots},{mean},{value}")?;
         let report = format!(
             "pass={pass} step={step} decisions={roots} mean_nats={mean} reserved_decisions={validation} reserved_mean_nats={value}"
         );
@@ -962,8 +1054,13 @@ pub fn read_write_training(
         let mut pending = None;
         let mut remaining = SAMPLE_GAMES;
         while remaining > 0 {
-            let batch =
-                read_batch(&mut input, &mut pending, remaining)?.ok_or(ErrorKind::UnexpectedEof)?;
+            let batch = read_batch(
+                &mut input,
+                &mut pending,
+                remaining.min(BATCH_GAMES),
+                BATCH_ROOTS,
+            )?
+            .ok_or(ErrorKind::UnexpectedEof)?;
             remaining = remaining.strict_sub(batch.games);
             let roots = batch.targets.len();
             let (next, depth, mean) = d.train_step(&mut state, model, batch)?;
@@ -1005,15 +1102,16 @@ mod tests {
     fn samples_visits_per_update() {
         // Philox4x32-10 with counter [step,0,0,0] and key [0,1] gives
         // first words 3438479210, 2671459428 and 3625778440 respectively.
-        for (step, expected) in [(1, 3), (2, 1), (5, 3)] {
-            assert_eq!(visits(step), expected, "{step}");
+        for (step, pilot, xl) in [(1, 3, 4), (2, 1, 1), (5, 3, 4)] {
+            assert_eq!(visits(Size::Pilot, step), pilot, "Pilot {step}");
+            assert_eq!(visits(Size::Xl, step), xl, "XL {step}");
         }
     }
 
     #[test]
     fn packed_decisions() {
         let [a, b] = ["e2e4 e7e5 g1f3 b8c6\n", "e2e4 e7e5 f1c4 g8f6\n"].map(|line| {
-            read_batch(&mut line.as_bytes(), &mut None, 1)
+            read_batch(&mut line.as_bytes(), &mut None, 1, BATCH_ROOTS)
                 .unwrap()
                 .unwrap()
         });
@@ -1029,7 +1127,9 @@ mod tests {
         let mut input = "a2a4 h7h5 a4a5 h5h4 a5a6 h4h3 a6b7 h3g2 b7a8n g2h1n\n\
                          e2e4 f7f5 d1h5 g7g6\n"
             .as_bytes();
-        let batch = read_batch(&mut input, &mut None, 2).unwrap().unwrap();
+        let batch = read_batch(&mut input, &mut None, 2, BATCH_ROOTS)
+            .unwrap()
+            .unwrap();
         let (bounds, _) = batch.bounds.as_chunks::<2>();
         let (events, _) = batch.events.as_chunks::<4>();
         for (slot, range, event, target) in [
@@ -1070,22 +1170,31 @@ mod tests {
         let mut input = lines.as_bytes();
         let mut pending = None;
         for (remaining, games, roots) in [(64, 63, 8190), (1, 1, 3), (65, 64, 128), (1, 1, 2)] {
-            let batch = read_batch(&mut input, &mut pending, remaining)
-                .unwrap()
-                .unwrap();
+            let batch = read_batch(
+                &mut input,
+                &mut pending,
+                remaining.min(BATCH_GAMES),
+                BATCH_ROOTS,
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(
                 (batch.games, batch.targets.len()),
                 (games, roots),
                 "{roots}"
             );
         }
-        assert!(read_batch(&mut input, &mut pending, 1).unwrap().is_none());
+        assert!(
+            read_batch(&mut input, &mut pending, 1, BATCH_ROOTS)
+                .unwrap()
+                .is_none()
+        );
 
         for (lines, kind) in [
             ("e2e4 e7e5\ne2e4 a8a5\n", ErrorKind::InvalidData),
             ("e2e4 e7e5\ne2e4 e7e5", ErrorKind::UnexpectedEof),
         ] {
-            let error = read_batch(&mut lines.as_bytes(), &mut None, 2)
+            let error = read_batch(&mut lines.as_bytes(), &mut None, 2, BATCH_ROOTS)
                 .err()
                 .unwrap();
             assert_eq!(error.kind(), kind, "{kind:?}");
