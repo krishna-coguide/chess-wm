@@ -2,7 +2,7 @@ use super::BATCH_ROOTS;
 use super::model::Size;
 use crate::expansion::{
     REDUCE, SPLITS, UNITS, ff_factors, ff_gradients, ff_inputs, ff_merge, ff_product, ff_scan,
-    ff_totals, ff_weights,
+    ff_tiled, ff_totals, ff_weights,
 };
 use crate::rows::{ff_add, ff_gain, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip};
 use crate::wide::ff_wide;
@@ -552,6 +552,31 @@ impl Dispatch {
         );
         let len = out.shape()[0];
         let invalid = self.bad(len / 1024)?;
+        // Input and output gradients take 256x128 tiles over K128 stages.
+        let shared = self.client.properties().hardware.max_shared_memory_size;
+        if rows == 0
+            && depth.is_multiple_of(512)
+            && n.is_multiple_of(128)
+            && boards.is_multiple_of(4)
+            && shared >= 98_328
+        {
+            ff_tiled::launch(
+                &self.client,
+                grid(len / 32_768)?,
+                CubeDim::new_1d(256),
+                arg(&left.codes),
+                arg(&left.scales),
+                arg(&right.codes),
+                arg(&right.scales),
+                arg(&pair),
+                arg(out),
+                arg(&invalid),
+                depth,
+                n,
+                depth < 2048,
+            );
+            return Ok(());
+        }
         ff_product::launch(
             &self.client,
             grid(len / 4096)?,
