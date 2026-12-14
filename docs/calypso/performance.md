@@ -391,8 +391,8 @@ cross Q D→H, K,V H→H and O H→D.
   Time Q,K,V and cross K,V each [share one launch](../../crates/calypso-compute/src/grouped.rs) per direction.
 
 **Ordinary attention.** The [read kernels](../../crates/calypso-compute/src/attention.rs)
-cover map-block boards, time and cross reads, not map updates or map-biased
-heads. Ordinary board blocks use [flash board attention](#flash-board-attention).
+cover the prepare block's board, time and cross reads, not map updates or
+map-biased heads. All other board blocks use [flash board attention](#flash-board-attention).
 Bind the shared projections above in [player order](player.md#one-decision).
 Use contiguous `[row,head,64]` views so joining heads needs no copy.
 
@@ -429,7 +429,7 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
    history feedback before [reversing time once](player.md#where-feedback-goes).
 
 **Flash board attention.** Ordinary board blocks (spatial, all but the last
-prepare block, finish) and map use blocks never store scores. In [square](../../crates/calypso-compute/src/attention/square.rs)
+prepare block, finish) and map route and use blocks never store scores. In [square](../../crates/calypso-compute/src/attention/square.rs)
 one cube of 128 units owns one head of ceil(boards/16) strided boards.
 Q, K, V and dY panels land in shared memory padded to 72 BF16 per row.
 
@@ -444,6 +444,12 @@ Q, K, V and dY panels land in shared memory padded to 72 BF16 per row.
   writes that bank of the map compact `[board,query,bank head,key]`, since
   later routes overwrite the map in place; backward replays from the copy and
   writes the bank's FP32 dS in the same layout for `write_backward`.
+- `attn_square_route` and `attn_square_route_backward` do the same for
+  routes. Forward also writes the bank's fresh centered scores (before the
+  bias) and probabilities, compact, for `write` and `transport`. Backward
+  adds transport's compact X to Z before the row correction, writes dS,
+  then adds the direct score feedback GC before the products and stripes.
+  `map_backward` then updates H from that dS.
 - Status is one count per cube from an FP32 probe (`x·0` is zero only for
   finite x) over scores, sums, outputs and parts.
 

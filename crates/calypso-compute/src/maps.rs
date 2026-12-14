@@ -89,51 +89,6 @@ pub(crate) fn prepare(
 }
 
 #[cube]
-fn biased(row: &mut [f32], e: &[u16], start: usize, active: bool) -> u32 {
-    if active {
-        for key in 0..KEYS {
-            row[key] += widen(e[start + key]) * 0.5;
-        }
-    }
-    let (status, _, _) = softmax(row);
-    return status;
-}
-
-#[cube(launch, no_contraction)]
-pub(crate) fn route(
-    shift: &[f32],
-    raw: &mut [f32],
-    e: &[u16],
-    sc: &mut [f32],
-    bad: &mut [u32],
-    #[comptime] width: usize,
-    #[comptime] bank: usize,
-) {
-    let u = ABSOLUTE_POS;
-    let mut tile = Shared::<[f32]>::new_slice(KEYS * STRIDE);
-    load_rows(raw, tile.as_mut_slice());
-    if u < bad.len() {
-        let start = u * KEYS;
-        let local = u % KEYS * STRIDE;
-        let row = &mut tile.as_mut_slice()[local..local + KEYS];
-        board_scores(row, shift, u);
-        let active = start % width / WIDTH == bank;
-        let mut failed = false;
-        if active {
-            let target = start / width * WIDTH + start % WIDTH;
-            fresh(row, sc, target);
-            for key in 0..KEYS {
-                failed = failed || invalid(sc[target + key]);
-            }
-        }
-        let status = biased(row, e, start, active);
-        failed = failed || status != 0;
-        bad[u] = select(failed, 1u32, 0u32);
-    }
-    store_rows(tile.as_slice(), raw);
-}
-
-#[cube]
 fn oriented(i: usize) -> usize {
     let q = i / WIDTH % KEYS;
     let k = i % KEYS;
@@ -141,7 +96,8 @@ fn oriented(i: usize) -> usize {
     return select(i / KEYS % 2 == 1, transpose, i);
 }
 
-// One unit per [board,head,key] column. The second product consumes the
+// One unit per [board,head,key] column of the compact bank A. The second
+// product consumes the
 // centered routes with adjacent heads exchanged. Keep E immutable throughout.
 #[cube(launch, no_contraction)]
 pub(crate) fn transport(
@@ -159,13 +115,13 @@ pub(crate) fn transport(
         let first = u / WIDTH * KEYS * WIDTH + u % WIDTH;
         let mut total = 0.0f32;
         for q in 0..KEYS {
-            total += a[full(first + q * WIDTH, width, bank)];
+            total += a[first + q * WIDTH];
         }
         let mean = total / 64.0;
         let mut failed = false;
         for q in 0..KEYS {
             let i = first + q * WIDTH;
-            let value = a[full(i, width, bank)] - mean;
+            let value = a[i] - mean;
             let bits = narrow(value);
             let map = e[full(oriented(i), width, bank)];
             failed = failed || invalid(widen(bits)) || invalid(widen(map));
@@ -259,16 +215,10 @@ pub(crate) fn write_backward(
 }
 
 // dU Fᵀ belongs to this head; Lᵀ U from its neighbor also used this R.
-// Combine them before column centering and the route softmax correction.
+// Combine them before column centering. X joins Z before the route
+// softmax correction.
 #[cube]
-fn add_column(
-    dr: &[f32],
-    drp: &[f32],
-    z: &mut [f32],
-    first: usize,
-    width: usize,
-    bank: usize,
-) -> u32 {
+fn add_column(dr: &[f32], drp: &[f32], x: &mut [f32], first: usize) -> u32 {
     let mut total = 0.0f32;
     for q in 0..KEYS {
         let i = first + q * WIDTH;
@@ -278,35 +228,28 @@ fn add_column(
     let mut failed = false;
     for q in 0..KEYS {
         let i = first + q * WIDTH;
-        let j = full(i, width, bank);
-        z[j] += (dr[i] + drp[i ^ KEYS]) - mean;
-        failed = failed || invalid(z[j]);
+        let value = (dr[i] + drp[i ^ KEYS]) - mean;
+        x[i] = value;
+        failed = failed || invalid(value);
     }
     return select(failed, 1u32, 0u32);
 }
 
 #[cube(launch, no_contraction)]
-pub(crate) fn transport_backward(
-    dr: &[f32],
-    drp: &[f32],
-    z: &mut [f32],
-    bad: &mut [u32],
-    #[comptime] width: usize,
-    #[comptime] bank: usize,
-) {
+pub(crate) fn transport_backward(dr: &[f32], drp: &[f32], x: &mut [f32], bad: &mut [u32]) {
     let u = ABSOLUTE_POS;
     if u < bad.len() {
         let first = u / WIDTH * KEYS * WIDTH + u % WIDTH;
-        bad[u] = add_column(dr, drp, z, first, width, bank);
+        bad[u] = add_column(dr, drp, x, first);
     }
 }
 
+// B is the route's compact bank dS before its direct score feedback.
 #[cube(launch, no_contraction)]
 pub(crate) fn map_backward(
     df: &[f32],
-    gc: &[f32],
     h: &mut [f32],
-    b: &mut [f32],
+    b: &[f32],
     bad: &mut [u32],
     #[comptime] width: usize,
     #[comptime] bank: usize,
@@ -314,12 +257,10 @@ pub(crate) fn map_backward(
     let i = ABSOLUTE_POS;
     if i < bad.len() {
         let j = full(i, width, bank);
-        let both = h[j] + b[j];
+        let both = h[j] + b[i];
         let de = df[oriented(i)] + both * 0.5;
-        let ds = b[j] + gc[i];
         h[j] = de;
-        b[j] = ds;
-        bad[i] = select(invalid(de) || invalid(ds), 1u32, 0u32);
+        bad[i] = select(invalid(de), 1u32, 0u32);
     }
 }
 
@@ -363,15 +304,6 @@ mod tests {
         for (width, bank) in [(256, 0), (1024, 0), (1024, 1), (1024, 2), (1024, 3)] {
             println!("maps width={width} bank={bank}");
             let (settings, device, target) = setup(64);
-            let kernel = route::Route::new(
-                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
-            );
-            compile(
-                define_kernel(&kernel).unwrap(),
-                &[ReadOnly, ReadWrite, ReadOnly, ReadWrite, WriteOnly],
-            );
-
-            let (settings, device, target) = setup(64);
             let kernel = transport::Transport::new(
                 settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width,
                 bank,
@@ -406,23 +338,23 @@ mod tests {
             );
 
             let (settings, device, target) = setup(64);
-            let kernel = transport_backward::TransportBackward::new(
+            let kernel = map_backward::MapBackward::new(
                 settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
             );
             compile(
                 define_kernel(&kernel).unwrap(),
-                &[ReadOnly, ReadOnly, ReadWrite, WriteOnly],
-            );
-
-            let (settings, device, target) = setup(64);
-            let kernel = map_backward::MapBackward::new(
-                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
-            );
-            compile(
-                define_kernel(&kernel).unwrap(),
-                &[ReadOnly, ReadOnly, ReadWrite, ReadWrite, WriteOnly],
+                &[ReadOnly, ReadWrite, ReadOnly, WriteOnly],
             );
         }
+        let (settings, device, target) = setup(64);
+        let kernel = transport_backward::TransportBackward::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+
         let (settings, device, target) = setup(64);
         let kernel = prepare_backward::PrepareBackward::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
@@ -476,14 +408,13 @@ mod tests {
         }
         let mut dr = vec![0.0; KEYS * WIDTH];
         let mut drp = vec![0.0; KEYS * WIDTH];
-        let mut z = vec![0.0; KEYS * WIDTH];
+        let mut x = vec![0.0; KEYS * WIDTH];
         dr[258] = 2.0 / 128.0;
         drp[66] = 1.0 / 128.0;
-        z[2] = 0.5;
-        assert_eq!(add_column(&dr, &drp, &mut z, 2, WIDTH, 0), 0);
+        assert_eq!(add_column(&dr, &drp, &mut x, 2), 0);
         // One own and one partner entry; column mean 3/8192, all dyadic.
-        for (i, expected) in [(2, 4157.0f32), (258, 125.0), (514, -3.0), (66, 0.0)] {
-            assert_eq!(z[i].to_bits(), (expected / 8192.0).to_bits(), "{i}");
+        for (i, expected) in [(2, 61.0f32), (258, 125.0), (514, -3.0), (66, 0.0)] {
+            assert_eq!(x[i].to_bits(), (expected / 8192.0).to_bits(), "{i}");
         }
     }
 }
