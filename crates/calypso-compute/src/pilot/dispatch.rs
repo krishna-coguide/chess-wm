@@ -91,7 +91,7 @@ impl Dispatch {
             || !client.features().matmul.scaled_mma.contains(&native)
             || (hw.plane_size_min, hw.plane_size_max) != (32, 32)
             || hw.max_shared_memory_size < REDUCE * (size_of::<f32>() + size_of::<u32>())
-            || hw.max_bindings < 8
+            || hw.max_bindings < 10
             || hw.max_units_per_cube < reduce
             || hw.max_cube_dim.0 < reduce
             || hw.max_cube_count.0 < u32::MAX / reduce
@@ -327,12 +327,12 @@ struct Pack {
 pub(crate) struct Projection {
     i: usize,
     o: usize,
-    weight: TensorHandle,
+    pub(super) weight: TensorHandle,
     native: Option<(u32, TensorHandle, [Pack; 2])>,
 }
 
 impl Projection {
-    fn check(&self, x: &TensorHandle, rows: usize) -> io::Result<()> {
+    pub(super) fn check(&self, x: &TensorHandle, rows: usize) -> io::Result<()> {
         if rows == 0
             || rows > 64 * BATCH_ROOTS
             || (self.native.is_some() && !rows.is_multiple_of(64))

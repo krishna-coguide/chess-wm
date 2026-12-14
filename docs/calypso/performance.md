@@ -388,6 +388,7 @@ cross Q D→H, K,V H→H and O H→D.
   logical BF16 reads cost `2K(RN/32 + ceil(R/16)·N)` bytes: 12 / 24 GiB per
   board FF projection per direction at full batches, four times that at replay.
   Write `4RN` bytes plus status. This isn't measured device traffic.
+  Time Q,K,V and cross K,V each [share one launch](../../crates/calypso-compute/src/grouped.rs) per direction.
 
 **Ordinary attention.** The [read kernels](../../crates/calypso-compute/src/attention.rs)
 cover board, time and cross reads, not map updates or map-biased heads.
