@@ -692,6 +692,20 @@ quadrupling input width gives 0.00025 by the inverse-width rule
 ([Table 3](https://arxiv.org/pdf/2203.03466)). These transfers from text
 models are hypotheses for chess. Sources checked 2026-12-14.
 
+**How many moves fit in one pass?** On one RTX PRO 6000 (2026-12-14,
+`pilot::live_tests::xl_update_timing` and its 2,048 and 4,096 twins, one
+synthetic pass per update on the training path), times are means of ten
+updates after two warm-ups; fast passes use one visit, main passes four.
+The last column projects 8,192 moves per update as 8,192/roots passes plus
+one update. Memory is CubeCL's pool after the last update, not a peak.
+
+```text
+ roots  ms/update  fast pass  main pass  update  moves/s  8,192/update  in use / reserved
+ 1,024      827.6      372.4      873.1   154.8    1,237         1,479  1.33 / 67.1 GiB
+ 2,048  out of device memory in the first update (95.6 GiB card)
+ 4,096  not run: it needs more memory than 2,048
+```
+
 ## Mixed execution
 
 ```text
