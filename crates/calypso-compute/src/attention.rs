@@ -2,6 +2,7 @@ use crate::KEYS;
 use crate::expansion::{invalid, narrow, widen};
 use cubecl::prelude::*;
 
+#[cfg(feature = "cuda")]
 pub(crate) mod square;
 
 pub(crate) const CHANNELS: usize = 64;
