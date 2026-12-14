@@ -1,8 +1,8 @@
 use super::BATCH_ROOTS;
 use super::model::Size;
 use crate::expansion::{
-    REDUCE, SPLITS, UNITS, ff_factors, ff_gradients, ff_inputs, ff_merge, ff_product, ff_scan,
-    ff_totals, ff_weights,
+    REDUCE, SPLITS, TILED_SHARED, UNITS, ff_factors, ff_gradients, ff_inputs, ff_merge, ff_product,
+    ff_scan, ff_tiled, ff_totals, ff_weights,
 };
 use crate::rows::{
     ff_add, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
@@ -33,7 +33,8 @@ pub(crate) struct Dispatch {
 
 // Statuses below SHARED slots take aligned views of one zeroed slab. At the
 // next sync each slot becomes a 0/1 flag, so the single fold of the slab,
-// gaps included, stays far below 2^30. Larger statuses fold alone.
+// gaps included, stays far below 2^30. Larger statuses fold one level into
+// the slab first.
 const SLAB: usize = 1 << 18;
 const SHARED: usize = 1 << 16;
 
@@ -268,6 +269,24 @@ impl Dispatch {
     // Check every write before releasing scratch. Keep the folded evidence
     // on the device until the whole evaluation or update is ready.
     pub(crate) fn sync_writes(&mut self) -> io::Result<()> {
+        // Large flag statuses fold once into the open slab, so one fold
+        // finishes all of them.
+        for (values, limit) in std::mem::take(&mut self.statuses) {
+            if limit.is_some() {
+                self.statuses.push((values, limit));
+                continue;
+            }
+            let n = values.shape()[0].div_ceil(16 * REDUCE);
+            let next = self.bad(n)?;
+            ff_totals::launch(
+                &self.client,
+                grid(n)?,
+                CubeDim::new_1d(threads(REDUCE)),
+                arg(&values),
+                arg(&next),
+                1,
+            );
+        }
         let open = self.slab.take();
         self.seal(open)?;
         while let Some((mut values, limit)) = self.statuses.pop() {
@@ -616,6 +635,31 @@ impl Dispatch {
         );
         let len = out.shape()[0];
         let invalid = self.bad(len / 1024)?;
+        // Input and output gradients take 256x128 tiles over K128 stages.
+        let shared = self.client.properties().hardware.max_shared_memory_size;
+        if rows == 0
+            && depth.is_multiple_of(512)
+            && n.is_multiple_of(128)
+            && boards.is_multiple_of(4)
+            && shared >= TILED_SHARED
+        {
+            ff_tiled::launch(
+                &self.client,
+                grid(len / 32_768)?,
+                CubeDim::new_1d(256),
+                arg(&left.codes),
+                arg(&left.scales),
+                arg(&right.codes),
+                arg(&right.scales),
+                arg(&pair),
+                arg(out),
+                arg(&invalid),
+                depth,
+                n,
+                depth < 2048,
+            );
+            return Ok(());
+        }
         ff_product::launch(
             &self.client,
             grid(len / 4096)?,
@@ -1047,7 +1091,6 @@ impl Dispatch {
         let activation = self.gelu(&z)?;
         let update = self.project(&activation, down, rows)?;
         let out = self.skip(x, &update)?;
-        self.sync_writes()?;
         return Ok((out, inv, z));
     }
 }
