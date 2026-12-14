@@ -83,6 +83,7 @@
             nixfmt
 
             # Scripts and data munging.
+            duckdb
             python3
             uv
             ruff

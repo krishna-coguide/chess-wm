@@ -221,7 +221,7 @@ Worker and reviewer are roles inside the orchestrator skill.
   and `square_rows` before calling `play` for the target.
   Callers decide whether to claim a draw and supply any external result.
 - [crates/game-records](crates/game-records/src/lib.rs) prepares and replays
-  private fishtest games. The [operator](README.md#private-game-records) owns source
+  private engine games. The [operator](README.md#private-game-records) owns source
   verification, decompression, publication and integrity checks before reuse.
 - [crates/calypso-compute](crates/calypso-compute/src/lib.rs) owns the CubeCL
   score row and private [feedforward and attention kernels and gradients](docs/calypso/performance.md#what-cubecl-supplies),
