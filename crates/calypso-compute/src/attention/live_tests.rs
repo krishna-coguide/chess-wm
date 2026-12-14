@@ -1,6 +1,8 @@
 use super::*;
+use crate::expansion::{ff_scan, ff_settle_parts};
 use crate::position::{attn_rotate, attn_tag, attn_tags};
 use crate::test_support::{self, Trial, arg, grid};
+use cubecl::std::tensor::TensorHandle;
 
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
@@ -9,6 +11,7 @@ fn attention_on_sm120() {
         assert_eq!(client.properties().identity.fingerprint, "ptx_sm120");
         pilot_board(client.clone());
         pilot_square(client.clone());
+        flash_scans(client.clone());
         pilot_cross(client);
     });
 }
@@ -219,6 +222,8 @@ fn pilot_square(client: Client) {
             [STRIPES, BOARDS, BOARDS, BOARDS].map(|n| trial.upload(vec![f32::NAN; n * N]));
         let grad = trial.upload(vec![0.0f32; SHIFTS]);
         let [by, bd] = [(); 2].map(|()| trial.status(4 * STRIPES, 1, 1));
+        let [fp, bp] = [2, 6].map(|scans| trial.upload(vec![f32::NAN; scans * 4 * BOARDS]));
+        let [ff, bf] = [2, 6].map(|scans| trial.upload(vec![7u32; scans * 4 * BOARDS]));
         let bg = trial.status(SHIFTS, 1, 1);
         trial.wait();
         if prepare {
@@ -232,6 +237,8 @@ fn pilot_square(client: Client) {
                 arg(&shift),
                 arg(&saved),
                 arg(&y),
+                arg(&fp),
+                arg(&ff),
                 arg(&by),
             );
             square::attn_square_prepare_backward::launch(
@@ -248,6 +255,8 @@ fn pilot_square(client: Client) {
                 arg(&dk),
                 arg(&dv),
                 arg(&parts),
+                arg(&bp),
+                arg(&bf),
                 arg(&bd),
             );
         } else if route {
@@ -264,6 +273,8 @@ fn pilot_square(client: Client) {
                 arg(&sc),
                 arg(&a),
                 arg(&y),
+                arg(&fp),
+                arg(&ff),
                 arg(&by),
                 0,
             );
@@ -284,6 +295,8 @@ fn pilot_square(client: Client) {
                 arg(&dv),
                 arg(&parts),
                 arg(&ds),
+                arg(&bp),
+                arg(&bf),
                 arg(&bd),
                 0,
             );
@@ -299,6 +312,8 @@ fn pilot_square(client: Client) {
                 arg(&map),
                 arg(&saved),
                 arg(&y),
+                arg(&fp),
+                arg(&ff),
                 arg(&by),
                 0,
             );
@@ -317,6 +332,8 @@ fn pilot_square(client: Client) {
                 arg(&dv),
                 arg(&parts),
                 arg(&ds),
+                arg(&bp),
+                arg(&bf),
                 arg(&bd),
                 0,
             );
@@ -330,6 +347,8 @@ fn pilot_square(client: Client) {
                 arg(&v),
                 arg(&shift),
                 arg(&y),
+                arg(&fp),
+                arg(&ff),
                 arg(&by),
             );
             square::attn_square_backward::launch(
@@ -345,6 +364,8 @@ fn pilot_square(client: Client) {
                 arg(&dk),
                 arg(&dv),
                 arg(&parts),
+                arg(&bp),
+                arg(&bf),
                 arg(&bd),
             );
         }
@@ -357,6 +378,8 @@ fn pilot_square(client: Client) {
             arg(&bg),
         );
         trial.check_status(false);
+        same_scans(&client, &mut trial, &[&y], &fp, &ff, BOARDS);
+        same_scans(&client, &mut trial, &[&dq, &dk, &dv], &bp, &bf, BOARDS);
 
         // The bias cancels 8/8, so A is 1/64 as in pilot_board. Same values
         // on every board; the shift gradient adds all three.
@@ -440,6 +463,8 @@ fn pilot_square(client: Client) {
     let shift = trial.upload(vec![1e38f32; SHIFTS]);
     let [map, y] = [(); 2].map(|()| trial.upload(vec![0u16; BOARDS * N]));
     let bad = trial.upload(vec![0u32; 4 * STRIPES]);
+    let peaks = trial.upload(vec![0.0f32; 2 * 4 * BOARDS]);
+    let failures = trial.upload(vec![0u32; 2 * 4 * BOARDS]);
     trial.wait();
     square::attn_square_prepare::launch(
         &client,
@@ -451,11 +476,142 @@ fn pilot_square(client: Client) {
         arg(&shift),
         arg(&map),
         arg(&y),
+        arg(&peaks),
+        arg(&failures),
         arg(&bad),
     );
     trial.wait();
     assert_eq!(trial.read::<u32>(&bad), vec![128u32; 4 * STRIPES]);
     println!("Pilot square: checked three boards in two stripes, with a map, a route and prepare");
+}
+
+// Each scan the flash kernels leave in parts, settled per board, equals
+// `ff_scan` of the BF16 values they stored: plain, then rotated, per tensor.
+fn same_scans(
+    client: &Client,
+    trial: &mut Trial,
+    stored: &[&TensorHandle],
+    peaks: &TensorHandle,
+    failures: &TensorHandle,
+    boards: usize,
+) {
+    let reduce = CubeDim::new_1d(256);
+    let peaks = trial.read::<f32>(peaks);
+    let failures = trial.read::<u32>(failures);
+    let parts = peaks.len() / (2 * stored.len());
+    for (scan, rotated) in (0..2 * stored.len()).zip([false, true].into_iter().cycle()) {
+        let slab = scan * parts..(scan + 1) * parts;
+        let p = trial.upload(peaks[slab.clone()].to_vec());
+        let f = trial.upload(failures[slab].to_vec());
+        let [want, got] = [(); 2].map(|()| {
+            (
+                trial.upload(vec![f32::NAN; boards]),
+                trial.upload(vec![7u32; boards]),
+            )
+        });
+        trial.wait();
+        ff_scan::launch(
+            client,
+            grid(boards),
+            reduce,
+            arg(stored[scan / 2]),
+            arg(&want.0),
+            arg(&want.1),
+            rotated,
+        );
+        ff_settle_parts::launch(
+            client,
+            grid(boards),
+            reduce,
+            arg(&p),
+            arg(&f),
+            arg(&got.0),
+            arg(&got.1),
+        );
+        trial.wait();
+        let [want_g, got_g] = [&want.0, &got.0].map(|g| {
+            trial
+                .read::<f32>(g)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(got_g, want_g, "scale, scan {scan}");
+        assert_eq!(
+            trial.read::<u32>(&got.1),
+            trial.read::<u32>(&want.1),
+            "failures, scan {scan}"
+        );
+    }
+}
+
+// Scans of busy outputs. Board 1 has a NaN in V's head 1, board 2 values
+// near 1e38, so its rotated groups overflow. Exact BF16 sixteenths elsewhere.
+fn flash_scans(client: Client) {
+    const D: usize = 256;
+    const N: usize = KEYS * D;
+    const BOARDS: usize = 3;
+    const STRIPES: usize = 2;
+    let values = |stream: usize| {
+        let mut values: Vec<f32> = (0..BOARDS * N)
+            .map(|i| {
+                let word = (i ^ stream.strict_mul(0x9e37)).wrapping_mul(2_654_435_761) >> 7;
+                (word % 33) as f32 / 16.0 - 1.0
+            })
+            .collect();
+        if stream == 3 {
+            values[N + 9 * D + 70] = f32::NAN;
+            values[2 * N..].iter_mut().for_each(|x| *x *= 1e38);
+        }
+        return values
+            .into_iter()
+            .map(|v| u16::try_from(v.to_bits() >> 16).unwrap())
+            .collect::<Vec<_>>();
+    };
+    let mut trial = Trial::new(client.clone());
+    let [q, k, v, dy] = [1, 2, 3, 4].map(|stream| trial.upload(values(stream)));
+    let shift = trial.upload(vec![0.0f32; 4 * OFFSETS]);
+    let [y, dq, dk, dv] = [(); 4].map(|()| trial.upload(vec![0u16; BOARDS * N]));
+    let parts = trial.upload(vec![0.0f32; STRIPES * N]);
+    let [fp, bp] = [2, 6].map(|scans| trial.upload(vec![f32::NAN; scans * 4 * BOARDS]));
+    let [ff, bf] = [2, 6].map(|scans| trial.upload(vec![7u32; scans * 4 * BOARDS]));
+    let [by, bd] = [(); 2].map(|()| trial.upload(vec![0u32; 4 * STRIPES]));
+    trial.wait();
+    let units = CubeDim::new_1d(128);
+    square::attn_square::launch(
+        &client,
+        grid(4 * STRIPES),
+        units,
+        arg(&q),
+        arg(&k),
+        arg(&v),
+        arg(&shift),
+        arg(&y),
+        arg(&fp),
+        arg(&ff),
+        arg(&by),
+    );
+    square::attn_square_backward::launch(
+        &client,
+        grid(4 * STRIPES),
+        units,
+        arg(&q),
+        arg(&k),
+        arg(&v),
+        arg(&shift),
+        arg(&dy),
+        arg(&dq),
+        arg(&dk),
+        arg(&dv),
+        arg(&parts),
+        arg(&bp),
+        arg(&bf),
+        arg(&bd),
+    );
+    trial.wait();
+    same_scans(&client, &mut trial, &[&y], &fp, &ff, BOARDS);
+    same_scans(&client, &mut trial, &[&dq, &dk, &dv], &bp, &bf, BOARDS);
+    println!("Flash scans: checked plain and rotated scans of Y, dQ, dK and dV");
 }
 
 fn pilot_cross(client: Client) {
