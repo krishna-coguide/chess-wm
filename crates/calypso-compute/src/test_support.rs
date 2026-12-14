@@ -70,3 +70,26 @@ pub(crate) fn compile(definition: KernelDefinition, expected: &[BufferIOAttr]) {
         module.entrypoint, module.shared_memory_size
     );
 }
+
+#[cfg(feature = "cuda")]
+pub(crate) fn on_cuda(run: impl FnOnce(Client) + std::panic::UnwindSafe) {
+    use cubecl::Device;
+
+    let device = Device::cuda(0).expect("CUDA device 0");
+    let raw_id = cubecl::RuntimeId::strip(device.to_id());
+    // Initialization can start a runner. Drop every client before the device-wide stop.
+    let outcome = std::panic::catch_unwind(|| {
+        let client = device.client();
+        assert_eq!(client.service_id().device, raw_id);
+        let identity = &client.properties().identity;
+        println!("{identity:?}");
+        let card = identity.physical.as_ref().expect("physical CUDA device");
+        assert!(card.pci_address.is_some(), "missing PCI address");
+        run(client);
+    });
+    cubecl::device_handle::DeviceHandle::<Device>::shutdown(raw_id);
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+    println!("CUDA stream drained; shutdown returned");
+}

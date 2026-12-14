@@ -286,6 +286,14 @@ An agent keeps the dev shell it started in, so a bare `cargo` in another
 worktree uses the wrong toolchain after a `flake.lock` change. Run a lane's
 checks through its own flake: `nix develop -c just` from the lane root.
 
+Build the [Calypso](docs/calypso/README.md) GPU system locally with
+`nix build --no-link --print-out-paths .#nixosConfigurations.calypso-gpu.config.system.build.toplevel`.
+Use `nix copy` to transfer the printed path and its closure to an instance running
+the official x86_64 NixOS 26.05 AMI (legacy BIOS). On the instance, as root,
+set `system` to the printed store path and run
+`nix-env -p /nix/var/nix/profiles/system --set "$system"`, then
+`"$system/bin/switch-to-configuration" switch`. Reboot to load the new kernel.
+
 The optional [SM120 check](docs/calypso/performance.md#what-cubecl-supplies) requires prior acceptance of the
 [NVIDIA CUDA 12.8.1 license](https://docs.nvidia.com/cuda/archive/12.8.1/eula/index.html)
 for local NVIDIA GPU targeting. Nix supplies `libdevice.10.bc` from the unfree
@@ -298,6 +306,27 @@ It verifies pinned Tracel LLVM and runs linked tests. Inspect all emitted PTX
 under `share/` at the printed path against the logs. With all inputs
 resident, repeat with `--offline --rebuild`; require identical output and no fetches.
 A cache hit alone proves nothing about local builds. Device checks need separate approval.
+
+The build installs `libexec/calypso-compute-tests` under the printed path.
+Run it with `--list`. For `scores_live_tests::centers_on_sm120` and both
+expansion names below, run `--exact NAME` separately and require one
+ignored test, not zero matches. This confirms preparation, not GPU execution.
+
+Only with separate approval, verify the reviewed build and its full Nix closure
+on one isolated full RTX PRO 6000 Blackwell Server Edition. Enable just the
+score test in two fresh processes under external deadlines. In each run,
+trace all four launches to completion on the verified card. Require exact finite
+answers for synthetic Pilot and XL scores and direct feedback. Check the drain
+and shutdown message, clean exit and device release independently. Stop on
+failure or missing evidence.
+
+Only after the score check and with approval for expansion, use the same
+executable with `--exact --ignored --no-capture --test-threads=1 NAME`.
+Run `expansion::live_tests::pilot_on_sm120` first. Require driver JIT of the
+verified `sm_120a` products, matching results, one test passed, drain and
+shutdown, clean exit and device release before `expansion::live_tests::xl_on_sm120`.
+Check XL the same way. Stop on failure or missing evidence. Neither trial
+establishes production safety or speed.
 
 ## Testing and validation
 
@@ -371,6 +400,9 @@ pre-existing debt and identify anything not checked.
   one bishop or knight against a bare king, or only bishops besides kings
   with all bishops on the same square color. Retire this limit once full
   dead-position detection is verified.
+- An isolated score test cannot establish runtime safety or successful internal
+  joins. Before production use, require separate review of dependency safety
+  and proof that the application owns, stops and joins its work.
 
 Add an entry when you find a debt the code cannot fix today, with the
 condition that retires it.

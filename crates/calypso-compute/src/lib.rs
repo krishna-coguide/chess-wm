@@ -117,3 +117,87 @@ mod tests {
         test_support::compile(score_kernel(), &[BufferIOAttr::ReadWrite]);
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "cuda")]
+mod scores_live_tests {
+    use super::{KEYS, center_scores};
+    use crate::test_support;
+    use cubecl::bytes::Bytes;
+    use cubecl::future::block_on;
+    use cubecl::prelude::*;
+    use cubecl::std::tensor::TensorHandle;
+
+    #[test]
+    #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+    fn centers_on_sm120() {
+        let magnitude = |rows: usize, r| f32::from(u16::try_from(rows.strict_add(r)).unwrap());
+        let cases = [
+            ("Pilot S", 4u16, 1.0),
+            ("XL S", 16, 1.0),
+            ("Pilot G", 4, -1.0),
+            ("XL G", 16, -1.0),
+        ]
+        .map(|(case, heads, sign)| {
+            let rows = usize::from(heads).strict_mul(KEYS);
+            let signed_zero = heads == 16 && sign < 0.0;
+            let mut input = Vec::new();
+            for r in 0..rows {
+                let mut row = [1.0; KEYS];
+                row[r % KEYS] += 64.0 * sign * magnitude(rows, r);
+                if signed_zero && r == 1 {
+                    row = [-0.0; KEYS];
+                }
+                input.extend(row);
+            }
+            (case, u32::from(heads), rows, sign, signed_zero, input)
+        });
+
+        test_support::on_cuda(|client| {
+            for (case, heads, rows, sign, signed_zero, input) in cases {
+                let n = rows.strict_mul(KEYS);
+                let bytes = n.strict_mul(4);
+                let handle = client.create(Bytes::from_elems(input));
+                let result = block_on(client.sync_buffers([&handle]))
+                    .inspect_err(|e| println!("{case} upload: {e}"))
+                    .and_then(|()| {
+                        let size = u64::try_from(bytes).unwrap();
+                        assert_eq!(handle.size_in_used(), size, "{case}");
+                        let tensor =
+                            TensorHandle::new_contiguous([n], handle.clone(), f32::cube_type());
+                        center_scores::launch(
+                            &client,
+                            CubeCount::Static(heads, 1, 1),
+                            CubeDim::new_1d(64),
+                            tensor.binding().into_buffer_arg(),
+                        );
+                        block_on(client.sync_buffers([&handle]))
+                            .inspect_err(|e| println!("{case} kernel: {e}"))
+                    })
+                    .and_then(|()| {
+                        client
+                            .read_one(handle.clone())
+                            .inspect_err(|e| println!("{case} read: {e}"))
+                    });
+                // A failed buffer claim can precede the fence. Drain even on error.
+                block_on(client.sync()).expect("drain CUDA stream");
+                let output = result.expect(case);
+                assert_eq!(output.len(), bytes, "{case}");
+                for (i, &value) in (0usize..).zip(f32::from_bytes(&output)) {
+                    let (r, k) = (i / KEYS, i % KEYS);
+                    assert!(value.is_finite(), "{case} [{r},{k}]");
+                    if signed_zero && r == 1 {
+                        // The sum can start at either sign of zero.
+                        assert_eq!(value.abs().to_bits(), 0, "{case} [{r},{k}]");
+                    } else {
+                        // Mean 1+m; sums and differences are integers below 2^24 in magnitude.
+                        let m = sign * magnitude(rows, r);
+                        let expected = if k == r % KEYS { 63.0 * m } else { -m };
+                        assert_eq!(value.to_bits(), expected.to_bits(), "{case} [{r},{k}]");
+                    }
+                }
+                println!("{case}: 1x{heads}x{KEYS}x{KEYS}, checked {n}");
+            }
+        });
+    }
+}

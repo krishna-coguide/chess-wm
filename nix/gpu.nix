@@ -1,0 +1,15 @@
+{ modulesPath, pkgs, ... }:
+{
+  imports = [ (modulesPath + "/virtualisation/amazon-image.nix") ];
+  nixpkgs.hostPlatform = "x86_64-linux";
+  system.stateVersion = "26.05";
+
+  nixpkgs.config.allowUnfreePackages = [ "nvidia-x11" ];
+  services.xserver.videoDrivers = [ "nvidia" ];
+  hardware.nvidia = {
+    open = true;
+    nvidiaSettings = false;
+    videoAcceleration = false;
+  };
+  environment.systemPackages = [ pkgs.awscli2 ];
+}
