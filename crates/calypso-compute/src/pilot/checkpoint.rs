@@ -1,7 +1,8 @@
 use super::model::{Size, layout};
 use super::{BATCH_GAMES, SAMPLE_GAMES, SEED};
 use std::fs::File;
-use std::io::{self, BufRead, BufWriter, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::path::Path;
 
 pub(crate) const FILE: &str = "checkpoint";
 const VERSION: u32 = 1;
@@ -159,18 +160,18 @@ impl Progress {
     }
 }
 
+// Returns the pass and update limits and the optimizer step. The list
+// length is bounded by `room` before allocation.
 pub(super) fn read_header(
     input: &mut impl BufRead,
-    pass: u32,
-    update: u32,
-    text: &str,
-) -> io::Result<(Progress, u32, f64)> {
+    room: usize,
+) -> io::Result<(Progress, [u32; 3], f64)> {
     let mut header = [[0; 4]; 6];
     for word in &mut header {
         input.read_exact(word)?;
     }
     let [version, size, seed, roots, limit, step] = header.map(u32::from_le_bytes);
-    if [version, size, seed, roots, limit] != [2, xl_size(), SEED, pass, update] {
+    if [version, size, seed] != [2, xl_size(), SEED] {
         return Err(ErrorKind::InvalidData.into());
     }
     let mut word = || -> io::Result<u64> {
@@ -194,13 +195,27 @@ pub(super) fn read_header(
         list: String::new(),
     };
     let len = usize::try_from(word()?).map_err(io::Error::other)?;
-    if len > text.len() || !rate.is_finite() || rate <= 0.0 {
+    if len > room || !rate.is_finite() || rate <= 0.0 {
         return Err(ErrorKind::InvalidData.into());
     }
     let mut list = vec![0; len];
     input.read_exact(&mut list)?;
     progress.list = String::from_utf8(list).map_err(|_| ErrorKind::InvalidData)?;
-    return Ok((progress, step, rate));
+    return Ok((progress, [roots, limit, step], rate));
+}
+
+/// FP32 masters of a version 2 XL state, after checking its header and the
+/// whole finite payload through EOF. The list can't exceed what the payload
+/// leaves of the file.
+pub(super) fn read_masters(path: &Path) -> io::Result<Vec<f32>> {
+    let file = File::open(path)?;
+    let bytes = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+    let room = bytes.saturating_sub(values(Size::Xl).strict_mul(size_of::<f32>()));
+    let mut input = BufReader::new(file);
+    read_header(&mut input, room)?;
+    let mut masters = read_payload(&mut input, Size::Xl)?;
+    masters.truncate(layout(Size::Xl).values);
+    return Ok(masters);
 }
 
 #[cfg(test)]
@@ -226,18 +241,21 @@ mod tests {
         let mut bytes = Vec::new();
         saved.write_header(&mut bytes, 1024, 8192, 0.5, 2).unwrap();
         let n = bytes.len();
-        for (version, roots, moves, len, ok) in [
-            (2, 1024, 8192, n, true),
-            (2, 1024, 8192, n.strict_sub(1), false),
-            (1, 1024, 8192, n, false),
-            (2, 1023, 8192, n, false),
-            (2, 1024, 8193, n, false),
+        let room = saved.list.len();
+        for (version, len, room, ok) in [
+            (2, n, room, true),
+            (2, n.strict_sub(1), room, false),
+            (2, n, room.strict_sub(1), false),
+            (1, n, room, false),
         ] {
             bytes[0] = version;
-            let loaded = read_header(&mut &bytes[..len], roots, moves, &saved.list);
-            assert_eq!(loaded.is_ok(), ok, "{version} {roots} {moves} {len}");
-            if let Ok((p, step, multiplier)) = loaded {
-                assert_eq!((step, multiplier.to_bits()), (2, 0.5f64.to_bits()));
+            let loaded = read_header(&mut &bytes[..len], room);
+            assert_eq!(loaded.is_ok(), ok, "{version} {len} {room}");
+            if let Ok((p, [roots, moves, step], multiplier)) = loaded {
+                assert_eq!(
+                    (roots, moves, step, multiplier.to_bits()),
+                    (1024, 8192, 2, 0.5f64.to_bits())
+                );
                 let mut again = Vec::new();
                 p.write_header(&mut again, roots, moves, multiplier, step)
                     .unwrap();

@@ -253,8 +253,10 @@ pub fn read_write_run(
         let dir = saves.join(format!("{id:010}"));
         previous = fs::read_to_string(dir.join("heldout.csv"))?;
         let mut input = BufReader::new(File::open(dir.join("state"))?);
-        let (p, step, rate) = checkpoint::read_header(&mut input, pass, update, &text)?;
-        if u64::from(step).checked_add(p.skips) != Some(u64::from(id)) {
+        let (p, [roots, moves, step], rate) = checkpoint::read_header(&mut input, text.len())?;
+        if [roots, moves] != [pass, update]
+            || u64::from(step).checked_add(p.skips) != Some(u64::from(id))
+        {
             return Err(BAD.into());
         }
         let payload = checkpoint::read_payload(&mut input, Size::Xl)?;

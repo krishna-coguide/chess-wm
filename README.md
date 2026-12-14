@@ -335,6 +335,44 @@ an explicit `end` too early is an error. If interrupted, start again from a
 clean copy of the original save, not a partially decayed save. The main run
 never reads the copy.
 
+**Elo check (lead only).** Measure each finished decay copy's last
+`state` against Stockfish on the GPU system, from a fresh directory:
+
+```text
+match <state> <elo> <pairs> [<book> [<concurrency>]]
+```
+
+Each pair plays one opening with both colors; without a book both games
+start from the initial position. An empty `<state>` plays seed-zero
+weights, for smoke tests only. Stockfish uses one thread, 16 MB hash,
+`UCI_LimitStrength` and `UCI_Elo` at 120 s plus 1 s per move, the time
+control its `UCI_Elo` is calibrated at (anchored to CCRL 40/4, see the
+[Stockfish UCI wiki](https://official-stockfish.github.io/docs/stockfish-wiki/UCI-Protocol-and-Stockfish-Commands.html)).
+Calypso gets a day plus a minute per move and never needs it. Concurrency
+defaults to 6 games. The result lines (wins, draws, losses, points and Elo
+difference with a 95% interval) go to stdout and the games to
+`match.pgn`.
+
+Ladder: 20 pairs at `UCI_Elo` 1500, 2000 and 2500 with the ladder book.
+When the 2500 score is at least 40%, play 200 pairs at 2500 with the
+confirmation book. Stop the main run when those 400 games score at least
+50%; report the Elo difference and its interval.
+
+Stage the two disjoint books once from the pinned fishtest book and check
+both hashes:
+
+```bash
+curl -fLO https://github.com/official-stockfish/books/raw/37751b08db745aa02babfa74056dd1168b9da803/8moves_v3.pgn.zip
+echo '7e1e9dd118b4bb97d8a8b5b8a790c86e21f8509d59a27d2883767d94477be02e  8moves_v3.pgn.zip' | sha256sum -c
+unzip -p 8moves_v3.pgn.zip | tr -d '\r' > book.pgn
+awk -v RS= -v ORS='\n\n' 'NR % 100 == 1 && NR <= 2000' book.pgn > ladder.pgn
+awk -v RS= -v ORS='\n\n' 'NR % 100 == 51 && NR <= 20000' book.pgn > confirm.pgn
+sha256sum -c <<'EOF'
+fbc777dd2ac6440835c0e5a4443192bb611c5af3b32092ea5cee06db57bbdbb7  ladder.pgn
+2564577e950ea615ef536576a2c1027a72932e03e1402d0b8e449b90899d5cef  confirm.pgn
+EOF
+```
+
 **Before a restore, rollback or production start after drills or probes,**
 stop training, both timers and both copy jobs before switching `run`,
 `run.list` or `env`. Keep prior run history intact. Resolve any `.bad`

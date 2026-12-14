@@ -15,7 +15,12 @@ const WAIT: Duration = Duration::from_mins(1);
 
 fn run(args: &[OsString]) -> io::Result<()> {
     let bad = ErrorKind::InvalidInput;
+    let uci = args.first().is_some_and(|cmd| cmd == "uci");
+    let seeded = OsString::new();
     let (sample, reserved, prior, xl) = match args {
+        [_, state @ ..] if uci && state.len() <= 1 => {
+            (state.first().unwrap_or(&seeded), None, None, None)
+        }
         [cmd, path] if cmd == "score" => (path, None, None, None),
         [cmd, path, reserved] if cmd == "start" => (path, Some(reserved), None, None),
         [cmd, path, reserved, prior] if cmd == "resume" => {
@@ -82,6 +87,14 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 }
                 Ok(())
             };
+            if uci {
+                // Only UCI reaches stdout; an empty path plays seed-zero weights.
+                let state = (!sample.as_os_str().is_empty()).then_some(sample);
+                let mut input = io::stdin().lock();
+                let mut output = io::stdout().lock();
+                calypso_compute::read_write_uci(&client, state, &mut input, &mut output, memory)?;
+                return Ok(String::new());
+            }
             if let Some((rate, roots, moves, stop)) = xl {
                 return calypso_compute::read_write_run(
                     &client,
@@ -121,6 +134,9 @@ fn run(args: &[OsString]) -> io::Result<()> {
     DeviceHandle::<Device>::shutdown(raw);
     let report = result.unwrap_or_else(|payload| resume_unwind(payload))?;
     eprintln!("CUDA stream drained; shutdown returned");
+    if uci {
+        return Ok(());
+    }
     return writeln!(io::stdout().lock(), "{report}");
 }
 
