@@ -2,6 +2,7 @@ use cubecl::prelude::*;
 
 mod attention;
 mod expansion;
+mod position;
 mod rows;
 
 #[cfg(test)]
