@@ -5,6 +5,7 @@
   fetchurl,
   cuda_nvcc,
   autoPatchelfHook,
+  makeWrapper,
   stdenv,
   lib,
 }:
@@ -35,7 +36,10 @@ rustPlatform.buildRustPackage {
   buildFeatures = [ "cuda" ];
   cargoTestFlags = cargoBuildFlags;
   checkFlags = [ "--show-output" ];
-  nativeBuildInputs = [ autoPatchelfHook ];
+  nativeBuildInputs = [
+    autoPatchelfHook
+    makeWrapper
+  ];
   buildInputs = [ stdenv.cc.cc.lib ];
   env = {
     CUDARC_CUDA_VERSION = "12080";
@@ -87,6 +91,7 @@ rustPlatform.buildRustPackage {
     done
     install -Dm755 "$testbin" "$out/libexec/calypso-compute-tests"
     test -s "$out/libexec/calypso-compute-tests"
+    wrapProgram "$out/libexec/calypso-compute-tests" --set CUDA_PATH ${cuda_nvcc}
     runHook postInstall
   '';
 }

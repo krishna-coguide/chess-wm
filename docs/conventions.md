@@ -230,6 +230,7 @@ re-points its row.
 | Feature build and ELF checks | `nix/calypso.nix::{buildFeatures,preCheck,postCheck}`. Pinned nixpkgs `pkgs/build-support/rust/`: `build-rust-package/default.nix::extendDrvArgs`, `hooks/{cargo-build-hook.sh::cargoBuildHook,cargo-check-hook.sh::cargoCheckHook}` (flags), `hooks/cargo-install-hook.sh::cargoInstallPostBuildHook` (find executable). Path logging and `patchelf` queries: `pkgs/build-support/setup-hooks/audit-tmpdir.sh::auditTmpdir`, `patchelf(1)` 0.15.2 print options. |
 | Kernel artifacts | `nix/calypso.nix::{checkFlags,installPhase}`. Pinned nixpkgs `pkgs/build-support/rust/hooks/{cargo-check-hook.sh::cargoCheckHook,cargo-install-hook.sh::cargoInstallHook}` (test flags and file loop), Rust 1.100 libtest `--show-output`, `nix/tools-update.nix::update` (basename expansion). |
 | Retain the linked test executable | `nix/calypso.nix::{postCheck,installPhase}` (export as in `preCheck`, install and check as for `center_scores.ptx`). |
+| CUDA math at test runtime | `nix/calypso.nix::{nativeBuildInputs,installPhase}`. Pinned nixpkgs `pkgs/by-name/je/jedit/package.nix::{nativeBuildInputs,installPhase}` (`makeWrapper` and `wrapProgram --set` with a package path only). |
 
 ## 1. Layer map
 
