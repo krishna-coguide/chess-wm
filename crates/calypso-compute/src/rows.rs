@@ -452,6 +452,7 @@ fn norm_gain(
 const DEPTH: usize = 4;
 
 // A fixed count, so every run sums dgain in the same order.
+#[cfg(feature = "cuda")]
 pub(crate) const GAIN_LANES: usize = 512;
 
 // Lane l sums rows l, l + UNITS, ... of one channel, in row order. Adjacent
