@@ -1,7 +1,6 @@
-use crate::attention::{board_scores, softmax};
+use crate::KEYS;
 use crate::expansion::{count, invalid, narrow, widen};
 use crate::rows::cube_sum;
-use crate::{KEYS, center};
 use cubecl::prelude::*;
 
 pub(crate) const WIDTH: usize = 4 * KEYS;
@@ -11,81 +10,6 @@ pub(crate) const WIDTH: usize = 4 * KEYS;
 #[cube]
 fn full(i: usize, width: usize, bank: usize) -> usize {
     return i / WIDTH * width + bank * WIDTH + i % WIDTH;
-}
-
-// Keep S for attention. Only the copy for the write is centered, before any bias.
-#[cube]
-fn fresh(scores: &mut [f32], sc: &mut [f32], target: usize) {
-    let row = &mut sc[target..target + KEYS];
-    // Slice copy leaves an unlowered pointer operation on the LLVM path.
-    let mut key = 0usize;
-    while key < KEYS {
-        row[key] = scores[key];
-        key += 1;
-    }
-    center(row);
-}
-
-// A cube of KEYS units owns KEYS consecutive score rows. They pass through
-// shared memory, so every global load and store is coalesced. A row stride
-// of KEYS + 1 words keeps the units' row walks free of bank conflicts.
-const STRIDE: usize = KEYS + 1;
-
-#[cube]
-fn load_rows(raw: &mut [f32], tile: &mut [f32]) {
-    let first = CUBE_POS * KEYS * KEYS;
-    for row in 0..KEYS {
-        let i = first + row * KEYS + ABSOLUTE_POS % KEYS;
-        if i < raw.len() {
-            tile[row * STRIDE + ABSOLUTE_POS % KEYS] = raw[i];
-        }
-    }
-    sync_cube();
-}
-
-#[cube]
-fn store_rows(tile: &[f32], raw: &mut [f32]) {
-    sync_cube();
-    let first = CUBE_POS * KEYS * KEYS;
-    for row in 0..KEYS {
-        let i = first + row * KEYS + ABSOLUTE_POS % KEYS;
-        if i < raw.len() {
-            raw[i] = tile[row * STRIDE + ABSOLUTE_POS % KEYS];
-        }
-    }
-}
-
-#[cube(launch, no_contraction)]
-pub(crate) fn prepare(
-    shift: &[f32],
-    raw: &mut [f32],
-    t: &mut [f32],
-    e: &mut [u16],
-    bad: &mut [u32],
-) {
-    let u = ABSOLUTE_POS;
-    let mut tile = Shared::<[f32]>::new_slice(KEYS * STRIDE);
-    load_rows(raw, tile.as_mut_slice());
-    if u < bad.len() {
-        let start = u * KEYS;
-        let local = u % KEYS * STRIDE;
-        let row = &mut tile.as_mut_slice()[local..local + KEYS];
-        board_scores(row, shift, u);
-        fresh(row, t, start);
-        let (status, _, _) = softmax(row);
-        let mut failed = status != 0;
-        for key in 0..KEYS {
-            let i = start + key;
-            let x = t[i];
-            let value = x.tanh();
-            // Infinity would saturate to an apparently valid map.
-            failed = failed || invalid(x) || invalid(value);
-            t[i] = value;
-            e[i] = narrow(value);
-        }
-        bad[u] = select(failed, 1u32, 0u32);
-    }
-    store_rows(tile.as_slice(), raw);
 }
 
 #[cube]
@@ -264,42 +188,15 @@ pub(crate) fn map_backward(
     }
 }
 
-#[cube(launch, no_contraction)]
-pub(crate) fn prepare_backward(t: &[f32], h: &mut [f32], b: &mut [f32], bad: &mut [u32]) {
-    let u = ABSOLUTE_POS;
-    if u < bad.len() {
-        let start = u * KEYS;
-        let end = start + KEYS;
-        for i in start..end {
-            h[i] = through_tanh(h[i], t[i]);
-        }
-        center(&mut h[start..end]);
-        let mut failed = false;
-        for i in start..end {
-            b[i] += h[i];
-            failed = failed || invalid(b[i]);
-        }
-        bad[u] = select(failed, 1u32, 0u32);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::center;
 
     #[test]
     fn lowers_maps_to_sm120() {
         use crate::test_support::{BUFFER, compile, setup};
         use BufferIOAttr::{ReadOnly, ReadWrite, WriteOnly};
-
-        let (settings, device, target) = setup(64);
-        let kernel = prepare::Prepare::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-        );
-        compile(
-            define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadWrite, ReadWrite, WriteOnly, WriteOnly],
-        );
 
         for (width, bank) in [(256, 0), (1024, 0), (1024, 1), (1024, 2), (1024, 3)] {
             println!("maps width={width} bank={bank}");
@@ -354,33 +251,6 @@ mod tests {
             define_kernel(&kernel).unwrap(),
             &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
         );
-
-        let (settings, device, target) = setup(64);
-        let kernel = prepare_backward::PrepareBackward::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
-        );
-        compile(
-            define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadWrite, ReadWrite, WriteOnly],
-        );
-    }
-
-    #[test]
-    fn centers_only_the_write_copy() {
-        let mut raw = [8.0; 2 * KEYS];
-        raw[127] = 24.0;
-        let mut sc = [0.0; 2 * KEYS];
-        board_scores(&mut raw[KEYS..], &[1.0; 225], 1);
-        fresh(&mut raw[KEYS..], &mut sc, KEYS);
-        // The second row has 63 twos and one four. Its mean is exactly 65/32.
-        for (i, score, centered) in [
-            (63, 8.0f32, 0.0f32),
-            (64, 2.0, -1.0 / 32.0),
-            (127, 4.0, 63.0 / 32.0),
-        ] {
-            assert_eq!(raw[i].to_bits(), score.to_bits(), "{i}");
-            assert_eq!(sc[i].to_bits(), centered.to_bits(), "{i}");
-        }
     }
 
     #[test]
