@@ -14,5 +14,7 @@ strength or training speed.
   reconsider a move and learn from a mistake?
 - [Performance](performance.md): How much work would training take on one
   graphics card? When could a faster calculation change the answer?
+- [Kernel methods](kernel-methods.md): Where does the card wait? Which
+  change would save time without changing the player?
 
 [Back to chess-wm](../../README.md)
