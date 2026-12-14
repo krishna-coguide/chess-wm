@@ -35,7 +35,7 @@ fn feedforward_on_sm120() {
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn tiles_on_sm120() {
     test_support::on_cuda(|client| {
-        assert!(client.properties().hardware.max_shared_memory_size >= 98_328);
+        assert!(client.properties().hardware.max_shared_memory_size >= TILED_SHARED);
         let words = |count: usize, stream: u64| -> Vec<u32> {
             (0..count)
                 .map(|index| {

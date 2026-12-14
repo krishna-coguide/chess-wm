@@ -15,6 +15,7 @@ const WORD: u64 = 0xffff_ffff;
 // adjacent columns on each of rows h and h+8 in each group pair.
 // (depth, n, rows) is (I, O, 0) for Y, (O, I, 0) for dX and (64, I, O)
 // for dW. Only dW contracts a board and stores one O by I matrix per split.
+// Y and dX reach it only where ff_tiled's shapes do not apply.
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_product(
     left: &[u32],
@@ -147,6 +148,10 @@ pub(crate) fn ff_product(
         bad[plane] = total;
     }
 }
+
+// Three K128 code slots of 384 rows, two K512 scale slots and three barriers.
+#[cfg(feature = "cuda")]
+pub(crate) const TILED_SHARED: usize = 3 * 384 * 64 + 2 * 384 * 32 + 3 * 8;
 
 // 256x128 output tiles over K128 stages in three slots. A row's 64 code
 // bytes of a stage arrive as one request; scale words travel in K512 chunks

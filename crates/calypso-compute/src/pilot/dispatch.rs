@@ -1,8 +1,8 @@
 use super::BATCH_ROOTS;
 use super::model::Size;
 use crate::expansion::{
-    REDUCE, SPLITS, UNITS, ff_factors, ff_gradients, ff_inputs, ff_merge, ff_product, ff_scan,
-    ff_tiled, ff_totals, ff_weights,
+    REDUCE, SPLITS, TILED_SHARED, UNITS, ff_factors, ff_gradients, ff_inputs, ff_merge, ff_product,
+    ff_scan, ff_tiled, ff_totals, ff_weights,
 };
 use crate::rows::{
     ff_add, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
@@ -622,7 +622,7 @@ impl Dispatch {
             && depth.is_multiple_of(512)
             && n.is_multiple_of(128)
             && boards.is_multiple_of(4)
-            && shared >= 98_328
+            && shared >= TILED_SHARED
         {
             ff_tiled::launch(
                 &self.client,
