@@ -244,6 +244,8 @@ re-points its row.
 | Kernel artifacts | `nix/calypso.nix::{checkFlags,installPhase}`. Pinned nixpkgs `pkgs/build-support/rust/hooks/{cargo-check-hook.sh::cargoCheckHook,cargo-install-hook.sh::cargoInstallHook}` (test flags and file loop), Rust 1.100 libtest `--show-output`, `nix/tools-update.nix::update` (basename expansion and `mv` only). |
 | Retain the linked test executable | `nix/calypso.nix::{postCheck,installPhase}` (export as in `preCheck`, install and check as for `center_scores.ptx`). |
 | CUDA math at test runtime | `nix/calypso.nix::{nativeBuildInputs,installPhase}`. Pinned nixpkgs `pkgs/by-name/je/jedit/package.nix::{nativeBuildInputs,installPhase}` (`makeWrapper` and `wrapProgram --set` with a package path only). |
+| Host services and timers | `nix/xl.nix::{script,systemd.services,systemd.timers}`. `nix/tools-update.nix::update` (`writeShellApplication`); pinned nixpkgs `nixos/modules/services/backup/restic.nix::config.systemd.{services,timers}` (unit, oneshot, environment file and timer). |
+| Host state directories | `nix/xl.nix::systemd.tmpfiles.rules`. Pinned nixpkgs `nixos/modules/services/backup/btrbk.nix::config.systemd.tmpfiles.rules` (directory rules). |
 
 ## 1. Layer map
 
