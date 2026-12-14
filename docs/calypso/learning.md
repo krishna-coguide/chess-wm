@@ -86,16 +86,12 @@ missing moves. Reject inconsistent records. Resignation or adjudication can
 end a game before mate; a recording cut short supplies no draw label. Imposed
 opening moves are not evidence of voluntary expert choice.
 
-- **Human records.** [Lichess open database](https://database.lichess.org/)
-  (header, Chess games, Known issues) offers monthly standard rated exports
-  under Creative Commons CC0, including commercial reuse, and flags erroneous
-  results on 12 March 2021. That dedication concerns the exports, not everything
-  on the site. [CC0 1.0, Other Information](https://creativecommons.org/publicdomain/zero/1.0/)
-  leaves third-party privacy and publicity rights intact. Removing names does
-  not guarantee anonymity: [McIlroy-Young et al., v1, §4.3, Table 2](https://arxiv.org/html/2208.01366v1)
-  matched players using 100 query and 100 reference games each, not one game.
-  Keep records private. Without separately authorized identity checks,
-  overlap between training and test players remains unknown.
+- **Engine records.** [Stockfish fishtest](https://huggingface.co/datasets/official-stockfish/fishtest_pgns)
+  publishes long time control engine games (dataset card: LGPL-3.0).
+  Start at the supplied book position, with no invented history. Some games
+  end by adjudication on a live board. Use only the moves, not the results
+  or engine scores. They show how these engines continued, not how a human
+  would play or how the engines would choose the book opening.
 - **Engine analysis.** Running unmodified Stockfish differs from distributing
   its binaries, which brings license and corresponding source obligations.
   The license covers output only if its content itself constitutes a covered
