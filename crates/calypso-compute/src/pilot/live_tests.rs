@@ -150,8 +150,8 @@ fn check_bank(d: &mut Dispatch) {
     let (y, saved) = d.board_map(&shift, &qk, &qk, &v, &next.e, 2).unwrap();
     let h = d.upload(h).unwrap();
     let b = d.zeros(n / 4).unwrap();
-    let transport = next.transport.as_ref().unwrap();
-    let [x, gc, df] = d.route_feedback(&b, &next.t, &h, transport).unwrap();
+    let (t, transport) = next.route.as_ref().unwrap();
+    let [x, gc, df] = d.route_feedback(&b, t, &h, transport).unwrap();
     // The route's softmax reverse with zero dY V, as its fused kernel does.
     d.backward(&compact, &a, &x, n / 4 / KEYS).unwrap();
     d.map_backward(&df, &h, &x, 2).unwrap();
@@ -247,17 +247,13 @@ fn check_maps(d: &mut Dispatch) {
         assert_eq!(actual.to_bits(), (units / scale).to_bits(), "{units}");
     }
     assert_eq!(de[probe].to_bits(), 1.0f32.to_bits());
-    let prep = d.zeros(n).unwrap();
-    d.prepare_backward(&t, &h, &prep).unwrap();
-    d.read_totals().unwrap();
-    // Both paths use tanh(.5) without carry rounding. Allow a few FP32
-    // operations for the derivative and centering in the uniform head.
-    for value in [ds[probe], d.read_values(&prep).unwrap()[probe]] {
-        assert!(
-            (value - (63.0 / 64.0) * 0.786_447_7).abs() <= 2e-6,
-            "{value}"
-        );
-    }
+    // tanh(.5) without carry rounding. Allow a few FP32 operations for the
+    // derivative and centering in the uniform head.
+    let value = ds[probe];
+    assert!(
+        (value - (63.0 / 64.0) * 0.786_447_7).abs() <= 2e-6,
+        "{value}"
+    );
 }
 
 fn check_update(d: &mut Dispatch) {

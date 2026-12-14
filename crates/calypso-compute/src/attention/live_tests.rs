@@ -168,7 +168,10 @@ fn pilot_board(client: Client) {
 // and 2 in one cube per head and leave board 1 alone in the other. A map's
 // -2 at a1-h8 takes over the shift's -1 there; Pilot has one bank. A route
 // also adds X = 1 at a1-h8 before the softmax reverse, doubling dS, and
-// GC = 2/4096 at a1-f1 after it, cancelling dS there.
+// GC = 2/4096 at a1-f1 after it, cancelling dS there. The prepare block's
+// H = 1/64 at a1-h8 centers to the same dS, doubling it; its map is zero in
+// head 0 and BF16 tanh of the centered scores on the a1 row of head 1,
+// whose shift 32/63 at a1-h8 centers to 1/2 and -1/126 elsewhere.
 fn pilot_square(client: Client) {
     const D: usize = 256;
     const N: usize = KEYS * D;
@@ -194,7 +197,12 @@ fn pilot_square(client: Client) {
         }
         return values;
     };
-    for (mapped, route) in [(false, false), (true, false), (true, true)] {
+    for (mapped, route, prepare) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
         let mut trial = Trial::new(client.clone());
         let units = CubeDim::new_1d(128);
         let cubes = grid(4 * STRIPES);
@@ -206,9 +214,13 @@ fn pilot_square(client: Client) {
         let [q, k, v, dy, map] = [q, k, v, dy, map].map(|values| trial.upload(values));
         let x = trial.upload(wide(&[(63, 1.0)]));
         let gc = trial.upload(wide(&[(5, 2.0 / 4096.0)]));
+        let h = trial.upload(wide(&[(63, 1.0 / 64.0)]));
         let mut shift = vec![0.0f32; SHIFTS];
         if !mapped {
             shift[224] = -1.0;
+        }
+        if prepare {
+            shift[OFFSETS + 224] = 32.0 / 63.0;
         }
         let shift = trial.upload(shift);
         let [y, dq, dk, dv, saved] = [(); 5].map(|()| trial.upload(vec![0x7fc0u16; BOARDS * N]));
@@ -218,7 +230,36 @@ fn pilot_square(client: Client) {
         let [by, bd] = [(); 2].map(|()| trial.status(4 * STRIPES, 1, 1));
         let bg = trial.status(SHIFTS, 1, 1);
         trial.wait();
-        if route {
+        if prepare {
+            square::attn_square_prepare::launch(
+                &client,
+                cubes.clone(),
+                units,
+                arg(&q),
+                arg(&k),
+                arg(&v),
+                arg(&shift),
+                arg(&saved),
+                arg(&y),
+                arg(&by),
+            );
+            square::attn_square_prepare_backward::launch(
+                &client,
+                cubes,
+                units,
+                arg(&q),
+                arg(&k),
+                arg(&v),
+                arg(&shift),
+                arg(&h),
+                arg(&dy),
+                arg(&dq),
+                arg(&dk),
+                arg(&dv),
+                arg(&parts),
+                arg(&bd),
+            );
+        } else if route {
             square::attn_square_route::launch(
                 &client,
                 cubes.clone(),
@@ -328,7 +369,7 @@ fn pilot_square(client: Client) {
 
         // The bias cancels 8/8, so A is 1/64 as in pilot_board. Same values
         // on every board; the shift gradient adds all three.
-        let scale = if route { 2.0 } else { 1.0 };
+        let scale = if route || prepare { 2.0 } else { 1.0 };
         let corner = scale * 63.0 / 4096.0;
         let other = -scale / 4096.0;
         let read = |tensor| {
@@ -383,6 +424,13 @@ fn pilot_square(client: Client) {
                 _ => 0.0,
             });
         }
+        if prepare {
+            exact("map", &read(&saved), |i| match i % N {
+                127 => 237.0 / 512.0,
+                64..127 => -65.0 / 8192.0,
+                _ => 0.0,
+            });
+        }
         if route {
             // Fresh a1 scores are 1 at h8 and 0 elsewhere: mean 1/64.
             exact("SC", &trial.read(&sc), |i| match i % N {
@@ -393,7 +441,7 @@ fn pilot_square(client: Client) {
             exact("A", &trial.read(&a), |_| 1.0 / 64.0);
         }
     }
-    println!("Pilot square: checked three boards in two stripes, with a map and a route");
+    println!("Pilot square: checked three boards in two stripes, with a map, a route and prepare");
 }
 
 fn pilot_cross(client: Client) {

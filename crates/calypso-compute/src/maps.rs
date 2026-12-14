@@ -1,4 +1,3 @@
-use crate::attention::{board_scores, softmax};
 use crate::expansion::{count, invalid, narrow, widen};
 use crate::rows::cube_sum;
 use crate::{KEYS, center};
@@ -53,39 +52,6 @@ fn store_rows(tile: &[f32], raw: &mut [f32]) {
             raw[i] = tile[row * STRIDE + ABSOLUTE_POS % KEYS];
         }
     }
-}
-
-#[cube(launch, no_contraction)]
-pub(crate) fn prepare(
-    shift: &[f32],
-    raw: &mut [f32],
-    t: &mut [f32],
-    e: &mut [u16],
-    bad: &mut [u32],
-) {
-    let u = ABSOLUTE_POS;
-    let mut tile = Shared::<[f32]>::new_slice(KEYS * STRIDE);
-    load_rows(raw, tile.as_mut_slice());
-    if u < bad.len() {
-        let start = u * KEYS;
-        let local = u % KEYS * STRIDE;
-        let row = &mut tile.as_mut_slice()[local..local + KEYS];
-        board_scores(row, shift, u);
-        fresh(row, t, start);
-        let (status, _, _) = softmax(row);
-        let mut failed = status != 0;
-        for key in 0..KEYS {
-            let i = start + key;
-            let x = t[i];
-            let value = x.tanh();
-            // Infinity would saturate to an apparently valid map.
-            failed = failed || invalid(x) || invalid(value);
-            t[i] = value;
-            e[i] = narrow(value);
-        }
-        bad[u] = select(failed, 1u32, 0u32);
-    }
-    store_rows(tile.as_slice(), raw);
 }
 
 #[cube]
@@ -264,42 +230,15 @@ pub(crate) fn map_backward(
     }
 }
 
-#[cube(launch, no_contraction)]
-pub(crate) fn prepare_backward(t: &[f32], h: &mut [f32], b: &mut [f32], bad: &mut [u32]) {
-    let u = ABSOLUTE_POS;
-    if u < bad.len() {
-        let start = u * KEYS;
-        let end = start + KEYS;
-        for i in start..end {
-            h[i] = through_tanh(h[i], t[i]);
-        }
-        center(&mut h[start..end]);
-        let mut failed = false;
-        for i in start..end {
-            b[i] += h[i];
-            failed = failed || invalid(b[i]);
-        }
-        bad[u] = select(failed, 1u32, 0u32);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attention::board_scores;
 
     #[test]
     fn lowers_maps_to_sm120() {
         use crate::test_support::{BUFFER, compile, setup};
         use BufferIOAttr::{ReadOnly, ReadWrite, WriteOnly};
-
-        let (settings, device, target) = setup(64);
-        let kernel = prepare::Prepare::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-        );
-        compile(
-            define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadWrite, ReadWrite, WriteOnly, WriteOnly],
-        );
 
         for (width, bank) in [(256, 0), (1024, 0), (1024, 1), (1024, 2), (1024, 3)] {
             println!("maps width={width} bank={bank}");
@@ -353,15 +292,6 @@ mod tests {
         compile(
             define_kernel(&kernel).unwrap(),
             &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
-        );
-
-        let (settings, device, target) = setup(64);
-        let kernel = prepare_backward::PrepareBackward::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
-        );
-        compile(
-            define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadWrite, ReadWrite, WriteOnly],
         );
     }
 
