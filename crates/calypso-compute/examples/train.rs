@@ -1,3 +1,4 @@
+use calypso_compute::RunLimit;
 use cubecl::device_handle::DeviceHandle;
 use cubecl::future::block_on;
 use cubecl::{Device, MemoryScope};
@@ -23,17 +24,21 @@ fn run(args: &[OsString]) -> io::Result<()> {
         [cmd, action, path, data, rate, pass, update, rest @ ..]
             if cmd == "xl" && action == "run" && rest.len() <= 1 =>
         {
-            let number = |x: &OsString| x.to_str().and_then(|s| s.parse::<u32>().ok()).ok_or(bad);
-            let rate = rate
-                .to_str()
-                .and_then(|s| s.parse::<f64>().ok())
-                .ok_or(bad)?;
-            let roots = number(pass)?;
-            let moves = number(update)?;
-            let stop = rest.first().map(number).transpose()?;
+            let number = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).ok_or(bad);
+            let rate = rate.to_str().ok_or(bad)?.parse::<f64>().map_err(|_| bad)?;
+            let roots = number(pass.to_str().ok_or(bad)?)?;
+            let moves = number(update.to_str().ok_or(bad)?)?;
+            let stop = if let Some(arg) = rest.first() {
+                let text = arg.to_str().ok_or(bad)?;
+                match text.strip_prefix("decay=") {
+                    Some(d) => RunLimit::Decay(number(d)?),
+                    None => RunLimit::Stop(number(text)?),
+                }
+            } else {
+                RunLimit::Open
+            };
             if !PASS.contains(&roots)
                 || roots > moves
-                || stop == Some(0)
                 || !rate.is_finite()
                 || rate <= 0.0
                 || path.is_empty()
@@ -87,13 +92,10 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     moves,
                     stop,
                     || {
-                        u64::try_from(
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis(),
-                        )
-                        .expect("Unix milliseconds fit")
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default();
+                        u64::try_from(now.as_millis()).expect("Unix milliseconds fit")
                     },
                     || std::thread::sleep(WAIT),
                     memory,

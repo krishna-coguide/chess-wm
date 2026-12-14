@@ -16,7 +16,7 @@ use dispatch::{Dispatch, Projection, arg, grid, input, threads};
 use game::MOVE_COUNT;
 use game_records::{Record, read_game};
 use model::{Block, Layout, Model, Size, layout};
-pub use run::read_write_run;
+pub use run::{RunLimit, read_write_run};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;
@@ -917,12 +917,8 @@ impl Dispatch {
             count = count.strict_add(u32::try_from(values.len()).expect("a batch fits in u32"));
             total += values.into_iter().map(f64::from).sum::<f64>();
         }
-        return Ok((
-            games.strict_sub(remaining),
-            count,
-            total,
-            total / f64::from(count),
-        ));
+        let scored = games.strict_sub(remaining);
+        return Ok((scored, count, total, total / f64::from(count)));
     }
 
     // One exit per attempt. Each pass uses the full update divisor before

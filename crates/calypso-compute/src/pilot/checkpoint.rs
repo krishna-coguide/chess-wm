@@ -125,7 +125,6 @@ pub(super) struct Progress {
     pub skipped_moves: u64,
     pub vetoes: [u64; 3],
     pub streak: u64,
-    pub total: u64,
     pub saved: u64,
     pub list: String,
 }
@@ -149,10 +148,10 @@ impl Progress {
             [multiplier.to_bits(), file, self.line, self.plies],
             [self.trained, self.moves, self.skips, self.skipped],
             [self.skipped_moves, a, b, c],
-            [self.streak, self.total, self.saved, len],
         ]
         .into_iter()
         .flatten()
+        .chain([self.streak, self.saved, len])
         {
             out.write_all(&x.to_le_bytes())?;
         }
@@ -191,7 +190,6 @@ pub(super) fn read_header(
         skipped_moves: word()?,
         vetoes: [word()?, word()?, word()?],
         streak: word()?,
-        total: word()?,
         saved: word()?,
         list: String::new(),
     };
@@ -222,7 +220,6 @@ mod tests {
             skipped_moves: 19,
             vetoes: [7, 9, 11],
             streak: 2,
-            total: 10,
             saved: 12,
             list: "S1 train-0001.uci 1 3\n".into(),
         };

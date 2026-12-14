@@ -244,7 +244,7 @@ Work from `/var/lib/calypso-xl` (root only). Keep the host up.
 private directory and list for probes. The caller verifies every file first.
 
 ```text
-train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after]
+train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D]
 ```
 
 Use a positive, finite rate multiplier. Set the physical pass limit to
@@ -264,23 +264,23 @@ updates). Exit 0 at that limit or completion, 65 for invalid input or data
 or a full disk, 1 for other errors. The command reports both the saved and
 requested multipliers on resume. Change rate only on an approved rollback.
 
-**Selection.** Divide sustained end-to-end moves/s times 1,814,400 seconds
-by total planned training plies to get `f`. Charge validation and saving.
-Within each stage, number training files from `j = 0` in report order. Keep
-file `j` if `floor((j+1) f) > floor(j f)`. If none qualify, keep the first.
-Above 1 keep all and expect a shorter run. Compare selected plies, projected
-days and stage shares with the budget; report to the lead for approval
-before starting. Sum the selected report rows for each stage and source.
+**When to finish.** Use every staged training file once in report order,
+weakest stage first. The target is about 50% of the points over a few
+hundred games against Stockfish with `UCI_LimitStrength` enabled and
+`UCI_Elo` set to 2500. Calypso plays the highest-scored legal move without
+search. The lead uses matches on separate copies to decide when to stop.
+The main run keeps the steady rate after warmup. Sum each stage's report
+rows for the per-source totals.
 The trainer checks consumed games and plies (including skips) at each EOF;
 individual skips have no source label.
 
-Use LF-terminated lines and single spaces in `run.list`, stages S1–S4 in
+Use LF-terminated lines and single spaces in `run.list`. Stages `S<k>`
+have positive decimal numbers without leading zeros, in nondecreasing
 order. For each stage list all validation sources first (lowercase letters
 and digits), then unique training basenames with four decimal digits.
 Use `S<k>/train-NNNN.uci` and `heldout/S<k>-<source>.uci` under the data
-directory. Never list tests. The final `end` fixes the game count. The
-trainer requires each previous list as an exact prefix and no changes after
-`end`. Deliver `end` before more than 85% of the final games are consumed.
+directory. Never list tests. Append only. An optional final `end` means
+no more files and forbids further changes. Leave it off the main run.
 
 ```text
 heldout S<k> <source>
@@ -288,8 +288,8 @@ S<k> train-NNNN.uci <games> <plies>
 end
 ```
 
-The trainer polls every minute for missing data, list extensions, or
-`end` before S4. A stage needs all its nonempty validation files. At each
+The trainer polls every minute for missing data or, without `end`, more
+files. A stage needs all its nonempty validation files. At each
 save, score the first 512 games (all if fewer) per available stage and
 source at main depth. Three consecutive rises in the move-weighted mean
 over cells common to adjacent saves set `heldout-rising` in `status`.
@@ -310,7 +310,22 @@ heldout.csv  attempt,stage,source,games,moves,loss_per_move,score_ms
 Losses are nats per move. Each loss segment starts after the preceding
 save. `skipped=1` leaves loss and gradient norm empty. Time feed, passes
 and optimizer separately; the last update row's `save_ms` covers scoring
-through state sync. Use wall time for end-to-end rates.
+through state sync. Each save logs mean milliseconds per attempt for that
+segment, from game feed through the checked update. Use wall time for
+end-to-end rates.
+
+**Decay copy (lead only).** In a new private root, copy the list and the
+latest complete `run/saves/<attempt>/` including `state`, `cursor` and both
+CSVs. Stage verified validation files and enough unseen training games
+from the cursor onward. Do not copy `go`, use the service directories or
+share writable files with the main run. In the copy's `run/`, use the
+same sizes and multiplier, replacing `stop_after` with `decay=2000` (the
+lead's choice, not an implicit default). For `D` positive, the next `D`
+optimizer steps use fractions `D/D` down to `1/D` of the usual rates.
+Vetoes do not count toward `D`. The copy seals its last save and exits 0;
+an explicit `end` too early is an error. If interrupted, start again from a
+clean copy of the original save, not a partially decayed save. The main run
+never reads the copy.
 
 **Before a restore, rollback or production start after drills or probes,**
 stop training, both timers and both copy jobs before switching `run`,
@@ -338,9 +353,9 @@ writes this prefix. It never deletes objects.
 
 Two timers run every ten minutes, even with training stopped. Prefetch
 waits for `env` and `run.list`. Add one approved stage at a time: write
-`run.list.new` with the unchanged old text followed by the stage block
-(and `end` after S4), then `mv run.list.new run.list`. Keep a private
-copy for recovery. Use only immutable stages: `S<k>/report` arrives last,
+`run.list.new` with the unchanged old text followed by the stage block,
+then `mv run.list.new run.list`. Keep a private copy for recovery.
+Use only immutable stages: `S<k>/report` arrives last,
 with `file <basename.uci.zst> <sha256> <games> <plies>` followed by any
 source counts. Prefetch checks the compressed hash, decodes and checks
 the plain copy before publishing it. It keeps the current and next training

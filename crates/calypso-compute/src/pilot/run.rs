@@ -9,12 +9,11 @@ const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
 const WINDOW: usize = 100;
 const RISES: u64 = 3;
-const DECAY: f64 = 0.85;
 const WARMUP: u64 = 1 << 21;
 const LOSS: &str = "attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped";
 
 struct Entry {
-    stage: u8,
+    stage: u64,
     name: String,
     games: u64,
     plies: u64,
@@ -23,32 +22,28 @@ struct Entry {
 #[derive(Default)]
 struct List {
     files: Vec<Entry>,
-    cells: Vec<(u8, String)>,
+    cells: Vec<(u64, String)>,
+    end: bool,
 }
 
 fn parse_list(p: &mut Progress, text: String) -> io::Result<List> {
-    if !text.starts_with(&p.list)
-        || (p.total != 0 && p.list != text)
-        || (!text.is_empty() && !text.ends_with('\n'))
-    {
+    if !text.starts_with(&p.list) || (!text.is_empty() && !text.ends_with('\n')) {
         return Err(BAD.into());
     }
     let mut list = List::default();
-    let mut games = 0u64;
     let mut last = 0;
-    let mut end = false;
     for line in text.lines() {
-        if end {
+        if list.end {
             return Err(BAD.into());
         }
         let fields = line.split(' ').collect::<Vec<_>>();
-        let stage = |s: &str| match s.as_bytes() {
-            [b'S', k @ b'1'..=b'4'] => Ok(k.strict_sub(b'0')),
-            _ => Err(BAD),
+        let stage = |s: &str| {
+            let k = s.strip_prefix('S')?.parse::<u64>().ok()?;
+            (k > 0 && s == format!("S{k}")).then_some(k)
         };
         let k = match fields.as_slice() {
             ["heldout", s, source] => {
-                let k = stage(s)?;
+                let k = stage(s).ok_or(BAD)?;
                 let cell = (k, String::from(*source));
                 if !source
                     .bytes()
@@ -63,7 +58,7 @@ fn parse_list(p: &mut Progress, text: String) -> io::Result<List> {
                 k
             }
             [s, name, count, plies] => {
-                let k = stage(s)?;
+                let k = stage(s).ok_or(BAD)?;
                 let digits = name
                     .strip_prefix("train-")
                     .and_then(|n| n.strip_suffix(".uci"))
@@ -80,7 +75,6 @@ fn parse_list(p: &mut Progress, text: String) -> io::Result<List> {
                 if n == 0 || plies == 0 {
                     return Err(BAD.into());
                 }
-                games = games.checked_add(n).ok_or(BAD)?;
                 list.files.push(Entry {
                     stage: k,
                     name: String::from(*name),
@@ -89,8 +83,8 @@ fn parse_list(p: &mut Progress, text: String) -> io::Result<List> {
                 });
                 k
             }
-            ["end"] if games > 0 && list.files.last().is_some_and(|f| f.stage == last) => {
-                end = true;
+            ["end"] if list.files.last().is_some_and(|f| f.stage == last) => {
+                list.end = true;
                 last
             }
             _ => return Err(BAD.into()),
@@ -100,24 +94,25 @@ fn parse_list(p: &mut Progress, text: String) -> io::Result<List> {
         }
         last = k;
     }
-    if end && p.total == 0 {
-        if p.trained.strict_add(p.skipped) as f64 / games as f64 > DECAY {
-            return Err(BAD.into());
-        }
-        p.total = games;
-    }
     p.list = text;
     return Ok(list);
 }
 
-fn factor(moves: u64, games: u64, total: u64) -> f64 {
-    if moves < WARMUP {
-        return moves as f64 / WARMUP as f64;
-    }
-    if total != 0 && games as f64 / total as f64 > DECAY {
-        return 1.0 - (2.0 / 3.0) * ((games as f64 / total as f64 - DECAY) / (1.0 - DECAY)).sqrt();
-    }
-    return 1.0;
+/// Optional absolute attempt limit or linear cooldown in applied updates.
+#[derive(Clone, Copy)]
+pub enum RunLimit {
+    Open,
+    Stop(u32),
+    Decay(u32),
+}
+
+fn factor(moves: u64, k: u32, limit: RunLimit) -> (f64, bool) {
+    let stable = moves.min(WARMUP) as f64 / WARMUP as f64;
+    let RunLimit::Decay(d) = limit else {
+        return (stable, false);
+    };
+    let remaining = d.strict_sub(k);
+    return (stable * f64::from(remaining) / f64::from(d), remaining == 1);
 }
 
 fn veto(times: &mut [u64; 3], now: u64) -> bool {
@@ -146,8 +141,8 @@ fn read_passes(
     return Ok((passes, games, moves, eof));
 }
 
-fn read_ready(data: &Path, list: &List) -> io::Result<[bool; 5]> {
-    let mut ready = [true; 5];
+fn read_missing(data: &Path, list: &List) -> io::Result<Vec<u64>> {
+    let mut missing = Vec::new();
     for entry in &list.files {
         let path = data.join(format!("S{}/{}", entry.stage, entry.name));
         if path.with_added_extension("bad").try_exists()? {
@@ -160,10 +155,10 @@ fn read_ready(data: &Path, list: &List) -> io::Result<[bool; 5]> {
             return Err(BAD.into());
         }
         if !path.try_exists()? || File::open(path)?.metadata()?.len() == 0 {
-            ready[usize::from(*stage)] = false;
+            missing.push(*stage);
         }
     }
-    return Ok(ready);
+    return Ok(missing);
 }
 
 fn write_file(
@@ -219,7 +214,7 @@ pub fn read_write_run(
     multiplier: f64,
     pass: u32,
     update: u32,
-    stop_after: Option<u32>,
+    until: RunLimit,
     clock: impl Fn() -> u64,
     wait: impl Fn(),
     memory: impl Fn(bool) -> io::Result<()>,
@@ -242,6 +237,9 @@ pub fn read_write_run(
         {
             newest = newest.max(Some(name.parse::<u32>().map_err(|_| BAD)?));
         }
+    }
+    if newest.is_none() && matches!(until, RunLimit::Decay(_)) {
+        return Err(BAD.into());
     }
     let text = fs::read_to_string(path)?;
     let mut previous = String::new();
@@ -276,6 +274,7 @@ pub fn read_write_run(
     let mut input = None;
     let mut pending = None;
     let mut rows = Vec::new();
+    let mut work_ms = 0.0;
     let mut recent = VecDeque::new();
     let mut saved_step = step;
     let mut timer = clock();
@@ -284,18 +283,17 @@ pub fn read_write_run(
         let mut attempt = state
             .step
             .strict_add(u32::try_from(p.skips).map_err(io::Error::other)?);
-        let mut stop = stop_after.is_some_and(|n| n <= attempt);
+        let mut stop = matches!(until, RunLimit::Stop(n) if n <= attempt);
         let mut complete = false;
         let mut stage_end = false;
         let mut failed = false;
         if input.is_none() {
-            let ready = read_ready(data, &list)?;
+            let missing = read_missing(data, &list)?;
             let done = list.files.get(p.file).is_some_and(|f| p.line == f.games);
             let index = p.file.strict_add(usize::from(done));
-            complete = index == list.files.len() && p.total != 0;
+            complete = index == list.files.len() && list.end;
             if let Some(f) = list.files.get(index)
-                && ready[usize::from(f.stage)]
-                && (f.stage != 4 || p.total != 0)
+                && !missing.contains(&f.stage)
                 && !stop
             {
                 let file = data.join(format!("S{}/{}", f.stage, f.name));
@@ -330,10 +328,10 @@ pub fn read_write_run(
             {
                 return Err(BAD.into());
             }
-            let scale = factor(
+            let (scale, last) = factor(
                 p.moves.strict_add(p.skipped_moves).strict_add(moves),
-                p.trained.strict_add(p.skipped).strict_add(games),
-                p.total,
+                state.step.strict_sub(step),
+                until,
             );
             let batches = passes.len();
             attempt = attempt.strict_add(1);
@@ -360,6 +358,7 @@ pub fn read_write_run(
             let feed_ms = fed.saturating_sub(start);
             let passes_ms = passed.saturating_sub(fed);
             let update_ms = now.saturating_sub(passed);
+            work_ms += now.saturating_sub(start) as f64;
             let row = format!(
                 "{attempt},{},S{},{},{games},{moves},{batches},{depth},{loss},{scale},{multiplier},{norm},{now},{feed_ms},{passes_ms},{update_ms}",
                 state.step, f.stage, f.name
@@ -379,9 +378,9 @@ pub fn read_write_run(
                     .files
                     .get(p.file.strict_add(1))
                     .is_none_or(|next| next.stage != f.stage);
-                complete = p.total != 0 && p.trained.strict_add(p.skipped) == p.total;
+                complete = list.end && p.file.strict_add(1) == list.files.len();
             }
-            stop = stop_after == Some(attempt);
+            stop = matches!(until, RunLimit::Stop(n) if n == attempt) || (last && skipped == 0);
         }
         let now = clock();
         if now < tick {
@@ -393,11 +392,11 @@ pub fn read_write_run(
             if Path::new("disk-low").try_exists()? {
                 return Err(ErrorKind::StorageFull.into());
             }
-            let ready = read_ready(data, &list)?;
+            let missing = read_missing(data, &list)?;
             let mut scores =
                 String::from("attempt,stage,source,games,moves,loss_per_move,score_ms\n");
             for (stage, source) in &list.cells {
-                if ready[usize::from(*stage)] {
+                if !missing.contains(stage) {
                     use std::fmt::Write;
                     let start = clock();
                     let file = data.join(format!("heldout/S{stage}-{source}.uci"));
@@ -434,9 +433,9 @@ pub fn read_write_run(
                 Ok(())
             })?;
             let elapsed = clock().saturating_sub(now);
+            let n = rows.len();
             write_file(&staging.join("loss.csv"), |out| {
                 writeln!(out, "{LOSS}")?;
-                let n = rows.len();
                 for (i, (row, skipped)) in (1..).zip(rows.drain(..)) {
                     let ms = if i == n { elapsed } else { 0 };
                     writeln!(out, "{row},{ms},{skipped}")?;
@@ -446,10 +445,17 @@ pub fn read_write_run(
             File::open(staging)?.sync_all()?;
             fs::rename(staging, saves.join(format!("{attempt:010}")))?;
             File::open(saves)?.sync_all()?;
+            let mean = work_ms / f64::from(u32::try_from(n).expect("attempt count fits"));
+            report(format!(
+                "saved attempt={attempt} mean_ms_per_update={mean:.3}"
+            ));
+            work_ms = 0.0;
             timer = now;
         }
+        let short = complete && !stop && matches!(until, RunLimit::Decay(_));
         let mode = match (failed, complete, stop, waiting) {
             (true, ..) => "stopped: veto limit",
+            (_, true, ..) if short => "stopped: insufficient data",
             (_, true, ..) => "complete",
             (_, _, true, _) => "stopped: requested",
             (_, _, _, true) => "waiting for data",
@@ -475,7 +481,7 @@ pub fn read_write_run(
             "{mode}{location} attempt={attempt} games={games} skipped={} moves/s={rate} save_step={saved_step} save_ms={}{}",
             p.skipped, p.saved, flag
         ))?;
-        if failed {
+        if failed || short {
             return Err(BAD.into());
         }
         if complete || stop {
@@ -496,23 +502,21 @@ mod tests {
 
     #[test]
     fn ordered_list() {
-        let prefix = "heldout S1 pawn\nS1 train-0000.uci 100 300\n";
+        let prefix = "heldout S4 pawn\nS4 train-0000.uci 50 150\nheldout S10 pawn\nS10 train-0000.uci 50 150\n";
         let mut p = Progress::default();
         parse_list(&mut p, prefix.to_owned()).unwrap();
         assert!(parse_list(&mut p, String::new()).is_err());
-        for (text, n, ok) in [
-            ("heldout S1 pawn\n", 0, false),
-            ("S1 train-0000.uci 1 2\n", 0, false),
-            ("S2 test-pawn.uci 1 2\n", 0, false),
-            ("heldout S2 pawn\nheldout S1 noise\n", 0, false),
-            ("end\n", 86, false),
-            ("end\n", 85, true),
-            ("end\n", 96, true),
-            ("end\nend\n", 96, false),
+        for (text, ok) in [
+            ("heldout S10 noise\n", false),
+            ("S10 train-0000.uci 1 2\n", false),
+            ("S10 test-pawn.uci 1 2\n", false),
+            ("heldout S9 noise\n", false),
+            ("heldout S011 pawn\n", false),
+            ("end\n", true),
+            ("end\nend\n", false),
         ] {
-            p.trained = n;
             let parsed = parse_list(&mut p, format!("{prefix}{text}"));
-            assert_eq!(parsed.is_ok(), ok, "{text} {n}");
+            assert_eq!(parsed.is_ok(), ok, "{text}");
         }
     }
 
@@ -531,31 +535,29 @@ mod tests {
 
     #[test]
     fn schedule() {
-        for (moves, games, total, expected) in [
-            (8192, 1, 0, 1.0 / 256.0),
-            (WARMUP, 10, 100, 1.0),
-            (WARMUP + 1, 40, 100, 1.0),
-            (WARMUP, 85, 100, 1.0),
-            (WARMUP, 355, 400, 2.0 / 3.0),
-            (WARMUP, 100, 100, 1.0 / 3.0),
-            (WARMUP, 100, 0, 1.0),
+        use RunLimit::{Decay, Open};
+        for (moves, k, limit, expected, stop) in [
+            (8192, 0, Open, 1.0f64 / 256.0, false),
+            (WARMUP, 100, Open, 1.0, false),
+            (WARMUP + 1, 2000, Open, 1.0, false),
+            (WARMUP, 0, Decay(2000), 1.0, false),
+            (WARMUP, 1000, Decay(2000), 0.5, false),
+            (WARMUP, 1999, Decay(2000), 1.0 / 2000.0, true),
         ] {
-            // Decimal progress and the square root each round in f64.
-            let error = (factor(moves, games, total) - expected).abs();
-            assert!(error < 5.0 * f64::EPSILON, "{moves} {games} {total}");
+            let (scale, last) = factor(moves, k, limit);
+            assert_eq!(
+                (scale.to_bits(), last),
+                (expected.to_bits(), stop),
+                "{moves} {k}"
+            );
         }
     }
 
     #[test]
     fn veto_limit() {
         let mut times = [0; 3];
-        for (t, stop) in [
-            (1, false),
-            (2, false),
-            (3, false),
-            (4, true),
-            (HOUR + 2, false),
-        ] {
+        let times_ms = [1, 2, 3, 4, HOUR + 2];
+        for (t, stop) in times_ms.into_iter().zip([false, false, false, true, false]) {
             assert_eq!(veto(&mut times, t), stop, "{t}");
         }
     }

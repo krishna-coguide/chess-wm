@@ -637,13 +637,16 @@ Use each peak below times the chosen multiplier times one
 0.5, 1 and 2 on the same first-stage prefix using held-out loss; discard
 probe weights. Count real moves and games through the current update,
 including skips. Warm up linearly from zero to 1 over 2²¹ moves, so an
-8,192-move first update gets 1/256. Stay at 1 until the final game count
-is known and the fraction of games consumed `p` exceeds 0.85. Then use
-`1 − (2/3)√((p−0.85)/0.15)`, ending at one third. Do not reset between
-stages. The three phases follow [MiniCPM Eq. 1](https://arxiv.org/pdf/2404.06395),
-the square-root tail follows [Hägele et al. §3](https://arxiv.org/pdf/2405.18392)
-and the moderate floor follows [Luo et al. §3.1](https://arxiv.org/pdf/2511.18903).
-The warmup length is a choice for this probe, not a measured optimum.
+8,192-move first update gets 1/256. Stay at 1 after warmup, without
+resetting between stages. Only a separate evaluation copy cools down. For
+its `D` applied updates multiply the factor by `(D−k)/D`, where `k` starts
+at zero and counts only updates applied since the copied save. The first
+step uses the full factor; the last uses `1/D`, never zero. This separates
+steady training from a short final decay as in
+[MiniCPM Eq. 1](https://arxiv.org/pdf/2404.06395) and
+[Hägele et al. §3](https://arxiv.org/pdf/2405.18392). The warmup length and
+the proposed 2,000-step linear decay are choices for this run, not measured
+optima.
 
 For [Muon](player.md#where-feedback-goes) let `r = outputs/inputs` and
 `b` be the longer side. Transfer each corresponding Pilot rate as
