@@ -1,4 +1,4 @@
-use super::dispatch::{Dispatch, Projection, arg, grid, input, threads};
+use super::dispatch::{Dispatch, Projection, Then, arg, grid, input, threads};
 use super::model::{Block, Model, Read};
 use crate::KEYS;
 use crate::attention::square::{
@@ -155,14 +155,16 @@ impl Dispatch {
         w: &Read<Projection>,
         rows: usize,
     ) -> io::Result<(TensorHandle, TensorHandle, TensorHandle)> {
-        let mut casts = Vec::new();
-        for out in self.project_shared(x, &[&w.q, &w.k, &w.v], rows, None)? {
-            casts.push(self.cast(&out)?);
-        }
-        let [q, k, v] = casts.as_slice() else {
-            return Err(io::ErrorKind::InvalidData.into());
-        };
-        return Ok((q.clone(), k.clone(), v.clone()));
+        let q = self.empty::<u16>(rows.strict_mul(w.q.o))?;
+        let k = self.empty::<u16>(rows.strict_mul(w.k.o))?;
+        let v = self.empty::<u16>(rows.strict_mul(w.v.o))?;
+        let products = [
+            (&w.q, Then::Cast(&q)),
+            (&w.k, Then::Cast(&k)),
+            (&w.v, Then::Cast(&v)),
+        ];
+        self.project_shared(x, &products, rows, None)?;
+        return Ok((q, k, v));
     }
 
     pub(crate) fn dot(
@@ -423,9 +425,10 @@ impl Dispatch {
             let v = d.cast(&v)?;
             let joined = d.read_slabs(&q, &k, &v, bounds, questions, None)?;
             let joined = d.cast(&joined)?;
-            let update = d.project(&joined, &weights.o, rows)?;
+            let middle = d.empty::<u16>(x.shape()[0])?;
+            d.project_shared(&joined, &[(&weights.o, Then::Skip(x, &middle))], rows, None)?;
             Ok((
-                d.skip(x, &update)?,
+                middle,
                 SavedRead {
                     x: x.clone(),
                     inv,
@@ -476,7 +479,7 @@ impl Dispatch {
         let (dz, scans) = self.down_backward(&ff.z, &w.down, incoming, &grad.down, step, visit)?;
         let rows = ff.inv.shape()[0];
         let (norm, _, scan) = self.norm_for(&ff.middle, &w.gain, rows, &w.up, true)?;
-        let up = (&w.up, &dz, &grad.up, scans.as_ref());
+        let up = (&w.up, &dz, &grad.up, scans.as_ref(), Then::Keep);
         let mut dn = self.shared_backward(&norm, scan, &[up], step, visit)?;
         let dn = dn.pop().ok_or(io::ErrorKind::InvalidData)?;
         let g = self.empty::<u16>(incoming.shape()[0])?;
@@ -501,8 +504,10 @@ impl Dispatch {
         step: u32,
         visit: usize,
     ) -> io::Result<TensorHandle> {
-        let dy = self.project_backward(&read.joined, &w.o, g, &grad.o, step, visit)?;
-        return self.cast(&dy);
+        let dy = self.empty::<u16>(read.joined.shape()[0])?;
+        let o = [(&w.o, g, &grad.o, None, Then::Cast(&dy))];
+        self.shared_backward(&read.joined, None, &o, step, visit)?;
+        return Ok(dy);
     }
 
     fn grouped_backward(
@@ -596,7 +601,7 @@ impl Dispatch {
         } else {
             let shared = products
                 .iter()
-                .map(|&(g, w, dw)| (w, g, dw, None))
+                .map(|&(g, w, dw)| (w, g, dw, None, Then::Keep))
                 .collect::<Vec<_>>();
             self.shared_backward(&norm, None, &shared, step, visit)?
         };
