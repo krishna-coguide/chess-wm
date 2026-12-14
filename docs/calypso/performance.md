@@ -403,17 +403,13 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
    Use time layout starting at zero for the full K bank. Never rotate V
    or board projections.
    Round Q,K,V with `ff_cast` only after positioning.
-2. `attn_dot` forms raw QKᵀ. A [map kernel](../../crates/calypso-compute/src/maps.rs)
-   or `attn_history` divides by eight,
-   adds `[head,15,15]` displacement (key minus query, axes shifted by seven)
-   on boards only and normalizes visible scores in place
-   to FP32 A. `attn_read` with A,V gives Y. Round joined Y for O, then
+2. `attn_dot` forms raw QKᵀ. `attn_history` divides by eight and
+   normalizes visible scores in place to FP32 A. `attn_read` with A,V gives Y. Round joined Y for O, then
    `ff_skip` adds the projection to the original input (spatial for cross).
 3. Keep direct FP32 feedback and cast a copy for both O gradients. Cast O's
    input gradient to BF16 dY. Replay A from saved Q,K. `attn_dot` on dY,V
    gives Z. `attn_backward` uses FP32 A and Z for the [row correction](#one-slot-versus-many-queries),
-   replacing Z with dS. `attn_shift_parts` sums unscaled FP32 board dS into
-   ceil(boards/64) strided stripes; `attn_shift` adds stripes, then squares, in order.
+   replacing Z with dS.
 4. `attn_read` takes dS,K for dQ. `attn_keys` takes A,dY for dV and dS,Q
    for dK. Both round coefficients to BF16 for products with FP32 sums;
    set `scaled` only for dQ,dK to divide the new subtotal by eight.
