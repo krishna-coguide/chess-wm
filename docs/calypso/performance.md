@@ -714,6 +714,11 @@ one update. Memory is CubeCL's pool after the last update, not a peak.
  4,096  not run: it needs more memory than 2,048
 ```
 
+**What does held-out scoring cost?** Five first-stage cells of 512 games
+took 119.5 s at main depth on the same card (2026-12-14), about 47 ms per
+game, so the [run](../../README.md#xl-run) scores 2,048 games per save
+split over its cells: about 96 s, under 3% of an hour for any cell count.
+
 ## Mixed execution
 
 ```text
