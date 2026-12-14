@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 use std::fs;
 
 const BAD: ErrorKind = ErrorKind::InvalidData;
-const SAMPLE: usize = 512;
+// Held-out games per save over all active cells: 96 s (<3%/h) at 47 ms/game.
+const SAMPLE: usize = 2_048;
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
 const WINDOW: usize = 100;
@@ -186,27 +187,32 @@ fn write_status(text: &str) -> io::Result<()> {
     return fs::rename(path, "status");
 }
 
+// Only cells scored on the same games compare. A new stage shrinks every
+// cell's share of SAMPLE; with nothing comparable the streak carries over.
 fn streak(previous: &str, current: &str, count: u64) -> io::Result<u64> {
-    let mut change = 0.0;
+    let mut rise = None;
     for row in current.lines().skip(1) {
         let fields = row.split(',').collect::<Vec<_>>();
-        let [_, stage, source, _, moves, mean, _] = fields.as_slice() else {
+        let [_, stage, source, games, moves, mean, _] = fields.as_slice() else {
             return Err(BAD.into());
         };
         for old in previous.lines().skip(1) {
             let parts = old.split(',').collect::<Vec<_>>();
-            let [_, s, key, _, n, loss, _] = parts.as_slice() else {
+            let [_, s, key, g, n, loss, _] = parts.as_slice() else {
                 return Err(BAD.into());
             };
-            if (stage, source) == (s, key) {
+            if (stage, source, games) == (s, key, g) {
                 if moves != n {
                     return Err(BAD.into());
                 }
                 let number = |x: &str| x.parse::<f64>().map_err(|_| BAD);
-                change += number(moves)? * (number(mean)? - number(loss)?);
+                *rise.get_or_insert(0.0) += number(moves)? * (number(mean)? - number(loss)?);
             }
         }
     }
+    let Some(change) = rise else {
+        return Ok(count);
+    };
     return Ok(if change > 0.0 { count.strict_add(1) } else { 0 });
 }
 
@@ -418,12 +424,18 @@ pub fn read_write_run(
             }
             let mut scores =
                 String::from("attempt,stage,source,games,moves,loss_per_move,score_ms\n");
+            let active = list
+                .cells
+                .iter()
+                .filter(|(stage, _)| !missing.contains(stage))
+                .count();
             for (stage, source) in &list.cells {
                 if !missing.contains(stage) {
                     use std::fmt::Write;
                     let start = clock();
                     let file = data.join(format!("heldout/S{stage}-{source}.uci"));
-                    let (games, moves, _, loss) = d.read_window(&model, &file, SAMPLE, roots)?;
+                    let (games, moves, _, loss) =
+                        d.read_window(&model, &file, SAMPLE / active, roots)?;
                     let ms = clock().saturating_sub(start);
                     writeln!(
                         scores,
@@ -585,9 +597,16 @@ mod tests {
     #[test]
     fn rising() {
         let prev = "header\n1,S1,a,1,5,2,1\n1,S1,b,1,2,2,1\n";
-        for (loss, n) in [(3, 3), (2, 0)] {
-            let current = format!("header\n2,S1,a,1,5,{loss},1\n2,S1,b,1,2,1,1\n2,S2,c,1,10,5,1\n");
-            assert_eq!(streak(prev, &current, 2).unwrap(), n, "{loss}");
+        for (games, moves, loss, n) in [
+            (1, 5, 3, Some(3)),
+            (1, 5, 2, Some(0)),
+            (2, 9, 3, Some(2)),
+            (1, 6, 3, None),
+        ] {
+            let current = format!(
+                "header\n2,S1,a,{games},{moves},{loss},1\n2,S1,b,{games},2,1,1\n2,S2,c,1,10,5,1\n"
+            );
+            assert_eq!(streak(prev, &current, 2).ok(), n, "{games} {moves} {loss}");
         }
     }
 }

@@ -686,9 +686,12 @@ end
 
 The trainer polls every minute for missing data or, without `end`, more
 files. A stage needs all its nonempty validation files. At each
-save, score the first 512 games (all if fewer) per available stage and
-source at main depth. Three consecutive rises in the move-weighted mean
-over cells common to adjacent saves set `heldout-rising` in `status`.
+save, score 2,048 validation games at main depth, split evenly over the
+available stage and source cells: the first `2048 / cells` games of each
+(all if fewer). Three consecutive rises in the move-weighted mean over
+cells scored on the same games in adjacent saves set `heldout-rising` in
+`status`. A new stage shrinks every share; a save with no comparable cell
+keeps the count.
 It also gives the committed game count, moves/s over up to 100 updates,
 and the last save's optimizer step and Unix time in milliseconds.
 
