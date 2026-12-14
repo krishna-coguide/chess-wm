@@ -14,15 +14,44 @@ fn full(i: usize, width: usize, bank: usize) -> usize {
 
 // Keep S for attention. Only the copy for the write is centered, before any bias.
 #[cube]
-fn fresh(raw: &mut [f32], sc: &mut [f32], start: usize, target: usize) {
+fn fresh(scores: &mut [f32], sc: &mut [f32], target: usize) {
     let row = &mut sc[target..target + KEYS];
     // Slice copy leaves an unlowered pointer operation on the LLVM path.
     let mut key = 0usize;
     while key < KEYS {
-        row[key] = raw[start + key];
+        row[key] = scores[key];
         key += 1;
     }
     center(row);
+}
+
+// A cube of KEYS units owns KEYS consecutive score rows. They pass through
+// shared memory, so every global load and store is coalesced. A row stride
+// of KEYS + 1 words keeps the units' row walks free of bank conflicts.
+const STRIDE: usize = KEYS + 1;
+
+#[cube]
+fn load_rows(raw: &mut [f32], tile: &mut [f32]) {
+    let first = CUBE_POS * KEYS * KEYS;
+    for row in 0..KEYS {
+        let i = first + row * KEYS + ABSOLUTE_POS % KEYS;
+        if i < raw.len() {
+            tile[row * STRIDE + ABSOLUTE_POS % KEYS] = raw[i];
+        }
+    }
+    sync_cube();
+}
+
+#[cube]
+fn store_rows(tile: &[f32], raw: &mut [f32]) {
+    sync_cube();
+    let first = CUBE_POS * KEYS * KEYS;
+    for row in 0..KEYS {
+        let i = first + row * KEYS + ABSOLUTE_POS % KEYS;
+        if i < raw.len() {
+            raw[i] = tile[row * STRIDE + ABSOLUTE_POS % KEYS];
+        }
+    }
 }
 
 #[cube(launch, no_contraction)]
@@ -34,11 +63,15 @@ pub(crate) fn prepare(
     bad: &mut [u32],
 ) {
     let u = ABSOLUTE_POS;
+    let mut tile = Shared::<[f32]>::new_slice(KEYS * STRIDE);
+    load_rows(raw, tile.as_mut_slice());
     if u < bad.len() {
         let start = u * KEYS;
-        board_scores(&mut raw[start..start + KEYS], shift, u);
-        fresh(raw, t, start, start);
-        let (status, _, _) = softmax(&mut raw[start..start + KEYS]);
+        let local = u % KEYS * STRIDE;
+        let row = &mut tile.as_mut_slice()[local..local + KEYS];
+        board_scores(row, shift, u);
+        fresh(row, t, start);
+        let (status, _, _) = softmax(row);
         let mut failed = status != 0;
         for key in 0..KEYS {
             let i = start + key;
@@ -51,17 +84,17 @@ pub(crate) fn prepare(
         }
         bad[u] = select(failed, 1u32, 0u32);
     }
+    store_rows(tile.as_slice(), raw);
 }
 
 #[cube]
-fn biased(raw: &mut [f32], e: &[u16], start: usize, active: bool) -> u32 {
+fn biased(row: &mut [f32], e: &[u16], start: usize, active: bool) -> u32 {
     if active {
         for key in 0..KEYS {
-            let i = start + key;
-            raw[i] += widen(e[i]) * 0.5;
+            row[key] += widen(e[start + key]) * 0.5;
         }
     }
-    let (status, _, _) = softmax(&mut raw[start..start + KEYS]);
+    let (status, _, _) = softmax(row);
     return status;
 }
 
@@ -76,22 +109,27 @@ pub(crate) fn route(
     #[comptime] bank: usize,
 ) {
     let u = ABSOLUTE_POS;
+    let mut tile = Shared::<[f32]>::new_slice(KEYS * STRIDE);
+    load_rows(raw, tile.as_mut_slice());
     if u < bad.len() {
         let start = u * KEYS;
-        board_scores(&mut raw[start..start + KEYS], shift, u);
+        let local = u % KEYS * STRIDE;
+        let row = &mut tile.as_mut_slice()[local..local + KEYS];
+        board_scores(row, shift, u);
         let active = start % width / WIDTH == bank;
         let mut failed = false;
         if active {
             let target = start / width * WIDTH + start % WIDTH;
-            fresh(raw, sc, start, target);
+            fresh(row, sc, target);
             for key in 0..KEYS {
                 failed = failed || invalid(sc[target + key]);
             }
         }
-        let status = biased(raw, e, start, active);
+        let status = biased(row, e, start, active);
         failed = failed || status != 0;
         bad[u] = select(failed, 1u32, 0u32);
     }
+    store_rows(tile.as_slice(), raw);
 }
 
 #[cube]
@@ -172,11 +210,16 @@ pub(crate) fn apply(
     #[comptime] bank: usize,
 ) {
     let u = ABSOLUTE_POS;
+    let mut tile = Shared::<[f32]>::new_slice(KEYS * STRIDE);
+    load_rows(raw, tile.as_mut_slice());
     if u < bad.len() {
         let start = u * KEYS;
-        board_scores(&mut raw[start..start + KEYS], shift, u);
-        bad[u] = biased(raw, e, start, start % width / WIDTH == bank);
+        let local = u % KEYS * STRIDE;
+        let row = &mut tile.as_mut_slice()[local..local + KEYS];
+        board_scores(row, shift, u);
+        bad[u] = biased(row, e, start, start % width / WIDTH == bank);
     }
+    store_rows(tile.as_slice(), raw);
 }
 
 #[cube]
@@ -426,7 +469,7 @@ mod tests {
         raw[127] = 24.0;
         let mut sc = [0.0; 2 * KEYS];
         board_scores(&mut raw[KEYS..], &[1.0; 225], 1);
-        fresh(&mut raw, &mut sc, KEYS, KEYS);
+        fresh(&mut raw[KEYS..], &mut sc, KEYS);
         // The second row has 63 twos and one four. Its mean is exactly 65/32.
         for (i, score, centered) in [
             (63, 8.0f32, 0.0f32),

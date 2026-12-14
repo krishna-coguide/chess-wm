@@ -401,6 +401,7 @@ impl Dispatch {
         ));
     }
 
+    // Returns the joined FP32 gradient and its BF16 copy for the output product.
     fn feed_backward(
         &mut self,
         w: &Block<Projection>,
@@ -409,18 +410,24 @@ impl Dispatch {
         incoming: &TensorHandle,
         step: u32,
         visit: usize,
-    ) -> io::Result<TensorHandle> {
+    ) -> io::Result<(TensorHandle, TensorHandle)> {
         let g = self.cast(incoming)?;
-        let activation = self.gelu(&ff.z)?;
-        let da = self.project_backward(&activation, &w.down, &g, &grad.down, step, visit)?;
-        let dz = self.gelu_backward(&ff.z, &da)?;
+        let dz = self.down_backward(&ff.z, &w.down, &g, &grad.down, step, visit)?;
         self.sync_writes()?;
         let (norm, _) = self.norm(&ff.middle, &w.gain, ff.inv.shape()[0])?;
         let dn = self.project_backward(&norm, &w.up, &dz, &grad.up, step, visit)?;
-        let branch = self.norm_backward(&ff.middle, &w.gain, &ff.inv, &dn, Some(&grad.gain))?;
-        let direct = self.sum(incoming, &branch)?;
+        let g = self.empty::<u16>(incoming.shape()[0])?;
+        let direct = self.join_backward(
+            &ff.middle,
+            &w.gain,
+            &ff.inv,
+            &[&dn],
+            Some(incoming),
+            Some(&grad.gain),
+            Some(&g),
+        )?;
         self.sync_writes()?;
-        return Ok(direct);
+        return Ok((direct, g));
     }
 
     fn output_backward(
@@ -428,12 +435,11 @@ impl Dispatch {
         w: &Read<Projection>,
         grad: &Read<TensorHandle>,
         read: &SavedRead,
-        direct: &TensorHandle,
+        g: &TensorHandle,
         step: u32,
         visit: usize,
     ) -> io::Result<TensorHandle> {
-        let g = self.cast(direct)?;
-        let dy = self.project_backward(&read.joined, &w.o, &g, &grad.o, step, visit)?;
+        let dy = self.project_backward(&read.joined, &w.o, g, &grad.o, step, visit)?;
         return self.cast(&dy);
     }
 
@@ -442,7 +448,7 @@ impl Dispatch {
         x: &TensorHandle,
         m: usize,
         products: &[(&TensorHandle, &Projection, &TensorHandle)],
-    ) -> io::Result<TensorHandle> {
+    ) -> io::Result<Vec<TensorHandle>> {
         let (_, h, ..) = self.size.shape();
         let n = m.strict_mul(h);
         let prepare = |d: &mut Self, dy: &TensorHandle, w: &Projection| -> io::Result<_> {
@@ -461,7 +467,7 @@ impl Dispatch {
         let (gk, wk, dk) = prepare(self, k, wk)?;
         let (gv, wv, dv) = prepare(self, v, wv)?;
         let (grid, units, bad) = self.group_grid(m, products.len())?;
-        let first = match q {
+        let parts = match q {
             [(q, wq, dwq)] => {
                 let (gq, wq, dq) = prepare(self, q, wq)?;
                 ff_time_dx::launch(
@@ -481,7 +487,7 @@ impl Dispatch {
                     h,
                 );
                 self.grouped(x, m, &[(&gq, dwq), (&gk, dwk), (&gv, dwv)], true)?;
-                self.sum(&dq, &dk)?
+                vec![dq, dk, dv]
             }
             [] => {
                 ff_cross_dx::launch(
@@ -498,15 +504,16 @@ impl Dispatch {
                     h,
                 );
                 self.grouped(x, m, &[(&gk, dwk), (&gv, dwv)], true)?;
-                dk
+                vec![dk, dv]
             }
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         };
-        return self.sum(&first, &dv);
+        return Ok(parts);
     }
 
     // The projections share normalized rows. Join their input gradients
-    // in FP32 before reversing the one normalization and gain.
+    // in FP32 while reversing the one normalization and gain, then add
+    // the direct path if there is one.
     fn source_backward(
         &mut self,
         x: &TensorHandle,
@@ -514,6 +521,7 @@ impl Dispatch {
         gain: &TensorHandle,
         dgain: &TensorHandle,
         products: &[(&TensorHandle, &Projection, &TensorHandle)],
+        direct: Option<&TensorHandle>,
         step: u32,
         visit: usize,
     ) -> io::Result<TensorHandle> {
@@ -524,18 +532,19 @@ impl Dispatch {
         let dn = if gain.shape()[0] == h {
             self.grouped_backward(&norm, inv.shape()[0], products)?
         } else {
-            let project = |d: &mut Self, (dy, w, dw)| {
-                let g = d.cast(dy)?;
-                d.project_backward(&norm, w, &g, dw, step, visit)
-            };
-            let mut dn = project(self, products[0])?;
-            for &product in &products[1..] {
-                let next = project(self, product)?;
-                dn = self.sum(&dn, &next)?;
+            let mut g = Vec::new();
+            for &(dy, ..) in products {
+                g.push(self.cast(dy)?);
             }
-            dn
+            let shared = products
+                .iter()
+                .zip(&g)
+                .map(|(&(_, w, dw), g)| (w, g, dw))
+                .collect::<Vec<_>>();
+            self.shared_backward(&norm, &shared, step, visit)?
         };
-        let dx = self.norm_backward(x, gain, inv, &dn, Some(dgain))?;
+        let parts = dn.iter().collect::<Vec<_>>();
+        let dx = self.join_backward(x, gain, inv, &parts, direct, Some(dgain), None)?;
         self.sync_writes()?;
         return Ok(dx);
     }
@@ -552,7 +561,7 @@ impl Dispatch {
         step: u32,
         visit: usize,
     ) -> io::Result<TensorHandle> {
-        let branch = self.source_backward(
+        return self.source_backward(
             &read.x,
             &read.inv,
             &w.gain,
@@ -562,10 +571,10 @@ impl Dispatch {
                 (dk, &w.k, &grad.k),
                 (dv, &w.v, &grad.v),
             ],
+            Some(direct),
             step,
             visit,
-        )?;
-        return self.sum(direct, &branch);
+        );
     }
 
     // The route adds its map term to Z before the ordinary softmax reverse.
@@ -579,8 +588,8 @@ impl Dispatch {
         step: u32,
         visit: usize,
     ) -> io::Result<Feedback> {
-        let direct = self.feed_backward(w, grad, &board.ff, incoming, step, visit)?;
-        let dy = self.output_backward(&w.read, &grad.read, &board.read, &direct, step, visit)?;
+        let (direct, g) = self.feed_backward(w, grad, &board.ff, incoming, step, visit)?;
+        let dy = self.output_backward(&w.read, &grad.read, &board.read, &g, step, visit)?;
         let z = self.dot(heads, &dy, &board.read.v, KEYS)?;
         return Ok(Feedback { direct, dy, z });
     }
@@ -679,7 +688,8 @@ impl Dispatch {
         let w = &model.cross;
         let g = &grad.cross;
         let cross = &history.cross;
-        let dy = self.output_backward(w, g, cross, incoming, step, 0)?;
+        let gi = self.cast(incoming)?;
+        let dy = self.output_backward(w, g, cross, &gi, step, 0)?;
         let (dq, dk, dv) = self.slab_feedback(cross, &dy, bounds, KEYS)?;
         let (grid, units, bad) = self.owners(h.strict_mul(KEYS))?;
         self.write(&grad.tags);
@@ -692,22 +702,23 @@ impl Dispatch {
             arg(&grad.tags),
             arg(&bad),
         );
-        let branch = self.source_backward(
+        let board = self.source_backward(
             &cross.x,
             &cross.inv,
             &w.gain,
             &g.gain,
             &[(&dq, &w.q, &g.q)],
+            Some(incoming),
             step,
             0,
         )?;
-        let board = self.sum(incoming, &branch)?;
         let past = self.source_backward(
             &history.past,
             &history.inv,
             &model.history_gain,
             &grad.history_gain,
             &[(&dk, &w.k, &g.k), (&dv, &w.v, &g.v)],
+            None,
             step,
             0,
         )?;
@@ -715,8 +726,8 @@ impl Dispatch {
         let w = &model.time;
         let g = &grad.time;
         let time = &history.time;
-        let direct = self.feed_backward(w, g, &history.ff, &past, step, 0)?;
-        let dy = self.output_backward(&w.read, &g.read, time, &direct, step, 0)?;
+        let (direct, gd) = self.feed_backward(w, g, &history.ff, &past, step, 0)?;
+        let dy = self.output_backward(&w.read, &g.read, time, &gd, step, 0)?;
         let (dq, dk, dv) = self.slab_feedback(time, &dy, bounds, 1)?;
         let dt = self.self_backward(&w.read, &g.read, time, &direct, &dq, &dk, &dv, step, 0)?;
         return Ok((board, dt));
