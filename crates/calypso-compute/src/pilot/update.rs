@@ -396,7 +396,6 @@ impl Dispatch {
                     );
                 }
             }
-            self.sync_writes()?;
         }
 
         let n = layout.values.strict_sub(layout.adam);
