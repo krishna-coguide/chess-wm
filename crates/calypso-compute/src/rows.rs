@@ -378,6 +378,7 @@ fn norm_gain(
 ) {
     let (terms, residual, cast) = comptime!(shape);
     let width = gain.len();
+    let rows = inv.len();
     let unit = ABSOLUTE_POS % UNITS;
     let mut sums = Array::<f32>::new(steps);
     #[unroll]
@@ -385,41 +386,60 @@ fn norm_gain(
         sums[step] = 0.0;
     }
     let mut failed = false;
-    let mut row = CUBE_POS;
-    while row < inv.len() {
-        let start = row * width;
-        let a = inv[row];
-        let mut dot = 0.0f32;
+    // DEPTH rows at a time keep enough loads in flight for 128 cubes. Each
+    // row's math is unchanged, and the gain sums still add rows in order.
+    let mut first = CUBE_POS;
+    while first < rows {
+        let mut dy = Array::<f32>::new(DEPTH * steps);
+        let mut means = Array::<f32>::new(DEPTH);
         #[unroll]
-        for step in 0..steps {
-            let c = step * UNITS + unit;
-            let i = start + c;
-            let dy = joined(wide, narrow, i, terms);
-            let value = widen(x[i]);
-            dot += scaled(value, a, dy * gain[c]);
-            sums[step] += scaled(value, a, dy);
+        for k in 0..DEPTH {
+            let row = first + k * UNITS;
+            let mut dot = 0.0f32;
+            if row < rows {
+                let start = row * width;
+                let a = inv[row];
+                #[unroll]
+                for step in 0..steps {
+                    let c = step * UNITS + unit;
+                    let i = start + c;
+                    let value = joined(wide, narrow, i, terms);
+                    dy[k * steps + step] = value;
+                    let xv = widen(x[i]);
+                    dot += scaled(xv, a, value * gain[c]);
+                    sums[step] += scaled(xv, a, value);
+                }
+            }
+            means[k] = cube_sum(dot, UNITS) / f32::cast_from(width);
         }
-        let mean = cube_sum(dot, UNITS) / f32::cast_from(width);
-        failed = failed || invalid(mean);
         #[unroll]
-        for step in 0..steps {
-            let c = step * UNITS + unit;
-            let i = start + c;
-            let dy = joined(wide, narrow, i, terms);
-            let branch = feedback(widen(x[i]), a, dy * gain[c], mean);
-            let value = if comptime!(residual) {
-                add(direct[i], branch)
-            } else {
-                branch
-            };
-            dx[i] = value;
-            failed = failed || invalid(value);
-            if comptime!(cast) {
-                let overflow = write_bf16(value, false, g, i);
-                failed = failed || overflow;
+        for k in 0..DEPTH {
+            let row = first + k * UNITS;
+            if row < rows {
+                let start = row * width;
+                let a = inv[row];
+                let mean = means[k];
+                failed = failed || invalid(mean);
+                #[unroll]
+                for step in 0..steps {
+                    let c = step * UNITS + unit;
+                    let i = start + c;
+                    let branch = feedback(widen(x[i]), a, dy[k * steps + step] * gain[c], mean);
+                    let value = if comptime!(residual) {
+                        add(direct[i], branch)
+                    } else {
+                        branch
+                    };
+                    dx[i] = value;
+                    failed = failed || invalid(value);
+                    if comptime!(cast) {
+                        let overflow = write_bf16(value, false, g, i);
+                        failed = failed || overflow;
+                    }
+                }
             }
         }
-        row += UNITS;
+        first += DEPTH * UNITS;
     }
     #[unroll]
     for step in 0..steps {
@@ -427,6 +447,8 @@ fn norm_gain(
     }
     report(failed, bad, UNITS);
 }
+
+const DEPTH: usize = 4;
 
 // Lane l sums rows l, l + UNITS, ... of one channel, in row order. Adjacent
 // units read adjacent channels of one row: unit u of cube b serves lane
