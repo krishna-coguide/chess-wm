@@ -336,24 +336,56 @@ subtracts the mean over 64 keys for one board query and head. It handles
 [direct gradient contribution](player.md#where-feedback-goes) with the same
 FP32 operation. One row is 256 bytes: two passes, then a finite-result check.
 
-Run `nix develop -c cargo test --locked -p calypso-compute --lib`.
-The tests run the Rust body of the CubeCL function on the host and separately
-check that a nested call expands to include floating-point subtraction.
-They do not run the expanded code or a tile. CUDA dispatch, correctness on
-SM120, native NVFP4 products and speed remain unverified.
+**What else compiles?** The private [FF expansion](../../crates/calypso-compute/src/expansion.rs)
+kernels cover only the eligible board projection from D to 2D, before GELU.
+They take contiguous BF16 bits in `u16`: X `[B,64,D]`, W `[2D,D]` and
+incoming gradient G `[B,64,2D]`. Use 1 through 32,768 / 4,096 real roots,
+no padding. The [three directions](#three-directions) produce FP32 results:
 
-[Driverless preparation](../../AGENTS.md#development-environment) compiled the private
-`center_scores` with stable Rust and CubeCL's CUDA backend. One local build took 267 s
-with four cores requested and other inputs warm (45 MB LLVM download, about 3.3 GiB
-extra disk sampled). An offline rebuild matched byte for byte. In PTX 8.7 for `sm_120a`,
+- `Y = XWᵀ` packs rows of X and W. `dX = GW` packs rows of G and columns
+  of W. Both weight layouts read the original tile and share its scale.
+- `dW = GᵀX` packs each channel across a board, recomputing the signed
+  rotation in FP32 after the scan. Both G packs use Philox4x32-10 for stochastic
+  rounding, up to seven 23-bit draws per value. Replay needs stable occurrence IDs.
+- Balance the two outer exponents. Apply the reciprocals separately after
+  each full dot product for Y and dX. For dW start each board from zero
+  and rescale **before** adding it. Sum contiguous ranges of boards,
+  then merge `min(B,8)` partial matrices in order. At the full-save probes
+  that's 4 / 64 MiB to write and read back. Still sum across groups and
+  tied calls before the update. Don't divide by visits.
+
+Run `nix develop -c cargo test --locked -p calypso-compute --lib`.
+This runs host cases and checks the kernel definitions for centering
+subtraction and scaled products, not tile execution.
+For PTX run the stable [driverless build and offline repeat](../../AGENTS.md#development-environment).
+Require `lowers_scores_to_sm120`, `lowers_packs_to_sm120` and
+`lowers_products_to_sm120`. Match each logged case, entry and shared byte
+count to its code under `share/`: `center_scores.ptx` and 18 `ff_*.ptx`
+(two each for scan, inputs, gradients, weights and totals, one each for
+factors and merge, six products). Inspect every body, not just the names.
+CubeCL emitted PTX 8.7 for `sm_120a`. Trace packed values and scales through
+the scaled 16×8×64 instruction to FP32 stores for all three products at both sizes.
+Verify rescaling order and barriers. Check shared offsets against reserved bytes.
+With inputs resident, one local build took 272 s (four cores requested,
+3.8 GiB sampled drop in free space). The offline rebuild matched byte for byte.
+
+In the PTX for `center_scores`,
 each thread guards a complete row, sums 64 keys in order, scales by 1/64 and subtracts
 in FP32. Adjacent threads start 256 bytes apart. PTX isn't execution evidence.
+The application does not launch these kernels.
 
 Before launch the application must validate exclusive contiguous FP32 scratch
 `[B,h,64,64]`: B > 0 roots, h = 4 / 16 heads initially or four on a route.
 Copy S (with displacement, no map bias) for SC or map feedback G for GC; keep both originals.
 Check device limits, exact U32 scalar count and wide byte and grid products:
 `B·h × 1 × 1` cubes of 64 threads. Serving with all heads can reach 2³⁰ scalars, 2³² bytes.
+
+For expansion also check shapes, draw IDs, aligned disjoint buffers and
+shared memory before launch. Keep originals unchanged through packing. Preserve
+all invalid counts from scans, products and merges, separate from underflow
+and clipping. A zero placeholder can hide a failed partial in a finite sum.
+Reject all dependent results on any invalid count or missing status.
+
 The app must own the client and order work across threads. Before acceptance or reuse,
 read or `sync_buffers` outputs and mutated state; reject failed or nonfinite batches.
 Stop input, drain, join under one deadline, release and verify runners stopped even on failure.

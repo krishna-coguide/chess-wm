@@ -223,8 +223,10 @@ Worker and reviewer are roles inside the orchestrator skill.
   private games. The [operator](README.md#private-game-records) owns source
   verification, decompression, publication and integrity checks before reuse.
 - [crates/calypso-compute](crates/calypso-compute/src/lib.rs) owns the CubeCL
-  score row calculation, not device selection or task lifetime. `nix build`
-  packages only `chess-wm` without tests. To check all members on stable,
+  score row and private kernels for feedforward expansion and both gradients,
+  not device selection or task lifetime. [Check all three products](docs/calypso/performance.md#what-cubecl-supplies)
+  alongside centering. `nix build` packages only `chess-wm` without tests.
+  To check all members on stable,
   run `nix develop .#stable -c cargo test --locked --workspace`.
 - A new crate is a directory under `crates/`; the workspace takes every one.
   Pure computation goes in library crates

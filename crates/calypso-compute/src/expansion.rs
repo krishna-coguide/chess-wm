@@ -6,6 +6,8 @@ const PLANE: usize = 32;
 const GROUP: usize = 16;
 const REDUCE: usize = 256;
 const UNITS: usize = 128;
+const SPLITS: usize = 8;
+const WORD: u64 = 0xffff_ffff;
 
 // One 64x64 tile per cube, four planes in row-major order. Each plane owns
 // two groups of 16 rows by four groups of 8 columns; lane 4h+t serves two
@@ -26,14 +28,33 @@ fn ff_product(
     let lane = ABSOLUTE_POS % PLANE;
     let h = lane / 4;
     let t = lane % 4;
-    let board = CUBE_POS / (n / TILE);
-    let row = board * TILE + (plane % 4 / 2) * 32 + h;
+    let mut tile_row = CUBE_POS / (n / TILE);
+    let mut split = 0usize;
+    let mut first = 0usize;
+    let mut end = (depth / TILE).runtime();
+    if comptime!(depth == TILE) {
+        // Only dW contracts a board. Its output has 2n rows per split.
+        let boards = pair.len() / 2;
+        let splits = select(boards < SPLITS, boards, SPLITS);
+        split = tile_row / (2 * n / TILE);
+        tile_row %= 2 * n / TILE;
+        first = split * boards / splits;
+        end = (split + 1) * boards / splits;
+    }
+    let row = tile_row * TILE + (plane % 4 / 2) * 32 + h;
     let col = CUBE_POS % (n / TILE) * TILE + (plane % 2) * 32;
     let def = cmma::MmaDefinition::<e2m1x2, e2m1x2, f32>::new_scaled::<e4m3>(
         16usize, 8usize, 64usize, 4usize,
     );
     let mut sums = Array::<Vector<f32, Const<2>>>::new(16usize);
-    for step in 0..depth / 64 {
+    let mut totals = Array::<f32>::new(32usize);
+    for step in first..end {
+        let mut left_base = step;
+        let mut right_base = step;
+        if comptime!(depth == TILE) {
+            left_base = step * (2 * n);
+            right_base = step * n;
+        }
         // Eight code words and one four-byte scale vector per K64 row.
         // The low pair of lanes in each quartet supplies A scales, the first B.
         let mut rows = Array::<Vector<e2m1x2, Const<4>>>::new(8usize);
@@ -43,18 +64,18 @@ fn ff_product(
         #[unroll]
         for m in 0..2usize {
             let base = row + 16 * m;
-            let z = (base + 8 * (t % 2)) * (depth / 64) + step;
+            let z = left_base + (base + 8 * (t % 2)) * (depth / TILE);
             sa[m] = Vector::<e4m3, Const<4>>::reinterpret(ls[z]);
             #[unroll]
             for a in 0..4usize {
-                let z = (base + 8 * (a % 2)) * (depth / 64) + step;
+                let z = left_base + (base + 8 * (a % 2)) * (depth / TILE);
                 let word = left[8 * z + t + 4 * (a / 2)];
                 rows[4 * m + a] = Vector::<e2m1x2, Const<4>>::reinterpret(word);
             }
         }
         #[unroll]
         for j in 0..4usize {
-            let z = (col + 8 * j + h) * (depth / 64) + step;
+            let z = right_base + (col + 8 * j + h) * (depth / TILE);
             sb[j] = Vector::<e4m3, Const<4>>::reinterpret(rs[z]);
             #[unroll]
             for b in 0..2usize {
@@ -76,16 +97,27 @@ fn ff_product(
                 let mut c = Array::<Vector<f32, Const<2>>>::new(2usize);
                 b[0] = cols[2 * j];
                 b[1] = cols[2 * j + 1];
-                c[0] = sums[offset];
-                c[1] = sums[offset + 1];
+                if comptime!(depth != TILE) {
+                    c[0] = sums[offset];
+                    c[1] = sums[offset + 1];
+                }
                 let d = def.execute_scaled(&a, &b, &c, sa[m], sb[j]);
                 sums[offset] = d[0];
                 sums[offset + 1] = d[1];
             }
         }
+        if comptime!(depth == TILE) {
+            let r1 = pair[2 * step];
+            let r2 = pair[2 * step + 1];
+            #[unroll]
+            for i in 0..16usize {
+                #[unroll]
+                for j in 0..2usize {
+                    totals[2 * i + j] += restore(sums[i].extract(j), r1, r2);
+                }
+            }
+        }
     }
-    let r1 = pair[2 * board];
-    let r2 = pair[2 * board + 1];
     let mut failures = 0u32;
     #[unroll]
     for i in 0..16usize {
@@ -93,15 +125,39 @@ fn ff_product(
         let x = col + (i % 8 / 2) * 8 + 2 * t;
         #[unroll]
         for j in 0..2usize {
-            let value = restore(sums[i].extract(j), r1, r2);
+            let value = if comptime!(depth == TILE) {
+                totals[2 * i + j]
+            } else {
+                restore(
+                    sums[i].extract(j),
+                    pair[2 * tile_row],
+                    pair[2 * tile_row + 1],
+                )
+            };
             let failed = invalid(value);
             failures += select(failed, 1u32, 0u32);
-            out[y * n + x + j] = select(failed, 0.0, value);
+            out[(split * (2 * n) + y) * n + x + j] = select(failed, 0.0, value);
         }
     }
     let total = count(failures, UNITS, PLANE);
     if lane == 0 {
         bad[plane] = total;
+    }
+}
+
+#[cube(launch, no_contraction)]
+fn ff_merge(partials: &[f32], dw: &mut [f32], bad: &mut [u32]) {
+    let cell = ABSOLUTE_POS;
+    let mut sum = 0.0f32;
+    for split in 0..partials.len() / dw.len() {
+        sum += partials[split * dw.len() + cell];
+    }
+    let failed = invalid(sum);
+    dw[cell] = select(failed, 0.0, sum);
+    let total = count(select(failed, 1u32, 0u32), UNITS, PLANE);
+    let lane = cell % PLANE;
+    if lane == 0 {
+        bad[cell / PLANE] = total;
     }
 }
 
@@ -157,28 +213,103 @@ fn local_scale(maximum: f32, g: f32) -> f32 {
 }
 
 #[cube]
-fn encode(x: f32, g: f32, s: f32, counts: &mut [u32]) -> u32 {
-    let mut code = 0u32;
+fn bracket(x: f32, g: f32, s: f32, counts: &mut [u32], p: &mut [f32], i: usize) -> u32 {
+    let mut lower = 0u32;
     if s > 0.0 {
         let v = x.abs() * g / s;
         counts[1] += select(v > 6.0, 1u32, 0u32);
         let z = v.min(6.0);
         let mut k = select(z < 0.5, 0u32, 1u32);
-        let mut p = 2.0 * z - select(z < 0.5, 0.0, 1.0);
+        p[i] = 2.0 * z - select(z < 0.5, 0.0, 1.0);
         if z >= 1.0 {
             // Exponent and high fraction bit give the lower code 2..7.
             // Remaining bits give the exact distance to the next level in grid units.
             let bits = z.to_bits();
             k = (bits >> 22) - 252;
-            p = f32::from_bits(0x3f80_0000 | ((bits & 0x003f_ffff) << 1)) - 1.0;
+            p[i] = f32::from_bits(0x3f80_0000 | ((bits & 0x003f_ffff) << 1)) - 1.0;
         }
-        let high = p > 0.5 || (p.to_bits() == 0x3f00_0000 && k & 1 != 0);
-        code = ((x.to_bits() >> 28) & 8) | (k + select(high, 1u32, 0u32));
+        lower = ((x.to_bits() >> 28) & 8) | k;
     }
+    return lower;
+}
+
+#[cube]
+fn encode(x: f32, lower: u32, p: f32, counts: &mut [u32]) -> u32 {
+    let high = p > 0.5 || (p.to_bits() == 0x3f00_0000 && lower & 1 != 0);
+    let code = lower + select(high, 1u32, 0u32);
     if x.abs() > 0.0 && code & 7 == 0 {
         counts[0] += 1;
     }
     return code;
+}
+
+// Philox4x32-10. A product fits in WORD² and a key increment in 2·WORD.
+#[cube]
+fn philox(words: &mut [u64], key_lo: u64, key_hi: u64) {
+    let mut k = key_lo & WORD;
+    let mut l = key_hi & WORD;
+    for round in 0..10u32 {
+        let p = 0xd251_1f53u64 * (words[0] & WORD);
+        let q = 0xcd9e_8d57u64 * (words[2] & WORD);
+        words[0] = (q >> 32) ^ (words[1] & WORD) ^ k;
+        words[1] = q & WORD;
+        words[2] = (p >> 32) ^ (words[3] & WORD) ^ l;
+        words[3] = p & WORD;
+        if round < 9 {
+            k = (k + 0x9e37_79b9u64) & WORD;
+            l = (l + 0xbb67_ae85u64) & WORD;
+        }
+    }
+}
+
+// The four low-to-high words address consecutive K slots in the chosen pack.
+#[cube]
+fn tag(width: u32, slot: u32, matrix: u32, visit: u32, #[comptime] rotated: bool) -> u32 {
+    let quartet = if comptime!(rotated) {
+        (1u32 << 22) | (slot >> 2)
+    } else {
+        (((slot / width) << 11) | (slot % width)) >> 2
+    };
+    return quartet | (matrix << 15) | (visit << 19) | select(width == 2048, 1u32 << 21, 0u32);
+}
+
+#[cube]
+fn prefix(p: f32, word: u32) -> f32 {
+    let u = f32::from_bits(0x3f80_0000 | (word >> 9)) - 1.0;
+    return ((p - u) * 8_388_608.0).clamp(0.0, 1.0);
+}
+
+#[cube]
+fn sample(p: &mut [f32], group: usize, width: usize, draw: &[u32], #[comptime] rotated: bool) {
+    let board = group / (width * 4);
+    let start = group % (width * 4) * GROUP;
+    let mut words = Array::<u64>::new(4usize);
+    for quartet in 0..4usize {
+        let slot = u32::cast_from(start + quartet * 4);
+        let base = tag(u32::cast_from(width), slot, draw[3], draw[4], rotated);
+        // Seven 23-bit digits resolve even the smallest subnormal p. 0 and 1 absorb.
+        for digit in 0..7u32 {
+            words[0] = u64::cast_from(base | (digit << 23));
+            words[1] = u64::cast_from(draw[2]);
+            words[2] = u64::cast_from(draw[5 + 2 * board]);
+            words[3] = u64::cast_from(draw[6 + 2 * board]);
+            philox(
+                words.as_mut_slice(),
+                u64::cast_from(draw[0]),
+                u64::cast_from(draw[1]),
+            );
+            let mut pending = false;
+            for j in 0..4usize {
+                let i = quartet * 4 + j;
+                let next = prefix(p[i], u32::cast_from(words[j] & WORD));
+                p[i] = next;
+                pending = pending || (next > 0.0 && next < 1.0);
+            }
+            if !pending {
+                break;
+            }
+        }
+    }
 }
 
 #[cube]
@@ -209,7 +340,7 @@ fn peak(slots: &[f32]) -> f32 {
     let mut maximum = 0.0f32;
     let mut i = 0usize;
     while i < slots.len() {
-        maximum = maximum.max(slots[i]);
+        maximum = maximum.max(slots[i].abs());
         i += 1;
     }
     return maximum;
@@ -217,21 +348,36 @@ fn peak(slots: &[f32]) -> f32 {
 
 // A scan covers one whole weight matrix or one real board, never a batch maximum.
 #[cube(launch, no_contraction)]
-fn ff_scan(input: &[u16], g: &mut [f32], bad: &mut [u32]) {
+fn ff_scan(input: &[u16], g: &mut [f32], bad: &mut [u32], #[comptime] rotated: bool) {
     let unit = ABSOLUTE_POS % REDUCE;
     let groups = input.len() / g.len() / GROUP;
     let mut maximum = 0.0f32;
     let mut failures = 0u32;
     for step in 0..groups / REDUCE {
         let group = CUBE_POS * groups + step * REDUCE + unit;
-        for j in 0..GROUP {
-            let value = widen(input[group * GROUP + j]);
-            if invalid(value) {
-                failures += 1;
-            } else {
-                maximum = maximum.max(value.abs());
+        let mut values = Array::<f32>::new(GROUP);
+        gather(input, group, groups / 4, values.as_mut_slice(), rotated);
+        let mut rejected = 0u32;
+        if comptime!(rotated) {
+            // Reject the whole block before any butterfly, even for a single NaN.
+            for j in 0..GROUP {
+                rejected += select(invalid(values[j]), 1u32, 0u32);
+            }
+            if rejected == 0 {
+                rotate(values.as_mut_slice());
             }
         }
+        if rejected == 0 {
+            for j in 0..GROUP {
+                let value = values[j];
+                if invalid(value) {
+                    failures += 1;
+                } else {
+                    maximum = maximum.max(value.abs());
+                }
+            }
+        }
+        failures += rejected;
     }
     let mut maxima = Shared::<[f32]>::new_slice(REDUCE);
     maxima[unit] = maximum;
@@ -265,42 +411,89 @@ fn ff_totals(input: &[u32], out: &mut [u32], #[comptime] fields: usize) {
 }
 
 #[cube]
-fn load(input: &[u16], group: usize, values: &mut [f32]) -> f32 {
-    let mut maximum = 0.0f32;
-    for i in 0..GROUP {
-        let x = widen(input[group * GROUP + i]);
-        values[i] = x;
-        maximum = maximum.max(x.abs());
+fn load(input: &[u16], start: usize, stride: usize, values: &mut [f32]) {
+    let mut i = 0usize;
+    while i < GROUP {
+        values[i] = widen(input[start + i * stride]);
+        i += 1;
     }
-    return maximum;
+}
+
+#[cube]
+fn gather(
+    input: &[u16],
+    group: usize,
+    width: usize,
+    values: &mut [f32],
+    #[comptime] rotated: bool,
+) {
+    if comptime!(rotated) {
+        // Adjacent units read adjacent channels, one block of 16 squares each.
+        load(
+            input,
+            group / width * GROUP * width + group % width,
+            width,
+            values,
+        );
+    } else {
+        load(input, group * GROUP, 1usize, values);
+    }
+}
+
+#[cube]
+fn rotate(values: &mut [f32]) {
+    // Signs belong to source slots. Scale first to avoid overflowing valid sums.
+    let mut i = 0usize;
+    while i < GROUP {
+        values[i] *= select((0x7888usize >> i) & 1 == 0, 0.25f32, -0.25f32);
+        i += 1;
+    }
+    #[unroll]
+    for stage in 0..4usize {
+        let stride = 1usize << stage;
+        #[unroll]
+        for pair in 0..8usize {
+            let i = pair / stride * 2 * stride + pair % stride;
+            let a = values[i];
+            let b = values[i + stride];
+            values[i] = a + b;
+            values[i + stride] = a - b;
+        }
+    }
+}
+
+#[cube]
+fn quantize(
+    values: &[f32],
+    maximum: f32,
+    g: f32,
+    lower: &mut [u32],
+    p: &mut [f32],
+    counts: &mut [u32],
+) -> u8 {
+    let scale = e4m3::cast_from(local_scale(maximum, g));
+    let s = f32::cast_from(scale);
+    for i in 0..GROUP {
+        lower[i] = bracket(values[i], g, s, counts, p, i);
+    }
+    return scale.to_bits();
 }
 
 #[cube]
 fn pack(
     values: &[f32],
-    maximum: f32,
-    g: f32,
-    valid: bool,
+    lower: &[u32],
+    p: &[f32],
+    counts: &mut [u32],
     group: usize,
     codes: &mut [u32],
-    scales: &mut [u8],
-    counts: &mut [u32],
 ) {
-    let mut byte = 0u8;
-    let mut s = 0.0f32;
-    if valid {
-        let scale = e4m3::cast_from(local_scale(maximum, g));
-        byte = scale.to_bits();
-        s = f32::cast_from(scale);
-    }
-    scales[group] = byte;
     for word in 0..2usize {
         let mut bits = 0u32;
-        if valid {
-            for i in 0..8usize {
-                let code = encode(values[word * 8 + i], g, s, counts);
-                bits |= code << (4 * u32::cast_from(i));
-            }
+        for j in 0..8usize {
+            let i = word * 8 + j;
+            let code = encode(values[i], lower[i], p[i], counts);
+            bits |= code << (4 * u32::cast_from(j));
         }
         codes[group * 2 + word] = bits;
     }
@@ -328,6 +521,60 @@ fn publish(local: &[u32], counts: &mut [u32], #[comptime] units: usize) {
     }
 }
 
+#[cube]
+fn pack_board(
+    input: &[u16],
+    g: &[f32],
+    bad: &[u32],
+    draw: &[u32],
+    codes: &mut [u32],
+    scales: &mut [u8],
+    counts: &mut [u32],
+    #[comptime] rotated: bool,
+    #[comptime] gradient: bool,
+) {
+    let width = input.len() / g.len() / TILE;
+    let unit = ABSOLUTE_POS;
+    let board = unit / (4 * width);
+    let group = if comptime!(rotated) {
+        (board * width + unit % width) * 4 + unit / width % 4
+    } else {
+        unit
+    };
+    let mut values = Array::<f32>::new(GROUP);
+    let mut lower = Array::<u32>::new(GROUP);
+    let mut p = Array::<f32>::new(GROUP);
+    let mut local = Array::<u32>::new(2usize);
+    let mut byte = 0u8;
+    if bad[board] == 0 {
+        gather(input, unit, width, values.as_mut_slice(), rotated);
+        if comptime!(rotated) {
+            rotate(values.as_mut_slice());
+        }
+        byte = quantize(
+            values.as_slice(),
+            peak(values.as_slice()),
+            g[board],
+            lower.as_mut_slice(),
+            p.as_mut_slice(),
+            local.as_mut_slice(),
+        );
+        if comptime!(gradient) {
+            sample(p.as_mut_slice(), group, width, draw, rotated);
+        }
+    }
+    scales[group] = byte;
+    pack(
+        values.as_slice(),
+        lower.as_slice(),
+        p.as_slice(),
+        local.as_mut_slice(),
+        group,
+        codes,
+    );
+    publish(local.as_slice(), counts, UNITS);
+}
+
 #[cube(launch, no_contraction)]
 fn ff_inputs(
     input: &[u16],
@@ -336,27 +583,24 @@ fn ff_inputs(
     codes: &mut [u32],
     scales: &mut [u8],
     counts: &mut [u32],
+    #[comptime] rotated: bool,
 ) {
-    let group = ABSOLUTE_POS;
-    let board = group / (input.len() / g.len() / GROUP);
-    let valid = bad[board] == 0;
-    let mut values = Array::<f32>::new(GROUP);
-    let mut local = Array::<u32>::new(2usize);
-    let mut maximum = 0.0f32;
-    if valid {
-        maximum = load(input, group, values.as_mut_slice());
-    }
-    pack(
-        values.as_slice(),
-        maximum,
-        g[board],
-        valid,
-        group,
-        codes,
-        scales,
-        local.as_mut_slice(),
-    );
-    publish(local.as_slice(), counts, UNITS);
+    // No draw binding for X: the fourth slice is unused at expansion time.
+    pack_board(input, g, bad, bad, codes, scales, counts, rotated, false);
+}
+
+#[cube(launch, no_contraction)]
+fn ff_gradients(
+    input: &[u16],
+    g: &[f32],
+    bad: &[u32],
+    draw: &[u32],
+    codes: &mut [u32],
+    scales: &mut [u8],
+    counts: &mut [u32],
+    #[comptime] rotated: bool,
+) {
+    pack_board(input, g, bad, draw, codes, scales, counts, rotated, true);
 }
 
 #[cube(launch, no_contraction)]
@@ -366,19 +610,25 @@ fn ff_weights(
     bad: &[u32],
     codes: &mut [u32],
     scales: &mut [u8],
+    transposed: &mut [u32],
+    transposed_scales: &mut [u8],
     counts: &mut [u32],
     #[comptime] i: usize,
 ) {
-    // A plane shares one scale across all 16 rows of this 16x16 square.
+    // Two orientations read the same 16x16 square of original BF16 weights.
     let lane = ABSOLUTE_POS % PLANE;
     let tiles = i / GROUP;
-    let group = (CUBE_POS / tiles * GROUP + lane) * tiles + CUBE_POS % tiles;
     let valid = bad[0] == 0;
+    let row = CUBE_POS / tiles;
+    let col = CUBE_POS % tiles;
     let mut values = Array::<f32>::new(GROUP);
-    let mut local = Array::<u32>::new(2usize);
     let mut maximum = 0.0f32;
-    if valid && lane < GROUP {
-        maximum = load(input, group, values.as_mut_slice());
+    if valid {
+        let base = (row * i + col) * GROUP;
+        let stride = select(lane < GROUP, 1usize, i);
+        let offset = select(lane < GROUP, lane * i, lane % GROUP);
+        load(input, base + offset, stride, values.as_mut_slice());
+        maximum = peak(values.as_slice());
     }
     let mut maxima = Shared::<[f32]>::new_slice(PLANE);
     maxima[lane] = maximum;
@@ -389,17 +639,45 @@ fn ff_weights(
         maxima[0] = result;
     }
     sync_cube();
-    if lane < GROUP {
-        pack(
+    let mut lower = Array::<u32>::new(GROUP);
+    let mut p = Array::<f32>::new(GROUP);
+    let mut local = Array::<u32>::new(2usize);
+    let mut byte = 0u8;
+    if valid {
+        byte = quantize(
             values.as_slice(),
             maxima[0],
             g[0],
-            valid,
-            group,
-            codes,
-            scales,
+            lower.as_mut_slice(),
+            p.as_mut_slice(),
             local.as_mut_slice(),
         );
+    }
+    if lane < GROUP {
+        let group = (row * GROUP + lane) * tiles + col;
+        scales[group] = byte;
+        pack(
+            values.as_slice(),
+            lower.as_slice(),
+            p.as_slice(),
+            local.as_mut_slice(),
+            group,
+            codes,
+        );
+    } else {
+        let group = (col * GROUP + lane % GROUP) * (2 * tiles) + row;
+        transposed_scales[group] = byte;
+        pack(
+            values.as_slice(),
+            lower.as_slice(),
+            p.as_slice(),
+            local.as_mut_slice(),
+            group,
+            transposed,
+        );
+        // Count W once, in its original orientation.
+        local[0] = 0u32;
+        local[1] = 0u32;
     }
     publish(local.as_slice(), counts, PLANE);
 }
@@ -415,6 +693,12 @@ mod tests {
     use cubecl::ir::dialect::matrix::MmaManualScaledOp;
     use cubecl::ir::prelude::Op;
     use cubecl::ir::rewrite::visit_all_ops_of_type;
+
+    fn nearest(x: f32, g: f32, s: f32, counts: &mut [u32]) -> u32 {
+        let mut p = [0.0];
+        let lower = bracket(x, g, s, counts, &mut p, 0);
+        return encode(x, lower, p[0], counts);
+    }
 
     #[test]
     fn scales_and_codes() {
@@ -454,8 +738,8 @@ mod tests {
                 (tie, even),
                 (tie.next_up(), lower.strict_add(1)),
             ] {
-                assert_eq!(encode(x, 1.0, 1.0, &mut [0; 2]), code, "{x}");
-                assert_eq!(encode(-x, 1.0, 1.0, &mut [0; 2]), code | 8, "-{x}");
+                assert_eq!(nearest(x, 1.0, 1.0, &mut [0; 2]), code, "{x}");
+                assert_eq!(nearest(-x, 1.0, 1.0, &mut [0; 2]), code | 8, "-{x}");
             }
         }
         for (x, scale, code, counts) in [
@@ -467,14 +751,14 @@ mod tests {
             (17.0, 16.0, 7, [0, 1]), // 17*6/16 = 6.375 before clipping.
         ] {
             let mut actual = [0; 2];
-            assert_eq!(encode(x, g, scale, &mut actual), code, "{x} {scale}");
+            assert_eq!(nearest(x, g, scale, &mut actual), code, "{x} {scale}");
             assert_eq!(actual, counts, "{x} {scale}");
         }
         // Multiplying by the rounded reciprocal of 28 would round up to the tie at 1.75.
         let g = outer(1.078_125);
         let s = e4m3::from_f32(local_scale(69.0 / 1024.0, g)).to_f32();
         assert_eq!(s.to_bits(), 28.0f32.to_bits());
-        assert_eq!(encode(161.0 / 8192.0, g, s, &mut [0; 2]), 3);
+        assert_eq!(nearest(161.0 / 8192.0, g, s, &mut [0; 2]), 3);
     }
 
     #[test]
@@ -503,7 +787,137 @@ mod tests {
         }
     }
 
-    const PRODUCTS: [(usize, usize); 2] = [(256, 512), (1024, 2048)];
+    #[test]
+    fn rotates_square_blocks() {
+        let signs = [
+            1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0, 1.0,
+        ];
+        let mut concentrated = [0.0; GROUP];
+        concentrated[0] = 4.0;
+        let largest = f32::from_bits(0x7f7f_0000);
+        let signed = signs.map(|x| x * largest);
+        let mut impulse = [0.0; GROUP];
+        impulse[0] = f32::from_bits(0x0001_0000);
+        for (case, mut values, expected) in [
+            ("constant", [1.0; GROUP], signs),
+            ("concentrated", signs, concentrated),
+            ("largest", [largest; GROUP], signed),
+            ("tiny", impulse, [f32::from_bits(0x0000_4000); GROUP]),
+            (
+                "order",
+                [
+                    0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14., 15.,
+                ],
+                [
+                    0., 2., 1., -3., 8., 10., 9., -11., 4., 6., 5., -7., -12., -14., -13., 15.,
+                ],
+            ),
+        ] {
+            rotate(&mut values);
+            assert_eq!(
+                values.map(f32::to_bits),
+                expected.map(f32::to_bits),
+                "{case}"
+            );
+        }
+        let mut overflow = signed;
+        rotate(&mut overflow);
+        assert!(invalid(overflow[0]));
+        // At stride one the 1 is lost; summing the opposite powers first gives 1/4.
+        let mut cancellation = [0.0; GROUP];
+        cancellation[0] = 33_554_432.0;
+        cancellation[1] = 1.0;
+        cancellation[2] = -33_554_432.0;
+        rotate(&mut cancellation);
+        assert_eq!(cancellation[0].to_bits(), 0);
+    }
+
+    #[test]
+    fn replays_gradient_draws() {
+        // Random123 v1.14.0 philox4x32 10, then first and last dW quartets.
+        for (counter, key, expected) in [
+            (
+                [0; 4],
+                [0; 2],
+                [0x6627_e8d5, 0xe169_c58d, 0xbc57_ac4c, 0x9b00_dbd8],
+            ),
+            (
+                [WORD; 4],
+                [WORD; 2],
+                [0x408f_276d, 0x41c8_3b0e, 0xa20b_c7c6, 0x6d54_51fd],
+            ),
+            (
+                [0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344],
+                [0xa409_3822, 0x299f_31d0],
+                [0xd16c_fe09, 0x94fd_cceb, 0x5001_e420, 0x2412_6ea1],
+            ),
+            (
+                [u64::from(tag(512, 0, 0, 0, true)), 0, 0, 0],
+                [0; 2],
+                [0xafe7_44ba, 0x321a_fe1f, 0x89b7_0e82, 0xc044_4372],
+            ),
+            (
+                [u64::from(tag(512, 32_764, 2, 2, true)), 1, 0x7fff, 0],
+                [11, 22],
+                [0x53e9_c0ba, 0x899b_6506, 0xc922_cb3b, 0xd7f2_8924],
+            ),
+            (
+                [
+                    u64::from(tag(2048, 131_068, 10, 3, true)),
+                    WORD,
+                    0x1234_5678,
+                    0x9abc_def0,
+                ],
+                [1, 2],
+                [0x46a2_caca, 0xda54_b811, 0xc824_5eb1, 0x45c3_20b6],
+            ),
+        ] {
+            let mut words = counter;
+            philox(&mut words, key[0], key[1]);
+            assert_eq!(words, expected, "{counter:x?} {key:x?}");
+        }
+        for (slot, bits, high) in [(0, 0x3ecc_4fd2, false), (4, 0x3f78_e4cd, true)] {
+            let base = tag(512, slot, 0, 0, false);
+            let mut p = f32::from_bits(bits);
+            for digit in 0..2 {
+                let mut words = [u64::from(base | (digit << 23)), 0, 0, 0];
+                philox(&mut words, 0, 0);
+                p = prefix(p, u32::try_from(words[0]).unwrap());
+                if digit == 0 {
+                    assert_eq!(p.to_bits(), 0.5f32.to_bits(), "{slot}");
+                }
+            }
+            assert_eq!(p > 0.5, high, "{slot}");
+        }
+        let mut p = f32::from_bits(1);
+        for _ in 0..6 {
+            p = prefix(p, 0);
+        }
+        assert_eq!(prefix(p, 0).to_bits(), 1.0f32.to_bits());
+        assert_eq!(prefix(p, 0x0020_0000).to_bits(), 0);
+
+        for (rotated, expected) in [(false, 32_780), (true, 32_813)] {
+            let mut promotions = 0u32;
+            for occurrence in 0..16_384u64 {
+                let mut words = [u64::from(tag(512, 0, 0, 0, rotated)), 0, occurrence, 0];
+                philox(&mut words, 0, 0);
+                for word in words {
+                    let p = prefix(0.5, u32::try_from(word).unwrap());
+                    promotions = promotions.strict_add(u32::from(p > 0.5));
+                }
+            }
+            assert_eq!(promotions, expected, "rotated={rotated}");
+        }
+    }
+
+    const PRODUCTS: [(usize, usize); 6] = [
+        (256, 512),
+        (1024, 2048),
+        (512, 256),
+        (2048, 1024),
+        (64, 256),
+        (64, 1024),
+    ];
 
     fn product(depth: usize, n: usize) -> KernelDefinition {
         let (settings, device, target) = setup(128);
@@ -556,29 +970,57 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn lowers_packs_to_sm120() {
-        let (settings, device, target) = setup(256);
-        let scan = ff_scan::FfScan::new(settings, device, target, BUFFER, BUFFER, BUFFER);
-        compile(
-            define_kernel(&scan).unwrap(),
-            &[ReadOnly, WriteOnly, WriteOnly],
-        );
+        let one_input = [ReadOnly, WriteOnly, WriteOnly];
+        for rotated in [false, true] {
+            let (settings, device, target) = setup(256);
+            let scan =
+                ff_scan::FfScan::new(settings, device, target, BUFFER, BUFFER, BUFFER, rotated);
+            println!("ff_scan rotated={rotated}");
+            compile(define_kernel(&scan).unwrap(), &one_input);
 
-        let (settings, device, target) = setup(128);
-        let inputs = ff_inputs::FfInputs::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-        );
-        let packing = [
-            ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly,
-        ];
-        compile(define_kernel(&inputs).unwrap(), &packing);
+            let (settings, device, target) = setup(128);
+            let inputs = ff_inputs::FfInputs::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, rotated,
+            );
+            println!("ff_inputs rotated={rotated}");
+            compile(
+                define_kernel(&inputs).unwrap(),
+                &[
+                    ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly,
+                ],
+            );
+
+            let (settings, device, target) = setup(128);
+            let gradients = ff_gradients::FfGradients::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                rotated,
+            );
+            println!("ff_gradients rotated={rotated}");
+            compile(
+                define_kernel(&gradients).unwrap(),
+                &[
+                    ReadOnly, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly,
+                ],
+            );
+        }
         for i in [256, 1024] {
             let (settings, device, target) = setup(32);
             let weights = ff_weights::FfWeights::new(
-                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, i,
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                BUFFER, i,
             );
             println!("ff_weights i={i}");
-            compile(define_kernel(&weights).unwrap(), &packing);
+            compile(
+                define_kernel(&weights).unwrap(),
+                &[
+                    ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly, WriteOnly,
+                    WriteOnly,
+                ],
+            );
         }
+        let (settings, device, target) = setup(128);
+        let merge = ff_merge::FfMerge::new(settings, device, target, BUFFER, BUFFER, BUFFER);
+        compile(define_kernel(&merge).unwrap(), &one_input);
         let (settings, device, target) = setup(128);
         let factors = ff_factors::FfFactors::new(settings, device, target, BUFFER, BUFFER, BUFFER);
         compile(
