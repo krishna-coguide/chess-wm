@@ -1241,16 +1241,6 @@ impl Dispatch {
         return Ok((out, inv, Some(scan)));
     }
 
-    pub(crate) fn skip(
-        &mut self,
-        x: &TensorHandle,
-        update: &TensorHandle,
-    ) -> io::Result<TensorHandle> {
-        let out = self.empty::<u16>(x.shape()[0])?;
-        self.then(update, Then::Skip(x, &out))?;
-        return Ok(out);
-    }
-
     // BF16 feedback of whole boards with both scans of its packs.
     fn cast_scanned(
         &mut self,
