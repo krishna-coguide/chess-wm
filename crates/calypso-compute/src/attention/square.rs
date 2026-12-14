@@ -324,6 +324,45 @@ fn load_reverse(
     landed.arrive_and_wait();
 }
 
+// Fresh centered scores before any map bias, as maps::fresh.
+#[cube]
+fn store_centered(a: &Array<f32>, out: &mut [f32], target: usize) -> f32 {
+    let mut probe = 0.0f32;
+    #[unroll]
+    for row in 0..2usize {
+        let mut total = 0.0f32;
+        #[unroll]
+        for j in 0..16usize {
+            total += a[row * 16 + j];
+        }
+        let mean = sum(total) / 64.0;
+        #[unroll]
+        for j in 0..16usize {
+            let i = row * 16 + j;
+            let centered = a[i] - mean;
+            out[target + rest(WIDTH, i)] = centered;
+            probe += centered * 0.0;
+        }
+    }
+    return probe;
+}
+
+#[cube]
+fn store_f32(values: &Array<f32>, out: &mut [f32], target: usize) {
+    #[unroll]
+    for i in 0..32usize {
+        out[target + rest(WIDTH, i)] = values[i];
+    }
+}
+
+#[cube]
+fn add_f32(values: &mut Array<f32>, extra: &[f32], target: usize) {
+    #[unroll]
+    for i in 0..32usize {
+        values[i] += extra[target + rest(WIDTH, i)];
+    }
+}
+
 // Each cube's in-order board sum of FP32 dS, in the dS layout
 // [stripe, query, head, key] for attn_shift.
 #[cube]
@@ -488,6 +527,66 @@ pub(crate) fn attn_square_map(
             copy_map(map, base, width, saved, target);
         }
         probe += softmax_rows(&mut a);
+        probe += read(&a, stage.as_slice(), &landed, y, base, width);
+        board += stripes;
+    }
+    report(invalid(probe), bad, UNITS);
+}
+
+// As attn_square_map for a route block. Bank heads also write their fresh
+// centered scores SC and their probabilities A, compact, for the map write
+// and transport.
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_square_route(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    shift: &[f32],
+    map: &[u16],
+    saved: &mut [u16],
+    sc: &mut [f32],
+    a_bank: &mut [f32],
+    y: &mut [u16],
+    bad: &mut [u32],
+    #[comptime] bank: usize,
+) {
+    let heads = shift.len() / OFFSETS;
+    let width = heads * CHANNELS;
+    let head = CUBE_POS % heads;
+    let biased = head * CHANNELS / WIDTH == bank;
+    let stripes = CUBE_COUNT / heads;
+    let boards = y.len() / (KEYS * width);
+    let mut stage = Shared::<[u16]>::new_aligned_slice(3 * PADDED, 16usize);
+    let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
+    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    table(shift, head, slots.as_mut_slice());
+    let mut probe = 0.0f32;
+    let mut board = CUBE_POS / heads;
+    while board < boards {
+        let first = board * KEYS * width + head * CHANNELS;
+        let base = row_base(first, width);
+        let target = row_base(board * KEYS * WIDTH + head * CHANNELS % WIDTH, WIDTH);
+        let mut a = Array::<f32>::new(32usize);
+        probe += scores(
+            q,
+            k,
+            v,
+            first,
+            width,
+            stage.as_mut_slice(),
+            &landed,
+            slots.as_slice(),
+            &mut a,
+        );
+        if biased {
+            probe += store_centered(&a, sc, target);
+            bias_rows(&mut a, map, base, width);
+            copy_map(map, base, width, saved, target);
+        }
+        probe += softmax_rows(&mut a);
+        if biased {
+            store_f32(&a, a_bank, target);
+        }
         probe += read(&a, stage.as_slice(), &landed, y, base, width);
         board += stripes;
     }
@@ -678,10 +777,100 @@ pub(crate) fn attn_square_map_backward(
         );
         correct(&a, &mut z);
         if biased {
-            #[unroll]
-            for i in 0..32usize {
-                ds[target + rest(WIDTH, i)] = z[i];
-            }
+            store_f32(&z, ds, target);
+        }
+        #[unroll]
+        for i in 0..32usize {
+            total[i] += z[i];
+        }
+        probe += products(
+            &a,
+            &z,
+            stage.as_mut_slice(),
+            dq,
+            dk,
+            dv,
+            row_base(first, width),
+            width,
+        );
+        board += stripes;
+    }
+    let base = row_base(stripe * KEYS * width + head * CHANNELS, width);
+    probe += store_parts(&total, parts, base, width);
+    report(invalid(probe), bad, UNITS);
+}
+
+// As attn_square_map_backward for a route block. Bank heads add the
+// transport feedback X to Z before the softmax reverse and write dS before
+// adding the direct score feedback GC.
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_square_route_backward(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    shift: &[f32],
+    saved: &[u16],
+    x: &[f32],
+    gc: &[f32],
+    dy: &[u16],
+    dq: &mut [u16],
+    dk: &mut [u16],
+    dv: &mut [u16],
+    parts: &mut [f32],
+    ds: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] bank: usize,
+) {
+    let heads = shift.len() / OFFSETS;
+    let width = heads * CHANNELS;
+    let head = CUBE_POS % heads;
+    let biased = head * CHANNELS / WIDTH == bank;
+    let stripe = CUBE_POS / heads;
+    let stripes = CUBE_COUNT / heads;
+    let boards = dq.len() / (KEYS * width);
+    let mut stage = Shared::<[u16]>::new_aligned_slice(4 * PADDED, 16usize);
+    let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
+    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    table(shift, head, slots.as_mut_slice());
+    let mut probe = 0.0f32;
+    let mut total = Array::<f32>::new(32usize);
+    #[unroll]
+    for i in 0..32usize {
+        total[i] = 0.0;
+    }
+    let mut board = stripe;
+    while board < boards {
+        let first = board * KEYS * width + head * CHANNELS;
+        let target = row_base(board * KEYS * WIDTH + head * CHANNELS % WIDTH, WIDTH);
+        load_reverse(q, k, dy, v, first, width, stage.as_mut_slice(), &landed);
+        let mut a = Array::<f32>::new(32usize);
+        tile(
+            &stage[0..PADDED],
+            &stage[PADDED..2 * PADDED],
+            &mut a,
+            false,
+            false,
+        );
+        probe += shift_rows(&mut a, slots.as_slice());
+        if biased {
+            bias_rows(&mut a, saved, target, WIDTH);
+        }
+        probe += softmax_rows(&mut a);
+        let mut z = Array::<f32>::new(32usize);
+        tile(
+            &stage[2 * PADDED..3 * PADDED],
+            &stage[3 * PADDED..4 * PADDED],
+            &mut z,
+            false,
+            false,
+        );
+        if biased {
+            add_f32(&mut z, x, target);
+        }
+        correct(&a, &mut z);
+        if biased {
+            store_f32(&z, ds, target);
+            add_f32(&mut z, gc, target);
         }
         #[unroll]
         for i in 0..32usize {

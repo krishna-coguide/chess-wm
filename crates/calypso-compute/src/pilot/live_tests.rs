@@ -125,6 +125,8 @@ fn check_bank(d: &mut Dispatch) {
     let n = 2 * 64 * 1024;
     let row = 70usize.strict_mul(1024);
     let active = row.strict_add(512);
+    // Board 1, query 6, bank head 0, key 0 in the compact bank layout.
+    let bank = 64 * 256 + 6 * 256;
     let others = [0, 256, 768].map(|i| row.strict_add(i));
     let mut e = vec![0u16; n];
     let mut h = vec![0.0f32; n];
@@ -134,47 +136,46 @@ fn check_bank(d: &mut Dispatch) {
     }
     let compact = d.upload(vec![4u32]).unwrap();
     let shift = d.zeros(16 * 225).unwrap();
-    let a = d.zeros(n).unwrap();
     let e = d.upload(e).unwrap();
-    let next = d.normalize(&compact, &shift, &a, Some((e, 2))).unwrap();
-    // Use reads key 0 of V in channel 0 of the four impulse heads.
+    // Zero Q and K. Both blocks read key 0 of V in channel 0 of the four
+    // impulse heads.
     let qk = d.upload(vec![0u16; n]).unwrap();
     let mut v = vec![0u16; n];
     for i in others.into_iter().chain([active]) {
         v[i - 6 * 1024] = 0x3f80;
     }
     let v = d.upload(v).unwrap();
+    let [_, _, sc, a] = d.board_route(&shift, &qk, &qk, &v, &e, 2).unwrap();
+    let next = d.route_map(&compact, &a, &sc, e, 2).unwrap();
     let (y, saved) = d.board_map(&shift, &qk, &qk, &v, &next.e, 2).unwrap();
-    let heads = d.upload(vec![16u32]).unwrap();
     let h = d.upload(h).unwrap();
-    let z = d.zeros(n).unwrap();
     let b = d.zeros(n / 4).unwrap();
-    d.map_backward(&heads, &a, &z, &b, &next.t, &h, &next.transport.unwrap())
-        .unwrap();
+    let transport = next.transport.as_ref().unwrap();
+    let [x, gc, df] = d.route_feedback(&b, &next.t, &h, transport).unwrap();
+    // The route's softmax reverse with zero dY V, as its fused kernel does.
+    d.backward(&compact, &a, &x, n / 4 / KEYS).unwrap();
+    d.map_backward(&df, &h, &x, 2).unwrap();
     d.read_totals().unwrap();
     let bytes = d.client.read_one(next.e.handle).unwrap();
     let e = u16::from_bytes(&bytes);
     let de = d.read_values(&h).unwrap();
-    let ds = d.read_values(&z).unwrap();
+    let ds = d.read_values(&x).unwrap()[bank] + d.read_values(&gc).unwrap()[bank];
     assert_eq!(e[active], 0x3f00);
     // With partner 9 uniform and receiving no feedback, only the half
     // carry and the centered half through tanh(0) reach head 8.
     assert_eq!(de[active].to_bits(), 0.5f32.to_bits());
-    assert_eq!(ds[active].to_bits(), (63.0f32 / 128.0).to_bits());
+    assert_eq!(ds.to_bits(), (63.0f32 / 128.0).to_bits());
     for i in others {
         assert_eq!(e[i], 0x3f80, "{i}");
         assert_eq!(de[i].to_bits(), 1.0f32.to_bits(), "{i}");
-        assert_eq!(ds[i].to_bits(), 0, "{i}");
     }
     let p = d.read_values(&a).unwrap();
-    assert!(p[active] > p[active.strict_add(1)]);
+    assert!(p[bank] > p[bank.strict_add(1)]);
     let y = u16::from_bytes(&d.client.read_one(y.handle).unwrap()).to_vec();
     let saved = u16::from_bytes(&d.client.read_one(saved.handle).unwrap()).to_vec();
-    // Board 1, query 6, bank head 0, key 0 in the compact copy.
-    assert_eq!(saved[64 * 256 + 6 * 256], 0x3f00);
+    assert_eq!(saved[bank], 0x3f00);
     assert!(y[active] > 0x3c80 && y[active] < 0x3f80, "{}", y[active]);
     for i in others {
-        assert_eq!(p[i].to_bits(), (1.0f32 / 64.0).to_bits(), "{i}");
         assert_eq!(y[i], 0x3c80, "{i}");
     }
 }
@@ -221,11 +222,14 @@ fn check_maps(d: &mut Dispatch) {
     let t = d.upload(t).unwrap();
     let h = d.upload(h).unwrap();
     let b = d.upload(b).unwrap();
-    let z = d.zeros(n).unwrap();
-    d.map_backward(&heads, &a, &z, &b, &t, &h, &transport)
-        .unwrap();
+    let [x, gc, df] = d.route_feedback(&b, &t, &h, &transport).unwrap();
+    // The route's softmax reverse with zero dY V, as its fused kernel does.
+    d.backward(&heads, &a, &x, n / KEYS).unwrap();
+    d.map_backward(&df, &h, &x, 0).unwrap();
     d.read_totals().unwrap();
-    let ds = d.read_values(&z).unwrap();
+    let gc = d.read_values(&gc).unwrap();
+    let ds = d.read_values(&x).unwrap();
+    let ds = ds.iter().zip(&gc).map(|(x, g)| x + g).collect::<Vec<_>>();
     let de = d.read_values(&h).unwrap();
     // Partner and own dR impulses give B=(3/128)(125/128)(63/8192).
     // The own dS subtracts 1/32; odd J transposes into row 2, not 6.

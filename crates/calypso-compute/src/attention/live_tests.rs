@@ -165,10 +165,10 @@ fn pilot_board(client: Client) {
 }
 
 // The pilot_board inputs on each of three boards. Two stripes put boards 0
-// and 2 in one cube per head and leave board 1 alone in the other.
-// The pilot_board inputs on each of three boards. Two stripes put boards 0
-// and 2 in one cube per head and leave board 1 alone in the other. With a
-// map, its -2 at a1-h8 takes over the shift's -1 there; Pilot has one bank.
+// and 2 in one cube per head and leave board 1 alone in the other. A map's
+// -2 at a1-h8 takes over the shift's -1 there; Pilot has one bank. A route
+// also adds X = 1 at a1-h8 before the softmax reverse, doubling dS, and
+// GC = 2/4096 at a1-f1 after it, cancelling dS there.
 fn pilot_square(client: Client) {
     const D: usize = 256;
     const N: usize = KEYS * D;
@@ -185,7 +185,16 @@ fn pilot_square(client: Client) {
         }
         return values;
     };
-    for mapped in [false, true] {
+    let wide = |cells: &[(usize, f32)]| {
+        let mut values = vec![0.0f32; BOARDS * N];
+        for board in 0..BOARDS {
+            for &(i, value) in cells {
+                values[board * N + i] = value;
+            }
+        }
+        return values;
+    };
+    for (mapped, route) in [(false, false), (true, false), (true, true)] {
         let mut trial = Trial::new(client.clone());
         let units = CubeDim::new_1d(128);
         let cubes = grid(4 * STRIPES);
@@ -195,18 +204,58 @@ fn pilot_square(client: Client) {
         let dy = boards(&[(0, 0x3f80)]);
         let map = boards(&[(63, 0xc000)]);
         let [q, k, v, dy, map] = [q, k, v, dy, map].map(|values| trial.upload(values));
+        let x = trial.upload(wide(&[(63, 1.0)]));
+        let gc = trial.upload(wide(&[(5, 2.0 / 4096.0)]));
         let mut shift = vec![0.0f32; SHIFTS];
         if !mapped {
             shift[224] = -1.0;
         }
         let shift = trial.upload(shift);
         let [y, dq, dk, dv, saved] = [(); 5].map(|()| trial.upload(vec![0x7fc0u16; BOARDS * N]));
-        let [parts, ds] = [STRIPES, BOARDS].map(|n| trial.upload(vec![f32::NAN; n * N]));
+        let [parts, ds, sc, a] =
+            [STRIPES, BOARDS, BOARDS, BOARDS].map(|n| trial.upload(vec![f32::NAN; n * N]));
         let grad = trial.upload(vec![0.0f32; SHIFTS]);
         let [by, bd] = [(); 2].map(|()| trial.status(4 * STRIPES, 1, 1));
         let bg = trial.status(SHIFTS, 1, 1);
         trial.wait();
-        if mapped {
+        if route {
+            square::attn_square_route::launch(
+                &client,
+                cubes.clone(),
+                units,
+                arg(&q),
+                arg(&k),
+                arg(&v),
+                arg(&shift),
+                arg(&map),
+                arg(&saved),
+                arg(&sc),
+                arg(&a),
+                arg(&y),
+                arg(&by),
+                0,
+            );
+            square::attn_square_route_backward::launch(
+                &client,
+                cubes,
+                units,
+                arg(&q),
+                arg(&k),
+                arg(&v),
+                arg(&shift),
+                arg(&saved),
+                arg(&x),
+                arg(&gc),
+                arg(&dy),
+                arg(&dq),
+                arg(&dk),
+                arg(&dv),
+                arg(&parts),
+                arg(&ds),
+                arg(&bd),
+                0,
+            );
+        } else if mapped {
             square::attn_square_map::launch(
                 &client,
                 cubes.clone(),
@@ -279,8 +328,9 @@ fn pilot_square(client: Client) {
 
         // The bias cancels 8/8, so A is 1/64 as in pilot_board. Same values
         // on every board; the shift gradient adds all three.
-        let corner = 63.0 / 4096.0;
-        let other = -1.0 / 4096.0;
+        let scale = if route { 2.0 } else { 1.0 };
+        let corner = scale * 63.0 / 4096.0;
+        let other = -scale / 4096.0;
         let read = |tensor| {
             return trial
                 .read::<u16>(tensor)
@@ -301,20 +351,20 @@ fn pilot_square(client: Client) {
         exact("dK", &read(&dk), |i| {
             if i % N == LAST + 1 {
                 corner / 8.0
+            } else if route && i % N == 5 * D + 1 {
+                0.0
             } else if i % D == 1 {
                 other / 8.0
             } else {
                 0.0
             }
         });
-        let ds_expected = |i: usize| match i % N {
-            63 => corner,
-            i if i < 63 => other,
-            _ => 0.0,
-        };
+        // a1-f1 is offset (7, 12).
         exact("shift", &trial.read(&grad), |i| {
             if i == 224 {
                 3.0 * corner
+            } else if route && i == 117 {
+                0.0
             } else if (7..15).contains(&(i / 15)) && i % 15 >= 7 {
                 3.0 * other
             } else {
@@ -327,10 +377,23 @@ fn pilot_square(client: Client) {
                 &read(&saved),
                 |i| if i % N == 63 { -2.0 } else { 0.0 },
             );
-            exact("dS", &trial.read(&ds), ds_expected);
+            exact("dS", &trial.read(&ds), |i| match i % N {
+                63 => corner,
+                i if i < 63 => other,
+                _ => 0.0,
+            });
+        }
+        if route {
+            // Fresh a1 scores are 1 at h8 and 0 elsewhere: mean 1/64.
+            exact("SC", &trial.read(&sc), |i| match i % N {
+                63 => 63.0 / 64.0,
+                i if i < 63 => -1.0 / 64.0,
+                _ => 0.0,
+            });
+            exact("A", &trial.read(&a), |_| 1.0 / 64.0);
         }
     }
-    println!("Pilot square: checked three boards in two stripes, with and without a map");
+    println!("Pilot square: checked three boards in two stripes, with a map and a route");
 }
 
 fn pilot_cross(client: Client) {
