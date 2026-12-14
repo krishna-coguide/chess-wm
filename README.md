@@ -350,8 +350,8 @@ control its `UCI_Elo` is calibrated at (anchored to CCRL 40/4, see the
 [Stockfish UCI wiki](https://official-stockfish.github.io/docs/stockfish-wiki/UCI-Protocol-and-Stockfish-Commands.html)).
 Calypso gets a day plus a minute per move and never needs it. Concurrency
 defaults to 6 games. The result lines (wins, draws, losses, points and Elo
-difference with a 95% interval) go to stdout and the games to
-`match.pgn`.
+difference with a 95% interval) go to stdout, the games to `match.pgn`
+and engine traffic with each Calypso move's CUDA pool size to `match.log`.
 
 Ladder: 20 pairs at `UCI_Elo` 1500, 2000 and 2500 with the ladder book.
 When the 2500 score is at least 40%, play 200 pairs at 2500 with the

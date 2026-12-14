@@ -50,7 +50,8 @@ let
         -engine name="stockfish-$elo" cmd=${lib.getExe stockfish} tc=120+1 option.Threads=1 \
         option.Hash=16 option.UCI_LimitStrength=true option.UCI_Elo="$elo" \
         "''${openings[@]}" -rounds "$pairs" -concurrency "$concurrency" \
-        -pgnout file=match.pgn -startup-ms 600000 -autosaveinterval 0
+        -pgnout file=match.pgn -log file=match.log level=info engine=true \
+        -startup-ms 600000 -autosaveinterval 0
     '';
   };
   environment = ''
