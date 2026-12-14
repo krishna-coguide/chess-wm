@@ -20,11 +20,21 @@ use std::io::{self, ErrorKind};
 pub(crate) struct Dispatch {
     pub(crate) client: Client,
     pub(crate) size: Size,
+    pub(super) first_root: u32,
     writes: Vec<Handle>,
     statuses: Vec<(TensorHandle, Option<u32>)>,
     totals: Vec<(Handle, Option<u32>)>,
     pub(crate) underflows: u64,
     pub(crate) clips: u64,
+}
+
+// Keep sixteen allocation sizes per doubling for reuse across uneven passes.
+fn padded(n: usize) -> usize {
+    let mut step = 1usize;
+    while n > step.strict_mul(32) {
+        step = step.strict_mul(2);
+    }
+    return n.div_ceil(step).strict_mul(step);
 }
 
 pub(crate) fn threads(units: usize) -> u32 {
@@ -93,6 +103,7 @@ impl Dispatch {
         return Ok(Self {
             client: client.clone(),
             size,
+            first_root: 0,
             writes: Vec::new(),
             statuses: Vec::new(),
             totals: Vec::new(),
@@ -179,8 +190,14 @@ impl Dispatch {
     }
 
     pub(crate) fn empty<T: CubeElement>(&mut self, n: usize) -> io::Result<TensorHandle> {
-        let bytes = self.bytes::<T>(n)?;
-        return self.bind::<T>(self.client.empty(bytes), n, bytes);
+        let capacity = match self.size {
+            Size::Pilot => n,
+            Size::Xl => padded(n),
+        };
+        let bytes = self.bytes::<T>(capacity)?;
+        let used = n.strict_mul(size_of::<T>());
+        let trim = u64::try_from(bytes.strict_sub(used)).expect("tensor bytes fit in u64");
+        return self.bind::<T>(self.client.empty(bytes).offset_end(trim), n, used);
     }
 
     pub(crate) fn upload<T: CubeElement>(&mut self, values: Vec<T>) -> io::Result<TensorHandle> {
@@ -230,40 +247,73 @@ impl Dispatch {
         return Ok(());
     }
 
-    // A failed candidate must be discarded, never published or reused.
-    pub(crate) fn read_totals(&mut self) -> io::Result<()> {
+    // Read all folded evidence together with the FP32 results for this phase.
+    // Even a veto must consume the entire batch and check every record's shape.
+    pub(super) fn read_phase(&mut self, values: &[TensorHandle]) -> io::Result<Option<Vec<f32>>> {
+        let result = self.read_checked(values);
+        self.totals.clear();
+        return result;
+    }
+
+    fn read_checked(&mut self, values: &[TensorHandle]) -> io::Result<Option<Vec<f32>>> {
         self.sync_writes()?;
         if self.totals.is_empty() {
             return Err(ErrorKind::InvalidData.into());
         }
-        let handles = self.totals.iter().map(|(h, _)| h.clone()).collect();
+        let handles = self
+            .totals
+            .iter()
+            .map(|(h, _)| h.clone())
+            .chain(values.iter().map(|v| v.handle.clone()))
+            .collect();
         let results = self.client.read(handles).map_err(io::Error::other)?;
-        if results.len() != self.totals.len() {
+        if results.len() != self.totals.len().strict_add(values.len()) {
             return Err(ErrorKind::UnexpectedEof.into());
         }
         let mut underflows = self.underflows;
         let mut clips = self.clips;
-        for (bytes, (_, limit)) in results.into_iter().zip(&self.totals) {
-            let (low, high) = read_status(&bytes, *limit)?;
+        let mut veto = false;
+        for (bytes, (_, limit)) in results.iter().zip(&self.totals) {
+            let (bad, low, high) = read_status(bytes, *limit)?;
+            veto |= bad;
             underflows = underflows.strict_add(low);
             clips = clips.strict_add(high);
         }
+        let mut output = Vec::new();
+        for (bytes, v) in results[self.totals.len()..].iter().zip(values) {
+            if bytes.len() != v.shape()[0].strict_mul(size_of::<f32>())
+                || v.dtype != f32::cube_type()
+            {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            output.extend_from_slice(f32::from_bytes(bytes));
+        }
+        if veto || output.iter().any(|x| !x.is_finite()) {
+            return Ok(None);
+        }
         self.underflows = underflows;
         self.clips = clips;
-        self.totals.clear();
+        return Ok(Some(output));
+    }
+
+    // For scoring or after mutation even a numeric failure is fatal.
+    pub(crate) fn read_totals(&mut self) -> io::Result<()> {
+        self.read_phase(&[])?.ok_or(ErrorKind::InvalidData)?;
         return Ok(());
     }
 }
 
 // A pack reports underflows then clips, each bounded by its scalar count.
-// Every other producer must report exactly one zero after folding.
-fn read_status(bytes: &[u8], limit: Option<u32>) -> io::Result<(u64, u64)> {
+// Every other producer folds one field with at most 2^30 events (ff_totals).
+fn read_status(bytes: &[u8], limit: Option<u32>) -> io::Result<(bool, u64, u64)> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(size_of::<u32>()) {
         return Err(ErrorKind::InvalidData.into());
     }
     return match (limit, u32::from_bytes(bytes)) {
-        (None, [0]) => Ok((0, 0)),
-        (Some(n), &[low, high]) if low.max(high) <= n => Ok((u64::from(low), u64::from(high))),
+        (None, &[bad]) if bad <= 1 << 30 => Ok((bad != 0, 0, 0)),
+        (Some(n), &[low, high]) if low.max(high) <= n => {
+            Ok((false, u64::from(low), u64::from(high)))
+        }
         _ => Err(ErrorKind::InvalidData.into()),
     };
 }
@@ -295,8 +345,15 @@ impl Projection {
 }
 
 // One independent occurrence per real decision within the update: low word
-// is the packed root index, high word the one-based update number.
-fn draws(size: Size, step: u32, matrix: u32, visit: usize, boards: usize) -> io::Result<Vec<u32>> {
+// is the packed root index, high word the one-based attempt number.
+fn draws(
+    size: Size,
+    step: u32,
+    matrix: u32,
+    visit: usize,
+    first: u32,
+    boards: usize,
+) -> io::Result<Vec<u32>> {
     let (_, _, stages, pairs, main) = size.shape();
     let ordinal = usize::try_from(matrix / 6).expect("block index fits in usize");
     let finish = stages.strict_add(pairs.strict_mul(2));
@@ -315,7 +372,7 @@ fn draws(size: Size, step: u32, matrix: u32, visit: usize, boards: usize) -> io:
     let visit = u32::try_from(visit).expect("encoded visit fits in two bits");
     let mut words = vec![super::SEED, 2, step, matrix, visit];
     let count = u32::try_from(boards).expect("Pilot root count fits in u32");
-    words.extend((0..count).flat_map(|root| [root, step]));
+    words.extend((first..first.strict_add(count)).flat_map(|root| [root, step]));
     return Ok(words);
 }
 
@@ -577,7 +634,14 @@ impl Dispatch {
         self.write(dw);
         if let Some((matrix, scale, [_, transpose])) = &w.native {
             let boards = rows / 64;
-            let draw = self.upload(draws(self.size, step, *matrix, visit, boards)?)?;
+            let draw = self.upload(draws(
+                self.size,
+                step,
+                *matrix,
+                visit,
+                self.first_root,
+                boards,
+            )?)?;
             let (sg, pg) = self.pack_rows(g, boards, false, Some(&draw))?;
             self.product(&pg, &sg, transpose, scale, &dx, o, i, 0)?;
             // dW has a different reduction axis. Rotate both original BF16
@@ -806,6 +870,8 @@ mod tests {
     #[test]
     fn addresses_gradient_draws() {
         use Size::{Pilot, Xl};
+        let later = draws(Xl, 3, 18, 4, 5, 2).unwrap();
+        assert_eq!(later, [0, 2, 3, 18, 3, 5, 3, 6, 3]);
         for (size, step, matrix, visit, expected) in [
             (Pilot, 0, 0, 0, None),
             (Pilot, 1, 0, 1, None),
@@ -826,13 +892,28 @@ mod tests {
             (Xl, 1, 77, 0, Some([0, 2, 1, 77, 0, 0, 1, 1, 1])),
             (Xl, 1, 78, 0, None),
         ] {
-            let words = draws(size, step, matrix, visit, 2).ok();
+            let words = draws(size, step, matrix, visit, 0, 2).ok();
             assert_eq!(
                 words.as_deref(),
                 expected.as_ref().map(|v| v.as_slice()),
                 "width {} {step} {matrix} {visit}",
                 size.shape().0
             );
+        }
+    }
+
+    #[test]
+    fn pads_scratch() {
+        for (n, expected) in [
+            (1, 1),
+            (32, 32),
+            (33, 34),
+            (63, 64),
+            (65, 68),
+            (599, 608),
+            (1024, 1024),
+        ] {
+            assert_eq!(padded(n), expected, "{n}");
         }
     }
 
@@ -846,11 +927,12 @@ mod tests {
     #[test]
     fn requires_complete_totals() {
         for (words, limit, expected) in [
-            (&[0][..], None, Some((0, 0))),
-            (&[1], None, None),
+            (&[0][..], None, Some((false, 0, 0))),
+            (&[1], None, Some((true, 0, 0))),
+            (&[u32::MAX], None, None),
             (&[], None, None),
             (&[0, 0, 0, 0, 0, 0, 0, 1], None, None),
-            (&[1, 2], Some(2), Some((1, 2))),
+            (&[1, 2], Some(2), Some((false, 1, 2))),
             (&[0], Some(2), None),
             (&[3, 0], Some(2), None),
             (&[1, 3], Some(2), None),

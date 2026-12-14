@@ -351,9 +351,10 @@ must validate all groups before publishing an evaluation.
 
 With separate approval, run `pilot::live_tests::step` the same way before
 training. Require the split history, map and policy gradients, ordered tied
-sums, both exits, optimizer states and nonfinite veto. One update includes
-refreshing working weights and packs **before** its sole status check.
-On failure discard the candidate; never retry it in place. Verify restart
+sums, both exits, optimizer states and nonfinite veto. Check all pass and
+norm statuses before mutating the optimizer, then check again after
+refreshing working weights and packs. On failure after mutation discard
+the candidate; never retry it in place. Verify restart
 and lower loss separately using the [two private runs](README.md#pilot-training).
 
 ## Testing and validation

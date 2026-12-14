@@ -1,12 +1,36 @@
 use super::dispatch::{Dispatch, arg, grid, input, threads};
-use super::model::Layout;
+use super::model::{Layout, Size};
+use super::{Gradient, Training};
 use crate::expansion::{REDUCE, UNITS, invalid};
 use crate::rows::{cube_sum, report};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::io::{self, ErrorKind};
 
 const MUON_STEPS: usize = 5;
+
+#[derive(Debug)]
+enum Group {
+    Hidden(usize, usize),
+    Policy,
+    Other,
+}
+
+// Transfer each hidden rate by sqrt((out/in)/(Pilot out/in) * Pilot long/long).
+// Cross Q halves its aspect ratio; cross O doubles it.
+fn rate(size: Size, group: &Group, scale: f64) -> f32 {
+    let (d, h, ..) = size.shape();
+    let peak = match (size, group) {
+        (Size::Pilot, Group::Hidden(..)) => 0.01,
+        (Size::Xl, Group::Hidden(i, o)) if (*i, *o) == (d, h) => 0.005 * FRAC_1_SQRT_2,
+        (Size::Xl, Group::Hidden(i, o)) if *i.min(o) == d => 0.005,
+        (Size::Xl, Group::Hidden(..)) => 0.01 * FRAC_1_SQRT_2,
+        (Size::Xl, Group::Policy) => 0.000_25,
+        (Size::Pilot, Group::Policy) | (_, Group::Other) => 0.001,
+    };
+    return (peak * scale) as f32;
+}
 
 // Logical group order, even though physical storage batches equal shapes.
 #[cube(launch, no_contraction)]
@@ -47,6 +71,7 @@ fn adam(
     first: &mut [f32],
     second: &mut [f32],
     step: i32,
+    rate: f32,
 ) -> bool {
     let beta1 = 0.9f32.runtime();
     let beta2 = 0.95f32.runtime();
@@ -56,7 +81,7 @@ fn adam(
     second[i] = v;
     let mean = m / (1.0 - beta1.powi(step));
     let variance = v / (1.0 - beta2.powi(step));
-    let next = weight[i] - 0.001 * mean / (variance.sqrt() + 1.0e-8);
+    let next = weight[i] - rate * mean / (variance.sqrt() + 1.0e-8);
     weight[i] = next;
     // An infinite corrected second moment can hide behind a finite weight.
     return invalid(variance) || invalid(next);
@@ -71,12 +96,16 @@ fn adamw(
     second: &mut [f32],
     bad: &mut [u32],
     step: i32,
+    policy: u32,
+    policy_rate: f32,
+    other_rate: f32,
 ) {
     let i = ABSOLUTE_POS;
     let mut failed = false;
     if i < gradient.len() {
         let g = clip(gradient[i], total[0]);
-        failed = adam(i, g, weight, first, second, step);
+        let rate = select(i < usize::cast_from(policy), policy_rate, other_rate);
+        failed = adam(i, g, weight, first, second, step, rate);
     }
     report(failed, bad, UNITS);
 }
@@ -195,6 +224,8 @@ fn muon_next(
     polynomial: &[f32],
     out: &mut [f32],
     bad: &mut [u32],
+    eta: f32,
+    decay: f32,
     #[comptime] rows: usize,
     #[comptime] width: usize,
     #[comptime] finish: bool,
@@ -211,8 +242,8 @@ fn muon_next(
         let value = next_cell(&x[start..start + n], &polynomial[p..p + square], i, width);
         let j = start + weight_index(i, n, width, tall);
         let next = if comptime!(finish) {
-            let rate = 0.01f32 * 0.2 * f32::cast_from(width).sqrt();
-            out[j] - rate * value
+            let rate = eta * 0.2 * f32::cast_from(width).sqrt();
+            (1.0 - eta * decay) * out[j] - rate * value
         } else {
             value
         };
@@ -223,31 +254,19 @@ fn muon_next(
 }
 
 impl Dispatch {
-    // Slabs are disjoint and in the physical order given by layout. All
-    // mutations are disposable until the caller checks read_totals after refresh.
-    pub(crate) fn update(
+    pub(super) fn gradient_norm(
         &mut self,
         layout: &Layout,
         offsets: &TensorHandle,
-        weights: &mut TensorHandle,
         gradient: &TensorHandle,
-        first: &mut TensorHandle,
-        second: &mut TensorHandle,
-        step: u32,
-    ) -> io::Result<()> {
-        if step == 0 || weights.shape()[0] != layout.values || first.shape()[0] != layout.values {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let step = i32::try_from(step).map_err(io::Error::other)?;
-        let reduce = CubeDim::new_1d(threads(REDUCE));
-        let units = CubeDim::new_1d(threads(UNITS));
+    ) -> io::Result<TensorHandle> {
         let groups = layout.offsets.len() / 2;
         let partials = self.empty::<f32>(groups)?;
         let bad = self.bad(groups)?;
         norm_sum::launch(
             &self.client,
             grid(groups)?,
-            reduce,
+            CubeDim::new_1d(threads(REDUCE)),
             input::<f32>(gradient, layout.values)?,
             input::<u32>(offsets, layout.offsets.len())?,
             arg(&partials),
@@ -263,9 +282,35 @@ impl Dispatch {
             arg(&total),
             arg(&bad),
         );
-        self.sync_writes()?;
+        return Ok(total);
+    }
 
+    // Mutations are disposable until the caller checks read_totals after refresh.
+    pub(super) fn update(
+        &mut self,
+        state: &mut Training,
+        accumulated: Gradient,
+        step: u32,
+        scale: f64,
+    ) -> io::Result<()> {
+        let layout = &state.layout;
+        let weights = &state.master;
+        let first = &state.first;
+        let second = &state.second;
+        let gradient = &accumulated.values;
+        let total = accumulated.total;
+        if step == 0 || weights.shape()[0] != layout.values || first.shape()[0] != layout.values {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let step = i32::try_from(step).map_err(io::Error::other)?;
+        let reduce = CubeDim::new_1d(threads(REDUCE));
+        let units = CubeDim::new_1d(threads(UNITS));
+        let decay = match self.size {
+            Size::Pilot => 0.0,
+            Size::Xl => 0.01,
+        };
         for &(i, o, matrices, start) in &layout.hidden {
+            let eta = rate(self.size, &Group::Hidden(i, o), scale);
             let (a, b) = (i.min(o), i.max(o));
             let n = a.strict_mul(b);
             let len = matrices.strict_mul(n);
@@ -277,8 +322,8 @@ impl Dispatch {
             if z == 0 || z > self.client.properties().hardware.max_cube_count.2 {
                 return Err(ErrorKind::Unsupported.into());
             }
-            // x <= 1024 even for 256x512; the whole grid fits the slab's
-            // scalar bound since all hidden widths divide into full cubes.
+            // The grid fits the slab's scalar bound: every hidden width
+            // divides into full cubes.
             let batch =
                 |x| CubeCount::Static(u32::try_from(x).expect("Pilot grid fits in u32"), 1, z);
             let g = self.view::<f32>(gradient, start, len)?;
@@ -337,6 +382,8 @@ impl Dispatch {
                     product,
                     out,
                     arg(&bad),
+                    eta,
+                    decay,
                     a,
                     b,
                     finish,
@@ -355,6 +402,8 @@ impl Dispatch {
         self.write(&m);
         self.write(second);
         let bad = self.bad(cubes)?;
+        // The policy matrix comes first in the Adam tail, next to the hidden matrices.
+        let policy = self.size.shape().0.strict_mul(crate::policy::WIDTH);
         adamw::launch(
             &self.client,
             grid(cubes)?,
@@ -366,6 +415,9 @@ impl Dispatch {
             input::<f32>(second, n)?,
             arg(&bad),
             step,
+            u32::try_from(policy).expect("policy size fits in u32"),
+            rate(self.size, &Group::Policy, scale),
+            rate(self.size, &Group::Other, scale),
         );
         return self.sync_writes();
     }
@@ -406,6 +458,9 @@ mod tests {
             BUFFER,
             BUFFER,
             BUFFER,
+            (),
+            (),
+            (),
             (),
         );
         compile(
@@ -471,7 +526,18 @@ mod tests {
                 let out = if finish { ReadWrite } else { WriteOnly };
                 let (settings, device, target) = setup(threads(UNITS));
                 let kernel = muon_next::MuonNext::new(
-                    settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, rows, width, finish,
+                    settings,
+                    device,
+                    target,
+                    BUFFER,
+                    BUFFER,
+                    BUFFER,
+                    BUFFER,
+                    (),
+                    (),
+                    rows,
+                    width,
+                    finish,
                     tall,
                 );
                 compile(
@@ -479,6 +545,38 @@ mod tests {
                     &[ReadOnly, ReadOnly, out, WriteOnly],
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rates() {
+        use Group::{Hidden, Other, Policy};
+        use Size::{Pilot, Xl};
+        // XL multipliers from the aspect and long-axis ratios: sqrt(1/4),
+        // sqrt(1/2) and sqrt(1/8). Also exercise a non-unit schedule scale.
+        for (size, group, scale, expected) in [
+            (Pilot, Hidden(256, 512), 1.0, 0.01f32),
+            (Pilot, Hidden(256, 128), 1.0, 0.01),
+            (Pilot, Policy, 1.0, 0.001),
+            (Pilot, Other, 1.0, 0.001),
+            (Xl, Hidden(1024, 1024), 1.0, 0.005),
+            (Xl, Hidden(1024, 2048), 1.0, 0.005),
+            (Xl, Hidden(2048, 1024), 1.0, 0.005),
+            (Xl, Hidden(256, 256), 1.0, 0.007_071_067_6),
+            (Xl, Hidden(256, 512), 1.0, 0.007_071_067_6),
+            (Xl, Hidden(512, 256), 1.0, 0.007_071_067_6),
+            (Xl, Hidden(256, 1024), 1.0, 0.007_071_067_6),
+            (Xl, Hidden(1024, 256), 1.0, 0.003_535_533_8),
+            (Xl, Policy, 0.5, 0.000_125),
+            (Xl, Other, 0.5, 0.0005),
+        ] {
+            let width = size.shape().0;
+            let actual = rate(size, &group, scale);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{width} {group:?} {scale}: {actual} vs {expected}"
+            );
         }
     }
 
@@ -496,7 +594,15 @@ mod tests {
             (2, 0.0, 0.0, 0.072, 0.0304, -0.001_678_647_7),
         ] {
             let clipped = clip(g, total);
-            let failed = adam(0, clipped, &mut weight, &mut first, &mut second, step);
+            let failed = adam(
+                0,
+                clipped,
+                &mut weight,
+                &mut first,
+                &mut second,
+                step,
+                0.001,
+            );
             assert!(!failed, "step {step}");
             // Four relative epsilons for clipping and two moment updates;
             // extra cancellation in bias correction, sqrt and subtraction.
@@ -508,7 +614,15 @@ mod tests {
         let x = advance(0, clip(3.0, 25.0), &mut momentum);
         assert!((momentum[0] - 0.03).abs() <= 4.0 * f32::EPSILON * 0.03);
         assert!((x - 0.0585).abs() <= 4.0 * f32::EPSILON * 0.0585);
-        assert!(adam(0, 0.0, &mut weight, &mut first, &mut [f32::MAX], 1));
+        assert!(adam(
+            0,
+            0.0,
+            &mut weight,
+            &mut first,
+            &mut [f32::MAX],
+            1,
+            0.001
+        ));
     }
 
     #[test]

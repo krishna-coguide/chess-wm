@@ -532,6 +532,7 @@ impl Dispatch {
         targets: &TensorHandle,
         p: &TensorHandle,
         uw: &TensorHandle,
+        roots: u32,
     ) -> io::Result<TensorHandle> {
         let cells = p.shape()[0];
         let g = self.empty::<u16>(cells)?;
@@ -544,6 +545,7 @@ impl Dispatch {
             arg(p),
             arg(&g),
             arg(&bad),
+            roots,
         );
         let n = uw.shape()[0];
         let duw = self.empty::<f32>(n)?;
@@ -667,6 +669,7 @@ impl Dispatch {
         grad: &Model<TensorHandle>,
         mut saved: Forward,
         step: u32,
+        roots: u32,
     ) -> io::Result<Vec<TensorHandle>> {
         let heads = &saved.heads;
         let n = saved.root.x.shape()[0];
@@ -692,7 +695,7 @@ impl Dispatch {
             Ok((dx, f.z))
         };
 
-        let duw = self.policy_backward(&saved.targets, &saved.logits, &saved.uw)?;
+        let duw = self.policy_backward(&saved.targets, &saved.logits, &saved.uw, roots)?;
         drop((saved.targets, saved.logits, saved.uw));
         let g = self.cast(&duw)?;
         let dn = self.project_backward(&saved.norm, &model.policy, &g, &grad.policy, step, 0)?;
@@ -869,6 +872,11 @@ fn visits(size: Size, step: u32) -> usize {
     }
 }
 
+struct Gradient {
+    values: TensorHandle,
+    total: TensorHandle,
+}
+
 struct Training {
     layout: Layout,
     offsets: TensorHandle,
@@ -919,21 +927,67 @@ impl Dispatch {
         return self.read_losses(&losses);
     }
 
+    // One exit per attempt. Each pass uses the full update divisor before
+    // BF16 rounding and addresses draws by its offset in the packed update.
+    fn read_accumulation(
+        &mut self,
+        state: &Training,
+        model: &Model<Projection>,
+        passes: Vec<Batch>,
+        attempt: u32,
+    ) -> io::Result<Option<(Gradient, usize, f64, f32)>> {
+        let depth = visits(self.size, attempt);
+        let count = passes
+            .iter()
+            .map(|batch| batch.targets.len())
+            .fold(0, usize::strict_add);
+        let roots = u32::try_from(count).map_err(io::Error::other)?;
+        let layout = &state.layout;
+        // ff_add needs whole cubes. Every pass zeros the displacement table
+        // and the unused tail, which is never exposed to the norm or optimizer.
+        let padded = layout.values.div_ceil(UNITS).strict_mul(UNITS);
+        let mut losses = Vec::new();
+        let mut accumulated = None;
+        self.first_root = 0;
+        for batch in passes {
+            let n = u32::try_from(batch.targets.len()).expect("a pass fits in u32");
+            let saved = self.forward(model, batch, depth)?;
+            losses.push(self.loss(&saved.logits, &saved.targets)?);
+            let slab = self.zeros(padded)?;
+            self.sync_writes()?;
+            let grad = self.gradients(layout, &slab)?;
+            let calls = self.reverse(layout, model, &grad, saved, attempt, roots)?;
+            self.merge_tied(&slab, &grad, &calls)?;
+            drop(calls);
+            accumulated = Some(if let Some(prior) = accumulated {
+                self.sum(&prior, &slab)?
+            } else {
+                slab
+            });
+            self.first_root = self.first_root.strict_add(n);
+        }
+        let slab = accumulated.ok_or(ErrorKind::InvalidInput)?;
+        let values = self.view::<f32>(&slab, 0, layout.values)?;
+        let total = self.gradient_norm(layout, &state.offsets, &values)?;
+        losses.push(total.clone());
+        let Some(mut results) = self.read_phase(&losses)? else {
+            return Ok(None);
+        };
+        // Reporting only: clip still uses the device's FP32 sum of squares.
+        let norm = results.pop().expect("one norm total").sqrt();
+        let mean = results.into_iter().map(f64::from).sum::<f64>() / f64::from(roots);
+        return Ok(Some((Gradient { values, total }, depth, mean, norm)));
+    }
+
     fn read_update(
         &mut self,
         state: &mut Training,
-        gradient: &TensorHandle,
+        gradient: Gradient,
+        factor: f64,
+        multiplier: f64,
     ) -> io::Result<Model<Projection>> {
         let step = state.step.strict_add(1);
-        self.update(
-            &state.layout,
-            &state.offsets,
-            &mut state.master,
-            gradient,
-            &mut state.first,
-            &mut state.second,
-            step,
-        )?;
+        self.update(state, gradient, step, factor * multiplier)?;
         // The entire candidate is disposable until every stage, including
         // regeneration of both packed weight orientations, has passed.
         let model = self.read_model(&state.layout, &state.master)?;
@@ -948,18 +1002,12 @@ impl Dispatch {
         model: Model<Projection>,
         batch: Batch,
     ) -> io::Result<(Model<Projection>, usize, f64)> {
-        let step = state.step.strict_add(1);
-        let depth = visits(self.size, step);
-        let saved = self.forward(&model, batch, depth)?;
-        let losses = self.loss(&saved.logits, &saved.targets)?;
-        let slab = self.zeros(state.layout.values)?;
-        self.sync_writes()?;
-        let grad = self.gradients(&state.layout, &slab)?;
-        let calls = self.reverse(&state.layout, &model, &grad, saved, step)?;
-        self.merge_tied(&slab, &grad, &calls)?;
-        drop((model, calls));
-        let next = self.read_update(state, &slab)?;
-        let (_, _, mean) = self.read_losses(&[losses])?;
+        let attempt = state.step.strict_add(1);
+        let (gradient, depth, mean, _) = self
+            .read_accumulation(state, &model, vec![batch], attempt)?
+            .ok_or(ErrorKind::InvalidData)?;
+        drop(model);
+        let next = self.read_update(state, gradient, 1.0, 1.0)?;
         return Ok((next, depth, mean));
     }
 }

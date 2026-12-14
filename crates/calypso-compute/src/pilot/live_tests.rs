@@ -184,7 +184,7 @@ fn check_policy(d: &mut Dispatch) {
     let targets = d.upload(vec![20_479u32, 0]).unwrap();
     let scores = d.zeros(2 * MOVE_COUNT).unwrap();
     d.loss(&scores, &targets).unwrap();
-    let duw = d.policy_backward(&targets, &scores, &uw).unwrap();
+    let duw = d.policy_backward(&targets, &scores, &uw, 2).unwrap();
     d.read_totals().unwrap();
     let values = d.read_values(&duw).unwrap();
     // BF16 rounding of (1/20480 - indicator)/16.
@@ -272,8 +272,13 @@ fn check_update(d: &mut Dispatch) {
         (1, 0.03, 0.08, 0.032, -0.031_517_115, -0.001f32),
         (2, 0.0285, 0.072, 0.0304, -0.063_034_23, -0.001_678_647_7),
     ] {
-        let gradient = d.upload(g).unwrap();
-        d.read_update(&mut state, &gradient).unwrap();
+        let values = d.upload(g).unwrap();
+        let total = d
+            .gradient_norm(&state.layout, &state.offsets, &values)
+            .unwrap();
+        d.read_totals().unwrap();
+        d.read_update(&mut state, Gradient { values, total }, 1.0, 1.0)
+            .unwrap();
         assert_eq!(state.step, step);
         // Same moment and Adam bounds as update::tests. The polynomial's
         // 6e-5 impulse tolerance times .002 sqrt(512) is <3e-6 per update.
@@ -303,7 +308,9 @@ fn check_update(d: &mut Dispatch) {
     }
     g[tail] = f32::NAN;
     let gradient = d.upload(g).unwrap();
-    let error = d.read_update(&mut state, &gradient).err().unwrap();
+    d.gradient_norm(&state.layout, &state.offsets, &gradient)
+        .unwrap();
+    let error = d.read_totals().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
     assert_eq!(state.step, 2);
 }
@@ -327,7 +334,7 @@ fn check_training(d: &mut Dispatch) {
     let slab = d.zeros(n).unwrap();
     d.sync_writes().unwrap();
     let grad = d.gradients(&layout, &slab).unwrap();
-    let calls = d.reverse(&layout, &model, &grad, saved, 1).unwrap();
+    let calls = d.reverse(&layout, &model, &grad, saved, 1, 6).unwrap();
     d.merge_tied(&slab, &grad, &calls).unwrap();
     d.read_totals().unwrap();
     // Read each logical group independently of the physical merge spans.
@@ -388,6 +395,69 @@ fn check_training(d: &mut Dispatch) {
         }
         before = after;
     }
+    if d.size == Size::Xl {
+        check_passes(d, &state, &model);
+    }
+}
+
+fn check_passes(d: &mut Dispatch, state: &Training, model: &Model<Projection>) {
+    let batch = |line: &str| {
+        read_batch(&mut line.as_bytes(), &mut None, 2, BATCH_ROOTS)
+            .unwrap()
+            .unwrap()
+    };
+    let short = "d2d4 d7d5\n";
+    let long = "e2e4 e7e5 g1f3\n";
+    let tensors = [&state.master, &state.first, &state.second];
+    let before = tensors.map(|tensor| d.read_values(tensor).unwrap());
+    let mut poison = batch(short);
+    poison.features[0] = f32::NAN;
+    let veto = d.read_accumulation(state, model, vec![poison], 2).unwrap();
+    assert!(veto.is_none());
+    for (tensor, old) in tensors.into_iter().zip(before) {
+        let new = d.read_values(tensor).unwrap();
+        for (a, b) in old.into_iter().zip(new) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    // After the veto attempt 3 uses the same draws in both partitions.
+    let whole = vec![batch(&format!("{short}{long}"))];
+    let split = vec![batch(short), batch(long)];
+    let [a, b] = [whole, split].map(|passes| {
+        let (gradient, depth, mean, _) = d
+            .read_accumulation(state, model, passes, 3)
+            .unwrap()
+            .unwrap();
+        (d.read_values(&gradient.values).unwrap(), depth, mean)
+    });
+    assert_eq!(a.1, b.1);
+    // Same five losses summed in the same order in FP64.
+    assert_eq!(a.2.to_bits(), b.2.to_bits());
+    // FP32 rejection screen at each group's peak, not an ISA guarantee.
+    // At most 5*64 terms per wide dot, 4 visits and a pass join. Only
+    // displacement folds 5*64 terms across all 39 calls. Budget one ulp
+    // per term in both orders (2*gamma_n).
+    let (groups, _) = state.layout.offsets.as_chunks::<2>();
+    for (group, pair) in (0..).zip(groups) {
+        let [start, n] = pair.map(|x| usize::try_from(x).unwrap());
+        let range = start..start.strict_add(n);
+        let x = &a.0[range.clone()];
+        let peak = x.iter().map(|v| v.abs()).fold(0.0, f32::max);
+        let terms = if group == 2 {
+            39.0 * 320.0
+        } else {
+            320.0 + 4.0
+        };
+        let nu = terms * f32::EPSILON;
+        let bound = 2.0 * nu / (1.0 - nu) * peak;
+        for (i, (&left, &right)) in (0..).zip(x.iter().zip(&b.0[range])) {
+            assert!(
+                (left - right).abs() <= bound,
+                "group {group} cell {i}: {left} vs {right} +/- {bound}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -400,7 +470,6 @@ fn step() {
             check_maps(d);
         }
         check_training(d);
-        // Last: intentionally poison a candidate. Nothing may reuse it.
         if d.size == Size::Pilot {
             check_update(d);
         }
