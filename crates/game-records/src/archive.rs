@@ -37,11 +37,15 @@ fn read_frame(
             }
             return Err(ErrorKind::UnexpectedEof.into());
         }
-        if line.trim_ascii().is_empty() && !header.is_empty() {
-            break;
-        }
         if !line.starts_with(b"[") {
-            return Err(ErrorKind::InvalidData.into());
+            if header.is_empty() {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            if !line.trim_ascii().is_empty() {
+                moves.extend_from_slice(&line);
+                moves.push(b'\n');
+            }
+            break;
         }
         header.extend_from_slice(&line);
         header.push(b'\n');
@@ -445,6 +449,7 @@ mod tests {
             [FEN \"bad\"]\n\n1. e4 e5 1-0\n\n\
             [Event \"bad move\"]\n\n1. e4 e5 2. Nf8 0-1\n\n\
             [Event \"short\"]\n\n1. d4 *\n\n\
+            [Termination \"abandoned\"]\n 1-0\n\n\
             [Variant \"normal\"]\n\n1. e4 e5 *\n\n\
             [FEN \"{initial}\"]\n\n1. e4 e5 1-0\n"
         );
@@ -461,7 +466,7 @@ mod tests {
         assert!(validation.is_empty() && test.is_empty());
         assert_eq!(
             funnel.lines().next().unwrap(),
-            "frames 8 skipped_variant 1 skipped_start 1 skipped_moves 1 skipped_length 1 duplicates 1 seen 0"
+            "frames 9 skipped_variant 1 skipped_start 1 skipped_moves 1 skipped_length 2 duplicates 1 seen 0"
         );
     }
 

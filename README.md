@@ -55,7 +55,7 @@ outside Git. No unprotected swap, tracing, raw diagnostics or competing writers.
 
 Use `records prepare <pgn|san|lines> <seen-keys> [10]` with LF-terminated input:
 
-- `pgn`: tag lines, a blank line, then movetext through a result token
+- `pgn`: tag lines, an optional blank line, then movetext through a result token
   (including `*`) and a blank line or EOF. Missing frames or broken framing
   abort the run. Append `0 1` to four-field PGN starts.
 - `san`: one game per line from the standard start, numbered SAN (`1.e4 e5`
