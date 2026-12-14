@@ -338,19 +338,23 @@ pub(crate) fn narrow(value: f32) -> u16 {
     return u16::cast_from(bf16_bits(value));
 }
 
-// Every unit publishes before any leader reads, even on invalid rows and tails.
-// The same barrier publishes the maxima in ff_scan.
+// Every plane publishes its sum before any leader reads, even on invalid rows
+// and tails. The same barrier publishes the maxima in ff_scan.
 #[cube]
 pub(crate) fn count(value: u32, #[comptime] units: usize, #[comptime] span: usize) -> u32 {
     let unit = ABSOLUTE_POS % units;
-    let mut slots = Shared::<[u32]>::new_slice(units);
-    slots[unit] = value;
+    let mut slots = Shared::<[u32]>::new_slice(units / PLANE);
+    let sum = plane_sum(value);
+    let lane = unit % PLANE;
+    if lane == 0 {
+        slots[unit / PLANE] = sum;
+    }
     sync_cube();
     let start = unit / span * span;
     let mut total = 0u32;
     if unit == start {
-        for i in 0..span {
-            total += slots[start + i];
+        for i in 0..span / PLANE {
+            total += slots[start / PLANE + i];
         }
     }
     return total;
@@ -520,22 +524,13 @@ fn pack(
     }
 }
 
+// One aligned plane owns each count slot, so its lanes sum without a barrier.
 #[cube]
-fn publish(local: &[u32], counts: &mut [u32], #[comptime] units: usize) {
-    let unit = ABSOLUTE_POS % units;
-    let mut low = Shared::<[u32]>::new_slice(units);
-    let mut high = Shared::<[u32]>::new_slice(units);
-    low[unit] = local[0];
-    high[unit] = local[1];
-    sync_cube();
-    let lane = unit % PLANE;
+fn publish(local: &[u32], counts: &mut [u32]) {
+    let underflow = plane_sum(local[0]);
+    let clipped = plane_sum(local[1]);
+    let lane = ABSOLUTE_POS % PLANE;
     if lane == 0 {
-        let mut underflow = 0u32;
-        let mut clipped = 0u32;
-        for i in 0..PLANE {
-            underflow += low[unit + i];
-            clipped += high[unit + i];
-        }
         let plane = ABSOLUTE_POS / PLANE;
         counts[plane] = underflow;
         counts[counts.len() / 2 + plane] = clipped;
@@ -593,7 +588,7 @@ fn pack_board(
         group,
         codes,
     );
-    publish(local.as_slice(), counts, UNITS);
+    publish(local.as_slice(), counts);
 }
 
 #[cube(launch, no_contraction)]
@@ -701,7 +696,7 @@ pub(crate) fn ff_weights(
         local[0] = 0u32;
         local[1] = 0u32;
     }
-    publish(local.as_slice(), counts, PLANE);
+    publish(local.as_slice(), counts);
 }
 
 #[cfg(test)]
