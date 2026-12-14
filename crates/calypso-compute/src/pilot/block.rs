@@ -19,12 +19,15 @@ use std::io;
 // maps.rs stages one score row per unit: a cube has exactly KEYS units.
 const UNITS: usize = KEYS;
 
-// read_batch sorts intact games by length. Budget b·R·P ≤ 64M against
-// the longest game, then trim P to the visible prefixes of this slab.
-fn slab(slots: &[[u32; 2]], questions: usize, first: usize) -> (usize, usize) {
+// Scores [b,R,heads,P] for b slots, R questions and the longest game P
+// stay within SCRATCH FP32 values; read_batch sorts intact games by length.
+// Then trim P to the visible prefixes of this slab.
+const SCRATCH: usize = 1 << 25;
+
+fn slab(slots: &[[u32; 2]], heads: usize, questions: usize, first: usize) -> (usize, usize) {
     let &[start, end] = slots.last().expect("nonempty Pilot batch");
     let longest = usize::try_from(end.strict_sub(start)).expect("Pilot indices fit in usize");
-    let mut width = slots.len().strict_mul(KEYS) / questions.strict_mul(longest);
+    let mut width = SCRATCH / questions.strict_mul(heads).strict_mul(longest);
     if questions == 1 {
         // Time has at least 64 available slots per slab. Two BF16 rows
         // together keep the next query start aligned to 512 bytes.
@@ -270,7 +273,7 @@ impl Dispatch {
         let result = self.empty::<f32>(slots.len().strict_mul(stride))?;
         let mut first = 0usize;
         while first < slots.len() {
-            let (count, pitch) = slab(slots, questions, first);
+            let (count, pitch) = slab(slots, h / CHANNELS, questions, first);
             let layout = self.upload(timeline(h, bounds, questions, first, count))?;
             let start = first.strict_mul(stride);
             let n = count.strict_mul(stride);
@@ -1020,18 +1023,26 @@ pub(crate) mod live_tests {
     use super::*;
 
     pub(crate) fn check_history(d: &mut Dispatch) {
-        // Games of length 2 and 3 force one cross decision per slab. The
-        // first slot gets 64 then another 32. Every term is exactly dyadic.
+        // One cross game of 1,024 slots spans several slabs. Q and K are zero,
+        // so slot p reads its p + 1 keys at 1 / (p + 1). Only slots 0, 1, 511
+        // and 1023 have dY = 1: key j gains 64 per such reader, scaled by
+        // 1, 1/2, 1/512 and 1/1024, and every partial is exactly dyadic.
         let (_, h, ..) = d.size.shape();
-        let bounds = [0, 2, 0, 2, 2, 5, 2, 5, 2, 5];
-        let q = d.upload(vec![0u16; h.strict_mul(5 * KEYS)]).unwrap();
-        let k = d.upload(vec![0u16; h.strict_mul(5)]).unwrap();
-        let v = d.upload(vec![0u16; h.strict_mul(5)]).unwrap();
-        let mut values = vec![0x3f80u16; h.strict_mul(2 * KEYS)];
-        values.extend(vec![0u16; h.strict_mul(3 * KEYS)]);
+        const SLOTS: usize = 1024;
+        let bounds = [0u32, 1024].repeat(SLOTS);
+        let (slots, _) = bounds.as_chunks::<2>();
+        assert!(slab(slots, h / CHANNELS, KEYS, 0).0 < SLOTS);
+        let q = d.upload(vec![0u16; h.strict_mul(SLOTS * KEYS)]).unwrap();
+        let k = d.upload(vec![0u16; h.strict_mul(SLOTS)]).unwrap();
+        let v = d.upload(vec![0u16; h.strict_mul(SLOTS)]).unwrap();
+        let mut values = vec![0u16; h.strict_mul(SLOTS * KEYS)];
+        for slot in [0usize, 1, 511, 1023] {
+            let start = h.strict_mul(slot * KEYS);
+            values[start..start.strict_add(h.strict_mul(KEYS))].fill(0x3f80);
+        }
         let dy = d.upload(values).unwrap();
-        let dk = d.zeros(h.strict_mul(5)).unwrap();
-        let dv = d.zeros(h.strict_mul(5)).unwrap();
+        let dk = d.zeros(h.strict_mul(SLOTS)).unwrap();
+        let dv = d.zeros(h.strict_mul(SLOTS)).unwrap();
         let dq = d
             .read_slabs(&q, &k, &v, &bounds, KEYS, Some((&dy, &dk, &dv)))
             .unwrap();
@@ -1045,9 +1056,19 @@ pub(crate) mod live_tests {
             );
         }
         let values = d.read_values(&dv).unwrap();
-        for (row, expected) in values.chunks(h).zip([96.0f32, 32.0, 0.0, 0.0, 0.0]) {
+        for (key, row) in values.chunks(h).enumerate() {
+            let mut expected = 0.0625f32;
+            if key <= 511 {
+                expected += 0.125;
+            }
+            if key <= 1 {
+                expected += 32.0;
+            }
+            if key == 0 {
+                expected += 64.0;
+            }
             for value in row {
-                assert_eq!(value.to_bits(), expected.to_bits(), "{expected}");
+                assert_eq!(value.to_bits(), expected.to_bits(), "{key}");
             }
         }
     }
@@ -1062,18 +1083,24 @@ mod tests {
         let mut small = vec![[0, 3]; 3];
         small.extend([[3, 7]; 4]);
         small.extend([[7, 12]; 5]);
-        let mut long = [[2, 101]; 101];
-        long[0] = [0, 2];
-        long[1] = [0, 2];
-        for (slots, questions, first, expected) in [
-            (&small[..], 64, 2, (2, 3)),
-            (&small[..3], 64, 2, (1, 3)),
-            (&small, 64, 10, (2, 5)),
-            (&long, 1, 0, (64, 62)),
-            (&long, 1, 64, (37, 99)),
+        let mut long = vec![[0, 2]; 2];
+        for start in [2, 1026, 2050] {
+            long.extend(vec![[start, start + 1024]; 1024]);
+        }
+        // XL has 4 heads: 128 cross slots of 1024-slot games. Sixteen heads
+        // also bound time at 2048 slots.
+        for (slots, heads, questions, first, expected) in [
+            (&small[..], 1, 64, 2, (10, 5)),
+            (&small[..3], 1, 64, 2, (1, 3)),
+            (&long, 4, 64, 0, (128, 126)),
+            (&long, 16, 64, 0, (32, 30)),
+            (&long, 16, 64, 1026, (32, 32)),
+            (&long, 16, 64, 3060, (14, 1024)),
+            (&long, 16, 1, 0, (2048, 1024)),
+            (&long, 16, 1, 2048, (1026, 1024)),
         ] {
             assert_eq!(
-                slab(slots, questions, first),
+                slab(slots, heads, questions, first),
                 expected,
                 "{questions} {first}"
             );

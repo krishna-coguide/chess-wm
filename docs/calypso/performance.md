@@ -464,7 +464,7 @@ within the limits above, including starts. Bind `u32` layout
 respectively. Q covers slots `[first,first+b)`. Keep all M keys and values.
 P is the longest visible prefix in this group. Read only from game start
 through the query slot inclusive.
-Require `bRP ≤ 64M`; smaller groups cost more launches and scans of all M keys.
+Require `bRhP ≤ 2²⁵` scores (128 MiB FP32); smaller groups cost more launches and scans of all M keys.
 
 Each visible pair per head costs 64 multiply-adds per product: two products
 forward and five backward including score replay. Count `64BD` pairs per
@@ -472,7 +472,7 @@ board call, `(H/64)·Σ T(T+1)/2` for time over games of T slots, 64 times
 that for cross. At [full batches](#what-lives-at-once) with M = B, saved
 BF16 board Q,K,V,Y cost 4BU (1,024 / 512 MiB). Instead of retaining FP32 A
 per call, two temporary FP32 arrays for A and Z cost another 4BU for a full
-board group, at most 8 / 2 MiB for history. Cross dK,dV together add 8 / 2 MiB.
+board group, at most 128 MiB each for history. Cross dK,dV together add 8 / 2 MiB.
 These aren't peaks: budget casts, status, projections and other live paths too.
 
 Run `nix develop -c cargo test --locked -p calypso-compute --lib`.
