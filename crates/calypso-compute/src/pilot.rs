@@ -2,6 +2,7 @@ mod block;
 mod checkpoint;
 mod dispatch;
 mod model;
+mod run;
 mod update;
 
 use crate::attention::{CHANNELS, attn_board};
@@ -15,6 +16,7 @@ use dispatch::{Dispatch, Projection, arg, grid, input, threads};
 use game::MOVE_COUNT;
 use game_records::{Record, read_game};
 use model::{Block, Layout, Model, Size, layout};
+pub use run::{RunLimit, read_write_run};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;
@@ -887,44 +889,36 @@ struct Training {
 }
 
 impl Dispatch {
-    fn read_losses(&self, losses: &[TensorHandle]) -> io::Result<(u32, f64, f64)> {
-        // Reporting only. Count every real target, not one mean per game or batch.
-        let mut count = 0u32;
-        let mut total = 0.0f64;
-        for batch in losses {
-            let values = self.read_values(batch)?;
-            count = count.strict_add(u32::try_from(values.len()).expect("a batch fits in u32"));
-            total += values.into_iter().map(f64::from).sum::<f64>();
-        }
-        return Ok((count, total, total / f64::from(count)));
-    }
-
     fn read_window(
         &mut self,
         model: &Model<Projection>,
         path: &Path,
-    ) -> io::Result<(u32, f64, f64)> {
+        games: usize,
+        roots: usize,
+    ) -> io::Result<(usize, u32, f64, f64)> {
         let mut input = BufReader::new(File::open(path)?);
-        let mut remaining = BATCH_GAMES;
+        let mut remaining = games;
         let mut pending = None;
-        let mut losses = Vec::new();
+        let mut count = 0u32;
+        let mut total = 0.0f64;
         while remaining > 0 {
-            let batch = read_batch(
-                &mut input,
-                &mut pending,
-                remaining.min(BATCH_GAMES),
-                BATCH_ROOTS,
-            )?
-            .ok_or(ErrorKind::UnexpectedEof)?;
+            let Some(batch) = read_batch(&mut input, &mut pending, remaining, roots)? else {
+                if self.size == Size::Pilot || count == 0 {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                break;
+            };
             remaining = remaining.strict_sub(batch.games);
             let Forward {
                 logits, targets, ..
             } = self.forward(model, batch, self.size.shape().4)?;
-            losses.push(self.loss(&logits, &targets)?);
-            self.sync_writes()?;
+            let loss = self.loss(&logits, &targets)?;
+            let values = self.read_phase(&[loss])?.ok_or(ErrorKind::InvalidData)?;
+            count = count.strict_add(u32::try_from(values.len()).expect("a batch fits in u32"));
+            total += values.into_iter().map(f64::from).sum::<f64>();
         }
-        self.read_totals()?;
-        return self.read_losses(&losses);
+        let scored = games.strict_sub(remaining);
+        return Ok((scored, count, total, total / f64::from(count)));
     }
 
     // One exit per attempt. Each pass uses the full update divisor before
@@ -1015,13 +1009,54 @@ impl Dispatch {
 /// Score the first 64 whole games with the initial main-depth Pilot. Returns
 /// real decisions, total loss in nats and nats per decision (docs/calypso/player.md).
 /// The caller owns the exclusive CUDA client and must drain and stop it on every exit.
-pub fn read_score(client: &Client, sample: &Path) -> io::Result<(u32, f64, f64)> {
+pub fn read_score(
+    client: &Client,
+    sample: &Path,
+    memory: impl Fn(bool) -> io::Result<()>,
+) -> io::Result<(u32, f64, f64)> {
     let mut d = Dispatch::new(client, Size::Pilot)?;
     let layout = layout(d.size);
     let offsets = d.upload(layout.offsets.clone())?;
     let master = d.read_initial(&layout, &offsets, SEED)?;
     let model = d.read_model(&layout, &master)?;
-    return d.read_window(&model, sample);
+    let (_, count, sum, mean) = d.read_window(&model, sample, BATCH_GAMES, BATCH_ROOTS)?;
+    drop((model, master, offsets));
+    memory(true)?;
+    return Ok((count, sum, mean));
+}
+
+fn read_training(
+    d: &mut Dispatch,
+    step: u32,
+    prior: Option<Vec<f32>>,
+) -> io::Result<(Training, Model<Projection>)> {
+    let layout = layout(d.size);
+    let offsets = d.upload(layout.offsets.clone())?;
+    let n = layout.values;
+    let (master, first, second) = if let Some(values) = prior {
+        let end = n.strict_mul(2);
+        (
+            d.upload(values[..n].to_vec())?,
+            d.upload(values[n..end].to_vec())?,
+            d.upload(values[end..].to_vec())?,
+        )
+    } else {
+        (
+            d.read_initial(&layout, &offsets, SEED)?,
+            d.zeros(n)?,
+            d.zeros(n.strict_sub(layout.adam))?,
+        )
+    };
+    let state = Training {
+        layout,
+        offsets,
+        master,
+        first,
+        second,
+        step,
+    };
+    let model = d.read_model(&state.layout, &state.master)?;
+    return Ok((state, model));
 }
 
 /// Train for two passes over 4,096 whole games, or continue from pass two.
@@ -1034,43 +1069,24 @@ pub fn read_write_training(
     sample: &Path,
     reserved: &Path,
     prior: Option<&Path>,
+    memory: impl Fn(bool) -> io::Result<()>,
 ) -> io::Result<String> {
     let mut d = Dispatch::new(client, Size::Pilot)?;
-    let layout = layout(d.size);
-    let offsets = d.upload(layout.offsets.clone())?;
-    let n = layout.values;
-    let (master, first, second, step, expected) = if let Some(directory) = prior {
+    let (step, expected, values) = if let Some(directory) = prior {
         let file = File::open(directory.join(checkpoint::FILE))?;
         let saved = checkpoint::read_checkpoint(&mut BufReader::new(file))?;
         if saved.pass != 2 {
             return Err(ErrorKind::InvalidData.into());
         }
-        let end = n.strict_mul(2);
         (
-            d.upload(saved.values[..n].to_vec())?,
-            d.upload(saved.values[n..end].to_vec())?,
-            d.upload(saved.values[end..].to_vec())?,
             saved.step,
             Some((saved.roots, saved.mean)),
+            Some(saved.values),
         )
     } else {
-        (
-            d.read_initial(&layout, &offsets, SEED)?,
-            d.zeros(n)?,
-            d.zeros(n.strict_sub(layout.adam))?,
-            0,
-            None,
-        )
+        (0, None, None)
     };
-    let mut state = Training {
-        layout,
-        offsets,
-        master,
-        first,
-        second,
-        step,
-    };
-    let mut model = d.read_model(&state.layout, &state.master)?;
+    let (mut state, mut model) = read_training(&mut d, step, values)?;
     let mut output = BufWriter::new(File::create_new("loss.csv")?);
     writeln!(output, "pass,step,visits,roots,loss,reserved_loss")?;
     let compare = |d: &mut Dispatch,
@@ -1079,8 +1095,10 @@ pub fn read_write_training(
                    pass,
                    step|
      -> io::Result<_> {
-        let (roots, _, mean) = d.read_window(model, sample)?;
-        let (validation, _, value) = d.read_window(model, reserved)?;
+        let (_, roots, _, mean) = d.read_window(model, sample, BATCH_GAMES, BATCH_ROOTS)?;
+        memory(true)?;
+        let (_, validation, _, value) = d.read_window(model, reserved, BATCH_GAMES, BATCH_ROOTS)?;
+        memory(true)?;
         let main = d.size.shape().4;
         writeln!(output, "{pass},{step},{main},{roots},{mean},{value}")?;
         let report = format!(
@@ -1113,6 +1131,7 @@ pub fn read_write_training(
             let roots = batch.targets.len();
             let (next, depth, mean) = d.train_step(&mut state, model, batch)?;
             model = next;
+            memory(state.step == step.strict_add(1))?;
             let step = state.step;
             writeln!(output, "{pass},{step},{depth},{roots},{mean},")?;
         }
@@ -1126,6 +1145,7 @@ pub fn read_write_training(
     }
     output.flush()?;
     output.get_ref().sync_all()?;
+    drop(model);
     let mut values = d.read_values(&state.master)?;
     values.extend(d.read_values(&state.first)?);
     values.extend(d.read_values(&state.second)?);
@@ -1136,6 +1156,8 @@ pub fn read_write_training(
         mean: mean as f32,
         values,
     };
+    drop(state);
+    memory(true)?;
     checkpoint::write_save(&saved)?;
     return Ok(format!("{before}\n{after}"));
 }

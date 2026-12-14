@@ -31,7 +31,6 @@ fn validate(saved: &Checkpoint) -> io::Result<()> {
         || saved.roots == 0
         || !saved.mean.is_finite()
         || saved.mean < 0.0
-        || saved.values.iter().any(|x| !x.is_finite())
     {
         return Err(ErrorKind::InvalidData.into());
     }
@@ -54,10 +53,30 @@ fn write_checkpoint(output: &mut impl Write, saved: &Checkpoint) -> io::Result<(
     for word in header {
         output.write_all(&word.to_le_bytes())?;
     }
-    return saved
-        .values
+    return write_values(output, &saved.values);
+}
+
+pub(super) fn write_values(output: &mut impl Write, values: &[f32]) -> io::Result<()> {
+    if values.iter().any(|x| !x.is_finite()) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    return values
         .iter()
         .try_for_each(|x| output.write_all(&x.to_le_bytes()));
+}
+
+pub(super) fn read_payload(input: &mut impl BufRead, size: Size) -> io::Result<Vec<f32>> {
+    let values = (0..values(size))
+        .map(|_| {
+            let mut word = [0; 4];
+            input.read_exact(&mut word)?;
+            Ok(f32::from_le_bytes(word))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if values.iter().any(|x| !x.is_finite()) || input.take(1).read_until(0, &mut Vec::new())? != 0 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    return Ok(values);
 }
 
 pub(crate) fn read_checkpoint(input: &mut impl BufRead) -> io::Result<Checkpoint> {
@@ -69,16 +88,7 @@ pub(crate) fn read_checkpoint(input: &mut impl BufRead) -> io::Result<Checkpoint
     if version != VERSION || seed != SEED {
         return Err(ErrorKind::InvalidData.into());
     }
-    let values = (0..values(Size::Pilot))
-        .map(|_| {
-            let mut word = [0; 4];
-            input.read_exact(&mut word)?;
-            Ok(f32::from_le_bytes(word))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    if input.take(1).read_until(0, &mut Vec::new())? != 0 {
-        return Err(ErrorKind::InvalidData.into());
-    }
+    let values = read_payload(input, Size::Pilot)?;
     let saved = Checkpoint {
         pass,
         step,
@@ -97,9 +107,141 @@ pub(crate) fn write_save(saved: &Checkpoint) -> io::Result<()> {
     return output.get_ref().sync_all();
 }
 
+fn xl_size() -> u32 {
+    return u32::try_from(layout(Size::Xl).values).expect("XL length fits");
+}
+
+// Version 2: XL header and the exact list prefix, then the same three
+// FP32 slabs as Pilot. The cursor points past committed games, not read-ahead.
+#[derive(Default, PartialEq)]
+pub(super) struct Progress {
+    pub file: usize,
+    pub line: u64,
+    pub plies: u64,
+    pub trained: u64,
+    pub moves: u64,
+    pub skips: u64,
+    pub skipped: u64,
+    pub skipped_moves: u64,
+    pub vetoes: [u64; 3],
+    pub streak: u64,
+    pub saved: u64,
+    pub list: String,
+}
+
+impl Progress {
+    pub(super) fn write_header(
+        &self,
+        out: &mut impl Write,
+        roots: u32,
+        moves: u32,
+        multiplier: f64,
+        step: u32,
+    ) -> io::Result<()> {
+        for x in [2, xl_size(), SEED, roots, moves, step] {
+            out.write_all(&x.to_le_bytes())?;
+        }
+        let file = u64::try_from(self.file).expect("file index fits");
+        let len = u64::try_from(self.list.len()).expect("list length fits");
+        let [a, b, c] = self.vetoes;
+        for x in [
+            [multiplier.to_bits(), file, self.line, self.plies],
+            [self.trained, self.moves, self.skips, self.skipped],
+            [self.skipped_moves, a, b, c],
+        ]
+        .into_iter()
+        .flatten()
+        .chain([self.streak, self.saved, len])
+        {
+            out.write_all(&x.to_le_bytes())?;
+        }
+        return out.write_all(self.list.as_bytes());
+    }
+}
+
+pub(super) fn read_header(
+    input: &mut impl BufRead,
+    pass: u32,
+    update: u32,
+    text: &str,
+) -> io::Result<(Progress, u32, f64)> {
+    let mut header = [[0; 4]; 6];
+    for word in &mut header {
+        input.read_exact(word)?;
+    }
+    let [version, size, seed, roots, limit, step] = header.map(u32::from_le_bytes);
+    if [version, size, seed, roots, limit] != [2, xl_size(), SEED, pass, update] {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut word = || -> io::Result<u64> {
+        let mut bytes = [0; 8];
+        input.read_exact(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    };
+    let rate = f64::from_bits(word()?);
+    let mut progress = Progress {
+        file: usize::try_from(word()?).map_err(io::Error::other)?,
+        line: word()?,
+        plies: word()?,
+        trained: word()?,
+        moves: word()?,
+        skips: word()?,
+        skipped: word()?,
+        skipped_moves: word()?,
+        vetoes: [word()?, word()?, word()?],
+        streak: word()?,
+        saved: word()?,
+        list: String::new(),
+    };
+    let len = usize::try_from(word()?).map_err(io::Error::other)?;
+    if len > text.len() || !rate.is_finite() || rate <= 0.0 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut list = vec![0; len];
+    input.read_exact(&mut list)?;
+    progress.list = String::from_utf8(list).map_err(|_| ErrorKind::InvalidData)?;
+    return Ok((progress, step, rate));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xl_header() {
+        let saved = Progress {
+            file: 1,
+            line: 2,
+            plies: 5,
+            trained: 3,
+            moves: 8,
+            skips: 4,
+            skipped: 6,
+            skipped_moves: 19,
+            vetoes: [7, 9, 11],
+            streak: 2,
+            saved: 12,
+            list: "S1 train-0001.uci 1 3\n".into(),
+        };
+        let mut bytes = Vec::new();
+        saved.write_header(&mut bytes, 1024, 8192, 0.5, 2).unwrap();
+        let n = bytes.len();
+        for (version, roots, moves, len, ok) in [
+            (2, 1024, 8192, n, true),
+            (2, 1024, 8192, n.strict_sub(1), false),
+            (1, 1024, 8192, n, false),
+            (2, 1023, 8192, n, false),
+            (2, 1024, 8193, n, false),
+        ] {
+            bytes[0] = version;
+            let loaded = read_header(&mut &bytes[..len], roots, moves, &saved.list);
+            assert_eq!(loaded.is_ok(), ok, "{version} {roots} {moves} {len}");
+            if let Ok((p, step, multiplier)) = loaded {
+                assert_eq!((step, multiplier.to_bits()), (2, 0.5f64.to_bits()));
+                assert!(p == saved);
+            }
+        }
+    }
 
     #[test]
     fn saved_update() {
