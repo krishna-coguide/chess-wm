@@ -1,5 +1,5 @@
 use super::model::{Size, layout};
-use super::{BATCH_GAMES, SAMPLE_GAMES, SEED};
+use super::{BATCH_GAMES, SAMPLE_GAMES, SEED, drawable};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
@@ -112,8 +112,10 @@ fn xl_size() -> u32 {
     return u32::try_from(layout(Size::Xl).values).expect("XL length fits");
 }
 
-// Version 2: XL header and the exact list prefix, then the same three
-// FP32 slabs as Pilot. The cursor points past committed games, not read-ahead.
+// Version 3: XL header with the depth weights and the exact list prefix,
+// then the same three FP32 slabs as Pilot. Version 2 has no weights and
+// loads as its fixed mix, one visit on a third of updates, else four. The
+// cursor points past committed games, not read-ahead.
 #[derive(Default)]
 pub(super) struct Progress {
     pub file: usize,
@@ -138,8 +140,13 @@ impl Progress {
         moves: u32,
         multiplier: f64,
         step: u32,
+        depths: &[u32],
     ) -> io::Result<()> {
-        for x in [2, xl_size(), SEED, roots, moves, step] {
+        let k = u32::try_from(depths.len()).expect("depth count fits in u32");
+        for x in [3, xl_size(), SEED, roots, moves, step, k]
+            .iter()
+            .chain(depths)
+        {
             out.write_all(&x.to_le_bytes())?;
         }
         let file = u64::try_from(self.file).expect("file index fits");
@@ -160,20 +167,35 @@ impl Progress {
     }
 }
 
-// Returns the pass and update limits and the optimizer step. The list
-// length is bounded by `room` before allocation.
+// Returns the pass and update limits, the optimizer step, the multiplier
+// and the depth weights. The weight count and list length are bounded
+// before allocation.
 pub(super) fn read_header(
     input: &mut impl BufRead,
     room: usize,
-) -> io::Result<(Progress, [u32; 3], f64)> {
+) -> io::Result<(Progress, [u32; 3], f64, Vec<u32>)> {
     let mut header = [[0; 4]; 6];
     for word in &mut header {
         input.read_exact(word)?;
     }
     let [version, size, seed, roots, limit, step] = header.map(u32::from_le_bytes);
-    if [version, size, seed] != [2, xl_size(), SEED] {
+    if ![2, 3].contains(&version) || [size, seed] != [xl_size(), SEED] {
         return Err(ErrorKind::InvalidData.into());
     }
+    let mut read = || -> io::Result<u32> {
+        let mut word = [0; 4];
+        input.read_exact(&mut word)?;
+        Ok(u32::from_le_bytes(word))
+    };
+    let depths = if version == 2 {
+        vec![1, 0, 0, 2]
+    } else {
+        let k = usize::try_from(read()?).map_err(io::Error::other)?;
+        if k > Size::Xl.shape().4 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        (0..k).map(|_| read()).collect::<io::Result<Vec<_>>>()?
+    };
     let mut word = || -> io::Result<u64> {
         let mut bytes = [0; 8];
         input.read_exact(&mut bytes)?;
@@ -195,26 +217,26 @@ pub(super) fn read_header(
         list: String::new(),
     };
     let len = usize::try_from(word()?).map_err(io::Error::other)?;
-    if len > room || !rate.is_finite() || rate <= 0.0 {
+    if len > room || !rate.is_finite() || rate <= 0.0 || !drawable(&depths) {
         return Err(ErrorKind::InvalidData.into());
     }
     let mut list = vec![0; len];
     input.read_exact(&mut list)?;
     progress.list = String::from_utf8(list).map_err(|_| ErrorKind::InvalidData)?;
-    return Ok((progress, [roots, limit, step], rate));
+    return Ok((progress, [roots, limit, step], rate, depths));
 }
 
-/// FP32 masters of a version 2 XL state, after checking its header and the
-/// whole finite payload through EOF. The list can't exceed what the payload
-/// leaves of the file.
-pub(super) fn read_masters(path: &Path) -> io::Result<Vec<f32>> {
+/// FP32 masters and deepest weighted depth of a version 2 or 3 XL state,
+/// after checking its header and the whole finite payload through EOF. The list can't
+/// exceed what the payload leaves of the file.
+pub(super) fn read_masters(path: &Path) -> io::Result<(Vec<f32>, usize)> {
     let file = File::open(path)?;
     let bytes = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
     let room = bytes.saturating_sub(values(Size::Xl).strict_mul(size_of::<f32>()));
     let mut input = BufReader::new(file);
-    read_header(&mut input, room)?;
+    let (.., depths) = read_header(&mut input, room)?;
     let values = read_payload(&mut input, Size::Xl)?;
-    return Ok(values[..layout(Size::Xl).values].to_vec());
+    return Ok((values[..layout(Size::Xl).values].to_vec(), depths.len()));
 }
 
 #[cfg(test)]
@@ -237,28 +259,55 @@ mod tests {
             saved: 12,
             list: "S1 train-0001.uci 1 3\n".into(),
         };
-        let mut bytes = Vec::new();
-        saved.write_header(&mut bytes, 1024, 8192, 0.5, 2).unwrap();
-        let n = bytes.len();
         let room = saved.list.len();
-        for (version, len, room, ok) in [
-            (2, n, room, true),
-            (2, n.strict_sub(1), room, false),
-            (2, n, room.strict_sub(1), false),
-            (1, n, room, false),
+        // Version 2 is version 3 without the weight count and weights (from
+        // byte 24) and loads as one visit on a third of updates, else four.
+        for (version, depths, cut, less, ok) in [
+            (3, &[50, 20, 15, 15][..], 0, 0, true),
+            (3, &[1], 0, 0, true),
+            (2, &[1], 0, 0, true),
+            (3, &[1], 1, 0, false),
+            (2, &[1], 1, 0, false),
+            (3, &[1], 0, 1, false),
+            (1, &[1], 0, 0, false),
+            (3, &[1, 0], 0, 0, false),
+            (3, &[], 0, 0, false),
+            (3, &[1, 1, 1, 1, 1], 0, 0, false),
         ] {
+            let mut bytes = Vec::new();
+            saved
+                .write_header(&mut bytes, 1024, 8192, 0.5, 2, depths)
+                .unwrap();
+            let end = depths.len().strict_add(1).strict_mul(4).strict_add(24);
+            let full = bytes.clone();
+            if version == 2 {
+                bytes.drain(24..end);
+            }
             bytes[0] = version;
-            let loaded = read_header(&mut &bytes[..len], room);
-            assert_eq!(loaded.is_ok(), ok, "{version} {len} {room}");
-            if let Ok((p, [roots, moves, step], multiplier)) = loaded {
+            bytes.truncate(bytes.len().strict_sub(cut));
+            let loaded = read_header(&mut bytes.as_slice(), room.strict_sub(less));
+            let row = format!("{version} {depths:?} {cut} {less}");
+            assert_eq!(loaded.is_ok(), ok, "{row}");
+            if let Ok((p, [roots, moves, step], multiplier, weights)) = loaded {
+                let expected = if version == 2 {
+                    &[1, 0, 0, 2][..]
+                } else {
+                    depths
+                };
                 assert_eq!(
-                    (roots, moves, step, multiplier.to_bits()),
-                    (1024, 8192, 2, 0.5f64.to_bits())
+                    (roots, moves, step, multiplier.to_bits(), &weights[..]),
+                    (1024, 8192, 2, 0.5f64.to_bits(), expected),
+                    "{row}"
                 );
                 let mut again = Vec::new();
-                p.write_header(&mut again, roots, moves, multiplier, step)
+                p.write_header(&mut again, roots, moves, multiplier, step, &weights)
                     .unwrap();
-                assert_eq!(again, bytes);
+                let rest = weights.len().strict_add(1).strict_mul(4).strict_add(24);
+                assert_eq!(
+                    (&again[..24], &again[rest..]),
+                    (&full[..24], &full[end..]),
+                    "{row}"
+                );
             }
         }
     }

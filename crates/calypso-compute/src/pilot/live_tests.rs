@@ -370,11 +370,12 @@ fn check_training(d: &mut Dispatch) {
     d.merge_tied(&slab, &grad, &calls).unwrap();
     d.read_totals().unwrap();
     // Read each logical group independently of the physical merge spans.
+    // train_step draws the Pilot mix for both sizes: 3 then 1 visits.
     let (middle, steps) = match d.size {
         Size::Pilot => (37usize..53, &[3, 1][..]),
-        Size::Xl => (53..117, &[4][..]),
+        Size::Xl => (53..117, &[3][..]),
     };
-    assert_eq!(calls.len(), steps[0]);
+    assert_eq!(calls.len(), d.size.shape().4);
     let (groups, _) = layout.offsets.as_chunks::<2>();
     for i in middle.clone() {
         let [start, n] = groups[i].map(|x| usize::try_from(x).unwrap());
@@ -436,7 +437,9 @@ fn check_passes(d: &mut Dispatch, state: &Training, model: &Model<Projection>) {
     let before = tensors.map(|tensor| d.read_values(tensor).unwrap());
     let mut poison = batch(short);
     poison.features[0] = f32::NAN;
-    let veto = d.read_accumulation(state, model, vec![poison], 2).unwrap();
+    let veto = d
+        .read_accumulation(state, model, vec![poison], 2, 1)
+        .unwrap();
     assert!(veto.is_none());
     for (tensor, old) in tensors.into_iter().zip(before) {
         let new = d.read_values(tensor).unwrap();
@@ -445,19 +448,19 @@ fn check_passes(d: &mut Dispatch, state: &Training, model: &Model<Projection>) {
         }
     }
 
-    // After the veto attempt 3 uses the same draws in both partitions.
+    // After the veto attempt 3 uses the same draws in both partitions. Two
+    // visits exercise the two-slab tied merge.
     let whole = vec![batch(&format!("{short}{long}"))];
     let split = vec![batch(short), batch(long)];
     let [a, b] = [whole, split].map(|passes| {
-        let (gradient, depth, mean, _) = d
-            .read_accumulation(state, model, passes, 3)
+        let (gradient, mean, _) = d
+            .read_accumulation(state, model, passes, 3, 2)
             .unwrap()
             .unwrap();
-        (d.read_values(&gradient.values).unwrap(), depth, mean)
+        (d.read_values(&gradient.values).unwrap(), mean)
     });
-    assert_eq!(a.1, b.1);
     // Same five losses summed in the same order in FP64.
-    assert_eq!(a.2.to_bits(), b.2.to_bits());
+    assert_eq!(a.1.to_bits(), b.1.to_bits());
     // FP32 rejection screen at each group's peak, not an ISA guarantee.
     // At most 5*64 terms per wide dot, 4 visits and a pass join. Only
     // displacement folds 5*64 terms across all 39 calls. Budget one ulp
@@ -509,40 +512,52 @@ fn uci() {
         if d.size == Size::Pilot {
             return;
         }
-        let layout = layout(d.size);
-        let offsets = d.upload(layout.offsets.clone()).unwrap();
-        let master = d.read_initial(&layout, &offsets, SEED).unwrap();
-        let model = d.read_model(&layout, &master).unwrap();
-        let line = "e2e4 e7e5 g1f3 b8c6\n";
-        let batch = read_batch(&mut line.as_bytes(), &mut None, 1, BATCH_ROOTS)
-            .unwrap()
+        for depth in [1, 2, d.size.shape().4] {
+            let layout = layout(d.size);
+            let offsets = d.upload(layout.offsets.clone()).unwrap();
+            let master = d.read_initial(&layout, &offsets, SEED).unwrap();
+            let model = d.read_model(&layout, &master).unwrap();
+            let line = "e2e4 e7e5 g1f3 b8c6\n";
+            let batch = read_batch(&mut line.as_bytes(), &mut None, 1, BATCH_ROOTS)
+                .unwrap()
+                .unwrap();
+            let Forward { logits, .. } = d.forward(&model, batch, depth).unwrap();
+            d.read_totals().unwrap();
+            let rows = d.read_values(&logits).unwrap();
+            drop((model, master, offsets));
+            // Row t of the training game sees only its first t moves: the start,
+            // then Black, White and Black to move, the last row included.
+            let mut game = game::initial();
+            let mut input = String::from("uci\nisready\nucinewgame\n");
+            let mut expected =
+                String::from("id name Calypso XL\nid author chess-wm\nuciok\nreadyok\n");
+            let (rows, _) = rows.as_chunks::<MOVE_COUNT>();
+            let mut played = String::new();
+            for (row, text) in rows.iter().zip(line.split_whitespace()) {
+                writeln!(input, "position startpos moves{played}\ngo wtime 1 btime 1").unwrap();
+                let mv = game::choose(&game, row).unwrap();
+                writeln!(expected, "bestmove {mv}").unwrap();
+                let next = game::parse_uci(&game, text).unwrap();
+                game::play(&mut game, next).unwrap();
+                write!(played, " {text}").unwrap();
+            }
+            input.push_str("quit\n");
+            let mut output = Vec::new();
+            read_write_uci(
+                &d.client,
+                None,
+                Some(depth),
+                &mut input.as_bytes(),
+                &mut output,
+                |_| Ok(()),
+            )
             .unwrap();
-        let Forward { logits, .. } = d.forward(&model, batch, d.size.shape().4).unwrap();
-        d.read_totals().unwrap();
-        let rows = d.read_values(&logits).unwrap();
-        drop((model, master, offsets));
-        // Row t of the training game sees only its first t moves: the start,
-        // then Black, White and Black to move, the last row included.
-        let mut game = game::initial();
-        let mut input = String::from("uci\nisready\nucinewgame\n");
-        let mut expected = String::from("id name Calypso XL\nid author chess-wm\nuciok\nreadyok\n");
-        let (rows, _) = rows.as_chunks::<MOVE_COUNT>();
-        let mut played = String::new();
-        for (row, text) in rows.iter().zip(line.split_whitespace()) {
-            writeln!(input, "position startpos moves{played}\ngo wtime 1 btime 1").unwrap();
-            let mv = game::choose(&game, row).unwrap();
-            writeln!(expected, "bestmove {mv}").unwrap();
-            let next = game::parse_uci(&game, text).unwrap();
-            game::play(&mut game, next).unwrap();
-            write!(played, " {text}").unwrap();
+            assert_eq!(
+                String::from_utf8(output).unwrap(),
+                expected,
+                "depth {depth}"
+            );
         }
-        input.push_str("quit\n");
-        let mut output = Vec::new();
-        read_write_uci(&d.client, None, &mut input.as_bytes(), &mut output, |_| {
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), expected);
     });
 }
 
@@ -604,8 +619,9 @@ fn time_xl_updates(roots: u32) {
                 .unwrap();
             assert_eq!(batch.targets.len(), usize::try_from(roots).unwrap());
             let start = SystemTime::now();
-            let (gradient, depth, loss, _) = d
-                .read_accumulation(&state, &model, vec![batch], attempt)
+            let depth = visits(attempt, &[1, 0, 0, 2]);
+            let (gradient, loss, _) = d
+                .read_accumulation(&state, &model, vec![batch], attempt, depth)
                 .unwrap()
                 .expect("XL update vetoed");
             let split = SystemTime::now();

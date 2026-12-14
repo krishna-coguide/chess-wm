@@ -16,6 +16,12 @@ const WAIT: Duration = Duration::from_mins(1);
 fn run(args: &[OsString]) -> io::Result<()> {
     let bad = ErrorKind::InvalidInput;
     let uci = args.first().is_some_and(|cmd| cmd == "uci");
+    // A trailing number sets the UCI visit depth.
+    let depth = args
+        .last()
+        .filter(|_| uci)
+        .and_then(|arg| arg.to_str()?.parse::<usize>().ok());
+    let args = &args[..args.len().strict_sub(usize::from(depth.is_some()))];
     let seeded = OsString::new();
     let (sample, reserved, prior, xl) = match args {
         [_, state @ ..] if uci && state.len() <= 1 => {
@@ -27,21 +33,32 @@ fn run(args: &[OsString]) -> io::Result<()> {
             (path, Some(reserved), Some(prior), None)
         }
         [cmd, action, path, data, rate, pass, update, rest @ ..]
-            if cmd == "xl" && action == "run" && rest.len() <= 1 =>
+            if cmd == "xl" && action == "run" && rest.len() <= 2 =>
         {
             let number = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).ok_or(bad);
             let rate = rate.to_str().ok_or(bad)?.parse::<f64>().map_err(|_| bad)?;
             let roots = number(pass.to_str().ok_or(bad)?)?;
             let moves = number(update.to_str().ok_or(bad)?)?;
-            let stop = if let Some(arg) = rest.first() {
+            let mut stop = RunLimit::Open;
+            let mut depths = None;
+            for arg in rest {
                 let text = arg.to_str().ok_or(bad)?;
-                match text.strip_prefix("decay=") {
-                    Some(d) => RunLimit::Decay(number(d)?),
-                    None => RunLimit::Stop(number(text)?),
+                let open = matches!(stop, RunLimit::Open);
+                match (text.strip_prefix("depths="), text.strip_prefix("decay=")) {
+                    (Some(weights), _) if depths.is_none() => {
+                        let parse = |w: &str| w.parse::<u32>().map_err(|_| bad);
+                        depths = Some(
+                            weights
+                                .split(',')
+                                .map(parse)
+                                .collect::<Result<Vec<_>, _>>()?,
+                        );
+                    }
+                    (None, Some(d)) if open => stop = RunLimit::Decay(number(d)?),
+                    (None, None) if open => stop = RunLimit::Stop(number(text)?),
+                    _ => return Err(bad.into()),
                 }
-            } else {
-                RunLimit::Open
-            };
+            }
             if !PASS.contains(&roots)
                 || roots > moves
                 || !rate.is_finite()
@@ -51,7 +68,12 @@ fn run(args: &[OsString]) -> io::Result<()> {
             {
                 return Err(bad.into());
             }
-            (path, Some(data), None, Some((rate, roots, moves, stop)))
+            (
+                path,
+                Some(data),
+                None,
+                Some((rate, roots, moves, stop, depths)),
+            )
         }
         _ => return Err(bad.into()),
     };
@@ -92,10 +114,17 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 let state = (!sample.as_os_str().is_empty()).then_some(sample);
                 let mut input = io::stdin().lock();
                 let mut output = io::stdout().lock();
-                calypso_compute::read_write_uci(&client, state, &mut input, &mut output, memory)?;
+                calypso_compute::read_write_uci(
+                    &client,
+                    state,
+                    depth,
+                    &mut input,
+                    &mut output,
+                    memory,
+                )?;
                 return Ok(String::new());
             }
-            if let Some((rate, roots, moves, stop)) = xl {
+            if let Some((rate, roots, moves, stop, depths)) = xl {
                 return calypso_compute::read_write_run(
                     &client,
                     sample,
@@ -104,6 +133,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     roots,
                     moves,
                     stop,
+                    depths,
                     || {
                         let now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)

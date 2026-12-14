@@ -640,7 +640,7 @@ the last sealed cursor before resuming.
 private directory and list for probes. The caller verifies every file first.
 
 ```text
-train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D]
+train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK]
 ```
 
 Use a positive, finite rate multiplier. Set the physical pass limit to
@@ -659,6 +659,20 @@ is an absolute positive attempt number (optimizer steps plus skipped
 updates). Exit 0 at that limit or completion, 65 for invalid input or data
 or a full disk, 1 for other errors. The command reports both the saved and
 requested multipliers on resume. Change rate only on an approved rollback.
+`depths=W1,...,WK` gives whole-number weights for 1 to K visits (K at
+most 4, WK positive). Each update draws its depth d with probability
+Wd / (W1 + ... + WK), exactly and fixed per attempt. A fresh run requires
+it; a resume without it keeps the saved weights. Each save records them;
+the start line shows the requested and saved weights and the status line
+the ones in use. At a plateau (held-out loss flat over about six hourly
+saves, or two flat Elo checks) the lead moves one step deeper at a restart
+from a save (50/20/15/15, then 35/20/20/25, 25/20/25/30, 15/15/30/40 and
+so on), keeps some one-visit weight, and holds while four visits do not
+beat one on held-out loss. This follows recurrent networks trained at random depths with recall of
+their input, which then improve with more iterations at test time
+([Schwarzschild et al. 2021](https://arxiv.org/abs/2106.04537),
+[Bansal et al. 2022](https://arxiv.org/abs/2202.05826)). Four is the
+limit: gradient draws encode four visits.
 
 **When to finish.** Use every staged training file once in report order,
 weakest stage first. The target is about 50% of the points over a few
@@ -686,29 +700,35 @@ end
 
 The trainer polls every minute for missing data or, without `end`, more
 files. A stage needs all its nonempty validation files. At each
-save, score 2,048 validation games at main depth, split evenly over the
-available stage and source cells: the first `2048 / cells` games of each
-(all if fewer). Three consecutive rises in the move-weighted mean over
-cells scored on the same games in adjacent saves set `heldout-rising` in
-`status`. A new stage shrinks every share; a save with no comparable cell
-keeps the count.
+save, score 1,472 validation games at four visits and again at one,
+split evenly over the available stage and source cells: the first
+`1472 / cells` games of each (all if fewer). Three consecutive rises in
+the move-weighted mean over cells scored on the same games in adjacent
+saves set `heldout-rising` in `status`. A new stage shrinks every share;
+a save with no comparable cell keeps the count.
 It also gives the committed game count, moves/s over up to 100 updates,
-and the last save's optimizer step and Unix time in milliseconds.
+the depth weights, the last save's optimizer step and Unix time in
+milliseconds and, after a save in this process, `gap_main_fast`: the
+move-weighted mean held-out loss at four visits minus one (negative when
+the extra visits help). The save log line repeats it.
 
 Save after an hour at an update boundary, at stage end, before waiting and
 on a requested stop or completion, only after progress. Each save holds
-`state` (version 2, including the list and optimizer), `cursor` (stage,
+`state` (version 3 with the depth weights, including the list and
+optimizer; version 2 saves resume as `depths=1,0,0,2`), `cursor` (stage,
 basename, number of committed lines), a `kept` marker for stage ends or
 the first save of a UTC day, and these CSVs:
 
 ```text
 loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped
-heldout.csv  attempt,stage,source,games,moves,loss_per_move,score_ms
+heldout.csv  attempt,stage,source,games,moves,loss_per_move,fast_loss_per_move,score_ms
 ```
 
-Losses are nats per move. Each loss segment starts after the preceding
-save. `skipped=1` leaves loss and gradient norm empty. Time feed, passes
-and optimizer separately; the last update row's `save_ms` covers scoring
+Losses are nats per move. Held-out rows score the same games at four
+visits and at one; `score_ms` covers both and `heldout-rising` reads four
+visits only. Each loss segment starts after the preceding save.
+`skipped=1` leaves loss and gradient norm empty. Time feed, passes and
+optimizer separately; the last update row's `save_ms` covers scoring
 through state sync. Each save logs mean milliseconds per attempt for that
 segment, from game feed through the checked update. Use wall time for
 end-to-end rates.
@@ -730,12 +750,15 @@ never reads the copy.
 `state` against Stockfish on the GPU system, from a fresh directory:
 
 ```text
-match <state> <elo> <pairs> [<book> [<concurrency>]]
+match <state> <visits> <elo> <pairs> [<book> [<concurrency>]]
 ```
 
-Each pair plays one opening with both colors; without a book both games
-start from the initial position. An empty `<state>` plays seed-zero
-weights, for smoke tests only. Stockfish uses one thread, 16 MB hash,
+Calypso plays at 1 to 4 visits, as `train uci <state> <visits>` does
+(without it, the deepest weighted depth of the state). Play every
+checkpoint at one and four visits against the same ladder. Each pair
+plays one opening with both colors; without a book both games start
+from the initial position. An empty `<state>` plays seed-zero weights,
+for smoke tests only. Stockfish uses one thread, 16 MB hash,
 `UCI_LimitStrength` and `UCI_Elo` at 120 s plus 1 s per move, the time
 control its `UCI_Elo` is calibrated at (anchored to CCRL 40/4, see the
 [Stockfish UCI wiki](https://official-stockfish.github.io/docs/stockfish-wiki/UCI-Protocol-and-Stockfish-Commands.html)).
@@ -782,6 +805,11 @@ Write `env` privately (root, mode 0600), one `NAME=value` per line:
   separate. Never put these values in Git, the Nix store or logs.
 - `MULTIPLIER`: approved rate multiplier (1 for the first measurement).
   `PASS_ROOTS` and `UPDATE_MOVES`: approved sizes, fixed on resume.
+- `DEPTHS`: approved depth weights such as `50,20,15,15`, passed as
+  `depths=`; required for a fresh run. To change them, wait for the next
+  save (`saved_unix_ms` in `status` changes), stop as below, edit
+  `DEPTHS` and start again. A stop does not seal a save: work after the
+  last save is lost. The start line logs the old and new weights.
 - `CAP_GB`: reserve on `/data` in whole GiB, at least 10. Download only with that
   much plus 4 GiB free, over 100 GiB free and under 90% used.
 

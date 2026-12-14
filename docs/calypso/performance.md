@@ -540,6 +540,7 @@ scores; it does not establish throughput, fit or learning.
 **Pilot training.** The [two runs](../../README.md#pilot-training) use one
 Philox draw per update (seed zero; separate keys for initialization, exit
 and gradients). One third of draws select one visit, the rest three.
+An XL run draws its depth from 1 to 4 visits by its `depths=` weights.
 Reverse the full history and [every visit](player.md#where-feedback-goes).
 Sum the tied calls in reverse order before computing one global norm and
 clipping at 1. The [update](../../crates/calypso-compute/src/pilot/update.rs)
@@ -722,8 +723,10 @@ one update. Memory is CubeCL's pool after the last update, not a peak.
 
 **What does held-out scoring cost?** Five first-stage cells of 512 games
 took 119.5 s at main depth on the same card (2026-12-14), about 47 ms per
-game, so the [run](../../README.md#xl-run) scores 2,048 games per save
-split over its cells: about 96 s, under 3% of an hour for any cell count.
+game. The [run](../../README.md#xl-run) scores the same 1,472 games at
+four visits and at one; by the forward MACs above (about 0.9 + d visits
+per game at depth d) that costs as much as 2,048 games at four visits:
+about 96 s, under 3% of an hour for any cell count.
 
 ## Mixed execution
 

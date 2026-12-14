@@ -4,8 +4,11 @@ use std::collections::VecDeque;
 use std::fs;
 
 const BAD: ErrorKind = ErrorKind::InvalidData;
-// Held-out games per save over all active cells: 96 s (<3%/h) at 47 ms/game.
-const SAMPLE: usize = 2_048;
+// Held-out games per save over all active cells, each scored at four
+// visits and at one: 96 s (<3%/h) at 47 ms/game at four visits. A game
+// costs about 0.9 + d visits (XL 8.25 / 21.36 billion forward MACs at one /
+// four, docs/calypso/performance.md): 2,048 * 4.9 / (1.9 + 4.9) games.
+const SAMPLE: usize = 1_472;
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
 const WINDOW: usize = 100;
@@ -193,12 +196,12 @@ fn streak(previous: &str, current: &str, count: u64) -> io::Result<u64> {
     let mut rise = None;
     for row in current.lines().skip(1) {
         let fields = row.split(',').collect::<Vec<_>>();
-        let [_, stage, source, games, moves, mean, _] = fields.as_slice() else {
+        let [_, stage, source, games, moves, mean, ..] = fields.as_slice() else {
             return Err(BAD.into());
         };
         for old in previous.lines().skip(1) {
             let parts = old.split(',').collect::<Vec<_>>();
-            let [_, s, key, g, n, loss, _] = parts.as_slice() else {
+            let [_, s, key, g, n, loss, ..] = parts.as_slice() else {
                 return Err(BAD.into());
             };
             if (stage, source, games) == (s, key, g) {
@@ -217,8 +220,10 @@ fn streak(previous: &str, current: &str, count: u64) -> io::Result<u64> {
 }
 
 /// Run XL with fixed pass and update limits in real moves (docs/calypso/performance.md).
-/// The caller owns the working directory, device, Unix millisecond clock,
-/// one-minute wait, memory checks and startup report.
+/// Each update draws its visit depth d with weight `depths[d - 1]` (at most
+/// four, the last nonzero). A fresh run needs them; a resume without them
+/// keeps the saved weights. The caller owns the working directory, device,
+/// Unix millisecond clock, one-minute wait, memory checks and startup report.
 pub fn read_write_run(
     client: &Client,
     path: &Path,
@@ -227,6 +232,7 @@ pub fn read_write_run(
     pass: u32,
     update: u32,
     until: RunLimit,
+    depths: Option<Vec<u32>>,
     clock: impl Fn() -> u64,
     wait: impl Fn(),
     memory: impl Fn(bool) -> io::Result<()>,
@@ -255,21 +261,29 @@ pub fn read_write_run(
     }
     let text = fs::read_to_string(path)?;
     let mut previous = String::new();
-    let (mut p, step, old, values) = if let Some(id) = newest {
+    let (mut p, step, old, saved, values) = if let Some(id) = newest {
         let dir = saves.join(format!("{id:010}"));
         previous = fs::read_to_string(dir.join("heldout.csv"))?;
         let mut input = BufReader::new(File::open(dir.join("state"))?);
-        let (p, [roots, moves, step], rate) = checkpoint::read_header(&mut input, text.len())?;
+        let (p, [roots, moves, step], rate, weights) =
+            checkpoint::read_header(&mut input, text.len())?;
         if [roots, moves] != [pass, update]
             || u64::from(step).checked_add(p.skips) != Some(u64::from(id))
         {
             return Err(BAD.into());
         }
         let payload = checkpoint::read_payload(&mut input, Size::Xl)?;
-        (p, step, rate, Some(payload))
+        (p, step, rate, Some(weights), Some(payload))
     } else {
-        (Progress::default(), 0, multiplier, None)
+        (Progress::default(), 0, multiplier, None, None)
     };
+    let shown = |w: &[u32]| w.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let previous_depths = saved.as_deref().map_or_else(String::new, shown);
+    let depths = depths.or(saved).ok_or(ErrorKind::InvalidInput)?;
+    if !drawable(&depths) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let weights = shown(&depths);
     let mut list = parse_list(&mut p, text)?;
     let roots = usize::try_from(pass).expect("u32 fits");
     let limit = usize::try_from(update).expect("u32 fits");
@@ -278,7 +292,7 @@ pub fn read_write_run(
     d.read_totals()?;
     let (width, h, blocks, pairs, main) = d.size.shape();
     report(format!(
-        "XL D={width} H={h} heads={}/{} blocks={blocks}/{}/{blocks} visits=1/{main} values={} pass_roots={pass} update_moves={update} multiplier={multiplier} previous={old}",
+        "XL D={width} H={h} heads={}/{} blocks={blocks}/{}/{blocks} values={} pass_roots={pass} update_moves={update} multiplier={multiplier} previous={old} depths={weights} previous_depths={previous_depths}",
         width / 64,
         h / 64,
         pairs.strict_mul(2),
@@ -291,6 +305,7 @@ pub fn read_write_run(
     let mut work_ms = 0.0;
     let mut recent = VecDeque::new();
     let mut saved_step = step;
+    let mut gap = String::new();
     let mut timer = clock();
     let mut tick = timer;
     loop {
@@ -360,15 +375,16 @@ pub fn read_write_run(
             let batches = passes.len();
             attempt = attempt.strict_add(1);
             let fed = clock();
-            let outcome = d.read_accumulation(&state, &model, passes, attempt)?;
+            let depth = visits(attempt, &depths);
+            let outcome = d.read_accumulation(&state, &model, passes, attempt, depth)?;
             let passed = clock();
             let skipped = u8::from(outcome.is_none());
-            let (depth, loss, norm) = if let Some((gradient, depth, mean, norm)) = outcome {
+            let (loss, norm) = if let Some((gradient, mean, norm)) = outcome {
                 drop(model);
                 model = d.read_update(&mut state, gradient, scale, multiplier)?;
                 p.trained = p.trained.strict_add(games);
                 p.moves = p.moves.strict_add(moves);
-                (depth, mean.to_string(), norm.to_string())
+                (mean.to_string(), norm.to_string())
             } else {
                 p.skips = p.skips.strict_add(1);
                 p.skipped = p.skipped.strict_add(games);
@@ -376,7 +392,7 @@ pub fn read_write_run(
                 if veto(&mut p.vetoes, passed) {
                     halt = Some("stopped: veto limit");
                 }
-                (visits(d.size, attempt), String::new(), String::new())
+                (String::new(), String::new())
             };
             (p.line, p.plies) = (line, plies);
             memory(attempt == newest.unwrap_or(0).strict_add(1))?;
@@ -422,8 +438,12 @@ pub fn read_write_run(
             if bad {
                 halt = Some("stopped: bad file");
             }
-            let mut scores =
-                String::from("attempt,stage,source,games,moves,loss_per_move,score_ms\n");
+            let mut scores = String::from(
+                "attempt,stage,source,games,moves,loss_per_move,fast_loss_per_move,score_ms\n",
+            );
+            // Move-weighted mean of four-visit minus one-visit loss over the
+            // same games.
+            let (mut sum, mut weight) = (0.0, 0.0);
             let active = list
                 .cells
                 .iter()
@@ -435,16 +455,25 @@ pub fn read_write_run(
                     let start = clock();
                     let file = data.join(format!("heldout/S{stage}-{source}.uci"));
                     let (games, moves, _, loss) =
-                        d.read_window(&model, &file, SAMPLE / active, roots)?;
+                        d.read_window(&model, &file, SAMPLE / active, roots, main)?;
+                    let (_, _, _, fast_loss) =
+                        d.read_window(&model, &file, SAMPLE / active, roots, 1)?;
                     let ms = clock().saturating_sub(start);
+                    sum += f64::from(moves) * (loss - fast_loss);
+                    weight += f64::from(moves);
                     writeln!(
                         scores,
-                        "{attempt},S{stage},{source},{games},{moves},{loss},{ms}"
+                        "{attempt},S{stage},{source},{games},{moves},{loss},{fast_loss},{ms}"
                     )
                     .expect("string write");
                 }
             }
             memory(true)?;
+            gap = if weight > 0.0 {
+                format!(" gap_main_fast={:.4}", sum / weight)
+            } else {
+                String::new()
+            };
             p.streak = streak(&previous, &scores, p.streak)?;
             previous = scores;
             fs::create_dir(staging)?;
@@ -461,7 +490,7 @@ pub fn read_write_run(
             saved_step = state.step;
             p.saved = now;
             write_file(&staging.join("state"), |out| {
-                p.write_header(out, pass, update, multiplier, saved_step)?;
+                p.write_header(out, pass, update, multiplier, saved_step, &depths)?;
                 for slab in [&state.master, &state.first, &state.second] {
                     checkpoint::write_values(out, &d.read_values(slab)?)?;
                 }
@@ -482,7 +511,7 @@ pub fn read_write_run(
             File::open(saves)?.sync_all()?;
             let mean = work_ms / f64::from(u32::try_from(n).expect("attempt count fits"));
             report(format!(
-                "saved attempt={attempt} mean_ms_per_update={mean:.3}"
+                "saved attempt={attempt} mean_ms_per_update={mean:.3}{gap}"
             ));
             work_ms = 0.0;
             timer = now;
@@ -513,7 +542,7 @@ pub fn read_write_run(
         }
         let games = p.trained.strict_add(p.skipped);
         write_status(&format!(
-            "{mode}{location} attempt={attempt} games={games} skipped={} moves/s={rate} save_step={saved_step} saved_unix_ms={}{}",
+            "{mode}{location} attempt={attempt} games={games} skipped={} moves/s={rate} depths={weights} save_step={saved_step} saved_unix_ms={}{gap}{}",
             p.skipped, p.saved, flag
         ))?;
         if halt.is_some() || short {

@@ -29,12 +29,17 @@ fn replay(moves: &[&str]) -> Option<(Game, Record)> {
 }
 
 impl Dispatch {
-    // The unchanged training forward at main depth over the whole game.
+    // The unchanged training forward at the given depth over the whole game.
     // Read and check only the current board's raw scores.
-    fn read_scores(&mut self, model: &Model<Projection>, record: Record) -> io::Result<Vec<f32>> {
+    fn read_scores(
+        &mut self,
+        model: &Model<Projection>,
+        record: Record,
+        depth: usize,
+    ) -> io::Result<Vec<f32>> {
         let roots = record.decisions.len();
         let batch = pack(vec![record], roots)?.ok_or(ErrorKind::InvalidInput)?;
-        let Forward { logits, .. } = self.forward(model, batch, self.size.shape().4)?;
+        let Forward { logits, .. } = self.forward(model, batch, depth)?;
         let start = roots.strict_sub(1).strict_mul(MOVE_COUNT);
         let last = self.view::<f32>(&logits, start, MOVE_COUNT)?;
         let scores = self.read_phase(&[last])?.ok_or(ErrorKind::InvalidData)?;
@@ -43,8 +48,10 @@ impl Dispatch {
 }
 
 /// Play UCI with the top-scored legal move of XL for the whole game so far,
-/// without search or sampling (docs/calypso/player.md, One decision). Load
-/// the masters of a version 2 XL state, or seed-zero weights without one.
+/// without search or sampling (docs/calypso/player.md, One decision), at
+/// `depth` visits (1 to 4), else the state's deepest weighted depth (1
+/// without a state). Load
+/// the masters of a version 2 or 3 XL state, or seed-zero weights without one.
 /// Answer `uci`, `isready`, `ucinewgame`, `position startpos [moves ...]`,
 /// `go ...` (clocks ignored) and `quit`; ignore other commands. Write only
 /// UCI to `output`. Illegal or other positions are errors. The caller owns
@@ -52,21 +59,27 @@ impl Dispatch {
 pub fn read_write_uci(
     client: &Client,
     state: Option<&Path>,
+    depth: Option<usize>,
     input: &mut impl BufRead,
     output: &mut impl Write,
     memory: impl Fn(bool) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut d = Dispatch::new(client, Size::Xl)?;
     let layout = layout(d.size);
-    let master = if let Some(path) = state {
-        d.upload(checkpoint::read_masters(path)?)?
+    let (master, saved) = if let Some(path) = state {
+        let (values, k) = checkpoint::read_masters(path)?;
+        (d.upload(values)?, k)
     } else {
         let offsets = d.upload(layout.offsets.clone())?;
-        d.read_initial(&layout, &offsets, SEED)?
+        (d.read_initial(&layout, &offsets, SEED)?, 1)
     };
     let model = d.read_model(&layout, &master)?;
     d.read_totals()?;
     memory(true)?;
+    let depth = depth.unwrap_or(saved);
+    if !(1..=d.size.shape().4).contains(&depth) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
     let limit = u64::try_from(LINE.strict_add(1)).expect("line limit fits in u64");
     let mut position = None;
     let mut line = Vec::new();
@@ -90,7 +103,7 @@ pub fn read_write_uci(
             ["position", ..] => return Err(ErrorKind::InvalidData.into()),
             ["go", ..] => {
                 let (game, record) = position.take().ok_or(ErrorKind::InvalidInput)?;
-                let scores = d.read_scores(&model, record)?;
+                let scores = d.read_scores(&model, record, depth)?;
                 memory(false)?;
                 // Scores are checked finite, so None means no legal move.
                 match game::choose(&game, &scores) {
