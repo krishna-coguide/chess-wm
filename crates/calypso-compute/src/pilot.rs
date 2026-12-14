@@ -5,7 +5,7 @@ mod model;
 mod run;
 mod update;
 
-use crate::attention::{CHANNELS, attn_board};
+use crate::attention::CHANNELS;
 use crate::expansion::{UNITS, invalid, philox, widen};
 use crate::{KEYS, maps, policy, rows};
 use block::{Board, Feed, History, SavedRead};
@@ -243,10 +243,7 @@ impl Dispatch {
         let bad = arg(&bad);
         let (width, _, _, pairs, _) = self.size.shape();
         let next = match map {
-            Map::Ordinary => {
-                attn_board::launch(&self.client, grid, units, shift, raw, bad);
-                None
-            }
+            Map::Ordinary => return Err(ErrorKind::InvalidInput.into()),
             Map::Prepare => {
                 let t = self.empty::<f32>(n)?;
                 let e = self.empty::<u16>(n)?;
@@ -336,11 +333,16 @@ impl Dispatch {
             |d: &mut Self, weights: &Block<Projection>, x: &TensorHandle, map| -> io::Result<_> {
                 let (norm, inv) = d.norm(x, &weights.read.gain, rows)?;
                 let (q, k, v) = d.project_read(&norm, &weights.read, rows)?;
-                let a = d.dot(&heads, &q, &k, KEYS)?;
-                let next = d.normalize(&bank_heads, &model.shift, &a, map)?;
-                let joined = d.empty::<f32>(n)?;
-                d.read(&heads, &a, &v, &joined, false)?;
-                let joined = d.cast(&joined)?;
+                let (joined, a, next) = match map {
+                    Map::Ordinary => (d.board_read(&model.shift, &q, &k, &v)?, None, None),
+                    map => {
+                        let a = d.dot(&heads, &q, &k, KEYS)?;
+                        let next = d.normalize(&bank_heads, &model.shift, &a, map)?;
+                        let joined = d.empty::<f32>(n)?;
+                        d.read(&heads, &a, &v, &joined, false)?;
+                        (d.cast(&joined)?, Some(a), next)
+                    }
+                };
                 let update = d.project(&joined, &weights.read.o, rows)?;
                 let middle = d.skip(x, &update)?;
                 d.sync_writes()?;
@@ -683,11 +685,22 @@ impl Dispatch {
                      prep: Option<&TensorHandle>|
          -> io::Result<_> {
             let f = d.board_feedback(heads, w, g, &board, incoming, step, visit)?;
-            d.backward(heads, &board.a, &f.z, n / KEYS)?;
-            if let Some(t) = prep {
-                d.prepare_backward(t, &h, &f.z)?;
+            if let Some(a) = &board.a {
+                d.backward(heads, a, f.scores()?, n / KEYS)?;
             }
-            let dx = d.board_backward(heads, w, g, &board, &f, &grad.shift, step, visit)?;
+            if let Some(t) = prep {
+                d.prepare_backward(t, &h, f.scores()?)?;
+            }
+            let dx = d.board_backward(
+                heads,
+                w,
+                g,
+                &board,
+                &f,
+                (&model.shift, &grad.shift),
+                step,
+                visit,
+            )?;
             Ok((dx, f.z))
         };
 
@@ -731,9 +744,20 @@ impl Dispatch {
             let (grads, _) = grads.middle.as_chunks::<2>();
             for (([w, apply], [g, dg]), pair) in weights.iter().zip(grads).zip(v.pairs).rev() {
                 let (routed, b) = block(self, apply, dg, pair.use_block, &dx, visit, None)?;
+                let b = b.ok_or(ErrorKind::InvalidInput)?;
+                let a = pair.route.a.as_ref().ok_or(ErrorKind::InvalidInput)?;
                 let f = self.board_feedback(heads, w, g, &pair.route, &routed, step, visit)?;
-                self.map_backward(heads, &pair.route.a, &f.z, &b, &pair.t, &h, &pair.transport)?;
-                dx = self.board_backward(heads, w, g, &pair.route, &f, &grad.shift, step, visit)?;
+                self.map_backward(heads, a, f.scores()?, &b, &pair.t, &h, &pair.transport)?;
+                dx = self.board_backward(
+                    heads,
+                    w,
+                    g,
+                    &pair.route,
+                    &f,
+                    (&model.shift, &grad.shift),
+                    step,
+                    visit,
+                )?;
             }
             dx = fixed(self, &v.entry, &dx)?;
             self.sync_writes()?;

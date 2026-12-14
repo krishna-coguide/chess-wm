@@ -1,0 +1,509 @@
+use super::{CHANNELS, OFFSETS};
+use crate::KEYS;
+use crate::expansion::{invalid, narrow, widen};
+use crate::rows::report;
+use cubecl::prelude::barrier::{Barrier, copy_async};
+use cubecl::prelude::*;
+
+// Flash board attention: one cube of four planes walks the boards of one
+// head; P and dS stay in registers as MMA A operands.
+const PANEL: usize = KEYS * CHANNELS;
+const UNITS: usize = 128;
+
+#[cube]
+fn sum(mut value: f32) -> f32 {
+    value += plane_shuffle_xor(value, 1u32);
+    return value + plane_shuffle_xor(value, 2u32);
+}
+
+// A turned panel is stored [k][row].
+#[cube]
+fn physical(row: usize, k: usize, #[comptime] turn: bool) -> usize {
+    return if comptime!(turn) {
+        k * PITCH + row
+    } else {
+        row * PITCH + k
+    };
+}
+
+// Panels are padded to 72 BF16 per row: eight ldmatrix rows then start
+// 16 bytes apart in the bank period, and every operand, slot and store
+// address is one base plus a constant.
+const PITCH: usize = CHANNELS + 8;
+const PADDED: usize = KEYS * PITCH;
+
+#[cube]
+fn fill(input: &[u16], first: usize, width: usize, panel: &mut [u16]) {
+    #[unroll]
+    for line in 0..PANEL / (8 * UNITS) {
+        let at = (ABSOLUTE_POS % UNITS + line * UNITS) * 8;
+        let src = first + at / CHANNELS * width + at % CHANNELS;
+        let dst = at / CHANNELS * PITCH + at % CHANNELS;
+        copy_async(&input[src..src + 8], &mut panel[dst..dst + 8], 8u32);
+    }
+}
+
+// Four A words for sixteen rows from `row` and keys from 16 step.
+#[cube]
+fn operand_a(
+    panel: &[u16],
+    words: &mut Array<u32>,
+    #[comptime] step: usize,
+    #[comptime] turn: bool,
+) {
+    let define!(Bf) = comptime!(ElemType::Float(cubecl::ir::FloatKind::BF16));
+    let def = cmma::MmaDefinition::<Bf, Bf, f32>::new(16usize, 8usize, 16usize);
+    let lane = ABSOLUTE_POS % 32;
+    let y = ABSOLUTE_POS % UNITS / 32 * 16 + lane / 8 % 2 * 8;
+    let k = step * 16 + lane / 16 * 8;
+    let a = physical(y, k, turn) + lane % 8 * PITCH;
+    let lhs =
+        def.load_matrix::<u16, Const<2>>(&panel[a..a + 8], cmma::MatrixIdent::A, 4usize, turn);
+    #[unroll]
+    for p in 0..4usize {
+        words[p] = u32::reinterpret(lhs[p]);
+    }
+}
+
+// B words for 32 output columns from 32 part, keys from 16 step.
+#[cube]
+fn operand_b(
+    panel: &[u16],
+    words: &mut Array<u32>,
+    #[comptime] part: usize,
+    #[comptime] step: usize,
+    #[comptime] turn: bool,
+) {
+    let define!(Bf) = comptime!(ElemType::Float(cubecl::ir::FloatKind::BF16));
+    let def = cmma::MmaDefinition::<Bf, Bf, f32>::new(16usize, 8usize, 16usize);
+    let lane = ABSOLUTE_POS % 32;
+    #[unroll]
+    for j in 0..2usize {
+        let x = part * 32 + j * 16 + lane / 16 * 8;
+        let k = step * 16 + lane / 8 % 2 * 8;
+        let b = physical(x, k, turn) + lane % 8 * PITCH;
+        let rhs =
+            def.load_matrix::<u16, Const<2>>(&panel[b..b + 8], cmma::MatrixIdent::B, 4usize, turn);
+        #[unroll]
+        for p in 0..4usize {
+            words[4 + j * 4 + p] = u32::reinterpret(rhs[p]);
+        }
+    }
+}
+
+// One A fragment times four B column tiles. No operand checks: every
+// invalid input reaches a checked score or output.
+#[cube]
+fn lean(words: &Array<u32>, sums: &mut Array<Vector<f32, Const<2>>>) {
+    let define!(Bf) = comptime!(ElemType::Float(cubecl::ir::FloatKind::BF16));
+    let def = cmma::MmaDefinition::<Bf, Bf, f32>::new(16usize, 8usize, 16usize);
+    let mut a = Array::<Vector<Bf, Const<2>>>::new(4usize);
+    #[unroll]
+    for p in 0..4usize {
+        a[p] = Vector::<Bf, Const<2>>::reinterpret(words[p]);
+    }
+    #[unroll]
+    for j in 0..4usize {
+        let mut b = Array::<Vector<Bf, Const<2>>>::new(2usize);
+        #[unroll]
+        for p in 0..2usize {
+            b[p] = Vector::<Bf, Const<2>>::reinterpret(words[4 + 2 * j + p]);
+        }
+        let mut c = Array::<Vector<f32, Const<2>>>::new(2usize);
+        c[0] = sums[2 * j];
+        c[1] = sums[2 * j + 1];
+        let d = def.execute(&a, &b, &c);
+        sums[2 * j] = d[0];
+        sums[2 * j + 1] = d[1];
+    }
+}
+
+#[cube]
+fn drain(sums: &Array<Vector<f32, Const<2>>>, out: &mut Array<f32>, #[comptime] part: usize) {
+    #[unroll]
+    for i in 0..16usize {
+        out[i / 8 * 16 + part * 8 + i % 8] = sums[i % 8 / 2 * 2 + i / 8].extract(i % 2);
+    }
+}
+
+// out[y][x] = sum_k L[y][k] R[x][k] for this plane's sixteen rows, in cell order.
+// A turned L or R panel is stored [k][y] or [k][x].
+#[cube]
+fn tile(
+    left: &[u16],
+    right: &[u16],
+    out: &mut Array<f32>,
+    #[comptime] turn_a: bool,
+    #[comptime] turn_b: bool,
+) {
+    #[unroll]
+    for part in 0..2usize {
+        let mut sums = Array::<Vector<f32, Const<2>>>::new(8usize);
+        #[unroll]
+        for step in 0..4usize {
+            let mut words = Array::<u32>::new(12usize);
+            operand_a(left, &mut words, step, turn_a);
+            operand_b(right, &mut words, part, step, turn_b);
+            lean(&words, &mut sums);
+        }
+        drain(&sums, out, part);
+    }
+}
+
+// The same with A rows from registers (cell order), against a turned R.
+#[cube]
+fn tile_held(values: &Array<f32>, right: &[u16], out: &mut Array<f32>) {
+    #[unroll]
+    for part in 0..2usize {
+        let mut sums = Array::<Vector<f32, Const<2>>>::new(8usize);
+        #[unroll]
+        for step in 0..4usize {
+            let mut words = Array::<u32>::new(12usize);
+            // (g, 2t), (g+8, 2t), (g, 2t+8), (g+8, 2t+8) of sixteen keys.
+            #[unroll]
+            for p in 0..4usize {
+                let i = p % 2 * 16 + step * 4 + p / 2 * 2;
+                let low = u32::cast_from(narrow(values[i]));
+                let high = u32::cast_from(narrow(values[i + 1]));
+                words[p] = low | (high << 16);
+            }
+            operand_b(right, &mut words, part, step, true);
+            lean(&words, &mut sums);
+        }
+        drain(&sums, out, part);
+    }
+}
+
+// Lane 4g+t of plane w holds row 16w+g (cells 0..16) and 16w+g+8
+// (cells 16..32), columns 8n+2t+e for cell 16h+2n+e.
+#[cube]
+fn row_base(first: usize, width: usize) -> usize {
+    let unit = ABSOLUTE_POS % UNITS;
+    return first + (unit / 32 * 16 + unit % 32 / 4) * width + unit % 4 * 2;
+}
+
+#[cube]
+fn rest(width: usize, #[comptime] i: usize) -> usize {
+    return i / 16 * 8 * width + i % 16 / 2 * 8 + i % 2;
+}
+
+#[cube]
+fn table(shift: &[f32], head: usize, slots: &mut [f32]) {
+    let mut i = ABSOLUTE_POS % UNITS;
+    while i < OFFSETS {
+        slots[i] = shift[head * OFFSETS + i];
+        i += UNITS;
+    }
+}
+
+// Status probes: x * 0 is zero for finite x and NaN for NaN or infinity.
+// Strict FP32 order keeps each probe a running sum, not a tree of flags.
+// Query rank 2w+h, file g; key rank n, file 2t+e. Offset
+// (7 + n - 2w - h) * 15 + 7 + 2t + e - g, never below zero.
+#[cube]
+fn softmax_rows(a: &mut Array<f32>, slots: &[f32]) -> f32 {
+    let unit = ABSOLUTE_POS % UNITS;
+    let base = (7 - unit / 32 * 2) * 15 + 7 + unit % 4 * 2 - unit % 32 / 4;
+    let mut probe = 0.0f32;
+    #[unroll]
+    for row in 0..2usize {
+        let mut maximum = 0.0f32;
+        #[unroll]
+        for j in 0..16usize {
+            let i = row * 16 + j;
+            let score = a[i] / 8.0 + slots[base + j / 2 * 15 + j % 2 - row * 15];
+            probe += score * 0.0;
+            a[i] = score;
+            maximum = if comptime!(j == 0) {
+                score
+            } else {
+                maximum.max(score)
+            };
+        }
+        maximum = maximum.max(plane_shuffle_xor(maximum, 1u32));
+        maximum = maximum.max(plane_shuffle_xor(maximum, 2u32));
+        let mut total = 0.0f32;
+        #[unroll]
+        for j in 0..16usize {
+            let i = row * 16 + j;
+            let difference = a[i] - maximum;
+            probe += difference * 0.0;
+            a[i] = difference.exp();
+            total += a[i];
+        }
+        // At least exp(0) = 1 for finite scores.
+        total = sum(total);
+        probe += total * 0.0;
+        #[unroll]
+        for j in 0..16usize {
+            a[row * 16 + j] /= total;
+        }
+    }
+    return probe;
+}
+
+#[cube]
+fn store_bf16(result: &Array<f32>, out: &mut [u16], base: usize, width: usize) -> f32 {
+    let mut probe = 0.0f32;
+    #[unroll]
+    for i in 0..32usize {
+        let bits = narrow(result[i]);
+        out[base + rest(width, i)] = bits;
+        probe += widen(bits) * 0.0;
+    }
+    return probe;
+}
+
+// A row-major [query][key] BF16 copy for a turned product.
+#[cube]
+fn publish_rows(values: &Array<f32>, panel: &mut [u16]) {
+    let base = row_base(0usize, PITCH);
+    #[unroll]
+    for i in 0..32usize {
+        panel[base + rest(PITCH, i)] = narrow(values[i]);
+    }
+}
+
+// Grid: heads x stripes. Cube (stripe, head) reads boards stripe, stripe +
+// stripes, ... of one head. Status per cube.
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_square(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    shift: &[f32],
+    y: &mut [u16],
+    bad: &mut [u32],
+) {
+    let heads = shift.len() / OFFSETS;
+    let width = heads * CHANNELS;
+    let head = CUBE_POS % heads;
+    let stripes = CUBE_COUNT / heads;
+    let boards = y.len() / (KEYS * width);
+    let mut stage = Shared::<[u16]>::new_aligned_slice(3 * PADDED, 16usize);
+    let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
+    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    table(shift, head, slots.as_mut_slice());
+    let mut probe = 0.0f32;
+    let mut board = CUBE_POS / heads;
+    while board < boards {
+        let first = board * KEYS * width + head * CHANNELS;
+        fill(q, first, width, &mut stage[0..PADDED]);
+        fill(k, first, width, &mut stage[PADDED..2 * PADDED]);
+        landed.commit_copy_async();
+        landed.arrive_and_wait();
+        fill(v, first, width, &mut stage[2 * PADDED..3 * PADDED]);
+        landed.commit_copy_async();
+        let mut a = Array::<f32>::new(32usize);
+        tile(
+            &stage[0..PADDED],
+            &stage[PADDED..2 * PADDED],
+            &mut a,
+            false,
+            false,
+        );
+        probe += softmax_rows(&mut a, slots.as_slice());
+        landed.arrive_and_wait();
+        let mut result = Array::<f32>::new(32usize);
+        tile_held(&a, &stage[2 * PADDED..3 * PADDED], &mut result);
+        probe += store_bf16(&result, y, row_base(first, width), width);
+        // Every plane has read Q, K and V before the next board lands.
+        sync_cube();
+        board += stripes;
+    }
+    report(invalid(probe), bad, UNITS);
+}
+
+// Gradients are BF16. Parts get each cube's in-order board sum of FP32 dS
+// in the dS layout [stripe, query, head, key] for attn_shift.
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_square_backward(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    shift: &[f32],
+    dy: &[u16],
+    dq: &mut [u16],
+    dk: &mut [u16],
+    dv: &mut [u16],
+    parts: &mut [f32],
+    bad: &mut [u32],
+) {
+    let heads = shift.len() / OFFSETS;
+    let width = heads * CHANNELS;
+    let head = CUBE_POS % heads;
+    let stripe = CUBE_POS / heads;
+    let stripes = CUBE_COUNT / heads;
+    let boards = dq.len() / (KEYS * width);
+    let mut stage = Shared::<[u16]>::new_aligned_slice(4 * PADDED, 16usize);
+    let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
+    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    table(shift, head, slots.as_mut_slice());
+    let mut probe = 0.0f32;
+    let mut total = Array::<f32>::new(32usize);
+    #[unroll]
+    for i in 0..32usize {
+        total[i] = 0.0;
+    }
+    let mut board = stripe;
+    while board < boards {
+        let first = board * KEYS * width + head * CHANNELS;
+        let base = row_base(first, width);
+        // Slots: Q, K (then dS), dY, V (then P).
+        fill(q, first, width, &mut stage[0..PADDED]);
+        fill(k, first, width, &mut stage[PADDED..2 * PADDED]);
+        fill(dy, first, width, &mut stage[2 * PADDED..3 * PADDED]);
+        fill(v, first, width, &mut stage[3 * PADDED..4 * PADDED]);
+        landed.commit_copy_async();
+        landed.arrive_and_wait();
+        let mut a = Array::<f32>::new(32usize);
+        tile(
+            &stage[0..PADDED],
+            &stage[PADDED..2 * PADDED],
+            &mut a,
+            false,
+            false,
+        );
+        probe += softmax_rows(&mut a, slots.as_slice());
+        let mut z = Array::<f32>::new(32usize);
+        tile(
+            &stage[2 * PADDED..3 * PADDED],
+            &stage[3 * PADDED..4 * PADDED],
+            &mut z,
+            false,
+            false,
+        );
+        // The row correction uses FP32 A and Z; only products see BF16.
+        #[unroll]
+        for row in 0..2usize {
+            let mut mean = 0.0f32;
+            #[unroll]
+            for j in 0..16usize {
+                let i = row * 16 + j;
+                mean += a[i] * z[i];
+            }
+            mean = sum(mean);
+            #[unroll]
+            for j in 0..16usize {
+                let i = row * 16 + j;
+                let difference = z[i] - mean;
+                z[i] = a[i] * difference;
+                total[i] += z[i];
+            }
+        }
+        // All planes finished reading V. P replaces it.
+        sync_cube();
+        publish_rows(&a, &mut stage[3 * PADDED..4 * PADDED]);
+        let mut result = Array::<f32>::new(32usize);
+        tile_held(&z, &stage[PADDED..2 * PADDED], &mut result);
+        #[unroll]
+        for i in 0..32usize {
+            result[i] /= 8.0;
+        }
+        probe += store_bf16(&result, dq, base, width);
+        // All planes finished reading K. dS replaces it.
+        sync_cube();
+        publish_rows(&z, &mut stage[PADDED..2 * PADDED]);
+        sync_cube();
+        tile(
+            &stage[3 * PADDED..4 * PADDED],
+            &stage[2 * PADDED..3 * PADDED],
+            &mut result,
+            true,
+            true,
+        );
+        probe += store_bf16(&result, dv, base, width);
+        tile(
+            &stage[PADDED..2 * PADDED],
+            &stage[0..PADDED],
+            &mut result,
+            true,
+            true,
+        );
+        #[unroll]
+        for i in 0..32usize {
+            result[i] /= 8.0;
+        }
+        probe += store_bf16(&result, dk, base, width);
+        // Every plane has read all panels before the next board lands.
+        sync_cube();
+        board += stripes;
+    }
+    let base = row_base(stripe * KEYS * width + head * CHANNELS, width);
+    #[unroll]
+    for i in 0..32usize {
+        parts[base + rest(width, i)] = total[i];
+        probe += total[i] * 0.0;
+    }
+    report(invalid(probe), bad, UNITS);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{self, BUFFER};
+
+    // Both kernels as launched: 128 units, four planes.
+    fn kernels() -> [KernelDefinition; 2] {
+        let (settings, device, target) = test_support::setup(128);
+        let forward = attn_square::AttnSquare::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        let (settings, device, target) = test_support::setup(128);
+        let backward = attn_square_backward::AttnSquareBackward::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+            BUFFER, BUFFER, BUFFER,
+        );
+        return [
+            define_kernel(&forward).unwrap(),
+            define_kernel(&backward).unwrap(),
+        ];
+    }
+
+    #[test]
+    fn expands_board_products() {
+        use cubecl::ir::dialect::matrix::MmaManualOp;
+        use cubecl::ir::prelude::Op;
+        use cubecl::ir::rewrite::visit_all_ops_of_type;
+
+        for definition in kernels() {
+            let scope = definition.body;
+            let errors = scope.pop_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+            let module = scope.state().module.get_operation();
+            let mut found = false;
+            visit_all_ops_of_type::<MmaManualOp, _>(
+                scope.ctx(),
+                &mut found,
+                module,
+                |ctx, f, op| {
+                    let shape = op.shape(ctx);
+                    assert_eq!((shape.m, shape.n, shape.k), (16, 8, 16));
+                    *f = true;
+                },
+            );
+            assert!(found);
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn lowers_board_products_to_sm120() {
+        use BufferIOAttr::{ReadOnly, WriteOnly};
+
+        let [forward, backward] = kernels();
+        println!("attn_square");
+        test_support::compile(
+            forward,
+            &[ReadOnly, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+        println!("attn_square_backward");
+        test_support::compile(
+            backward,
+            &[
+                ReadOnly, ReadOnly, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly,
+                WriteOnly, WriteOnly,
+            ],
+        );
+    }
+}
