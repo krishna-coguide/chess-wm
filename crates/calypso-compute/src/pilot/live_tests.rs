@@ -484,6 +484,52 @@ fn step() {
 }
 
 #[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn uci() {
+    use std::fmt::Write;
+
+    check(|d| {
+        if d.size == Size::Pilot {
+            return;
+        }
+        let layout = layout(d.size);
+        let offsets = d.upload(layout.offsets.clone()).unwrap();
+        let master = d.read_initial(&layout, &offsets, SEED).unwrap();
+        let model = d.read_model(&layout, &master).unwrap();
+        let line = "e2e4 e7e5 g1f3 b8c6\n";
+        let batch = read_batch(&mut line.as_bytes(), &mut None, 1, BATCH_ROOTS)
+            .unwrap()
+            .unwrap();
+        let Forward { logits, .. } = d.forward(&model, batch, d.size.shape().4).unwrap();
+        d.read_totals().unwrap();
+        let rows = d.read_values(&logits).unwrap();
+        drop((model, master, offsets));
+        // Row t of the training game sees only its first t moves: the start,
+        // then Black, White and Black to move, the last row included.
+        let mut game = game::initial();
+        let mut input = String::from("uci\nisready\nucinewgame\n");
+        let mut expected = String::from("id name Calypso XL\nid author chess-wm\nuciok\nreadyok\n");
+        let (rows, _) = rows.as_chunks::<MOVE_COUNT>();
+        let mut played = String::new();
+        for (row, text) in rows.iter().zip(line.split_whitespace()) {
+            writeln!(input, "position startpos moves{played}\ngo wtime 1 btime 1").unwrap();
+            let mv = game::choose(&game, row).unwrap();
+            writeln!(expected, "bestmove {mv}").unwrap();
+            let next = game::parse_uci(&game, text).unwrap();
+            game::play(&mut game, next).unwrap();
+            write!(played, " {text}").unwrap();
+        }
+        input.push_str("quit\n");
+        let mut output = Vec::new();
+        read_write_uci(&d.client, None, &mut input.as_bytes(), &mut output, |_| {
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), expected);
+    });
+}
+
+#[test]
 #[ignore = "requires an SM120 GPU"]
 fn xl_update_timing() {
     use std::fmt::Write;

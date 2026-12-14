@@ -3,6 +3,7 @@ mod checkpoint;
 mod dispatch;
 mod model;
 mod run;
+mod uci;
 mod update;
 
 use crate::attention::{CHANNELS, attn_board};
@@ -20,6 +21,7 @@ pub use run::{RunLimit, read_write_run};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;
+pub use uci::read_write_uci;
 
 const SEED: u32 = 0;
 
@@ -64,6 +66,11 @@ fn read_batch(
         roots = next;
     }
     games.sort_unstable_by_key(|game| game.decisions.len());
+    return pack(games, roots);
+}
+
+// Pack whole games in the given order with their total root count.
+fn pack(games: Vec<Record>, roots: usize) -> io::Result<Option<Batch>> {
     let Some(first) = games.first() else {
         return Ok(None);
     };
