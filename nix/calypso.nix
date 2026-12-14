@@ -8,6 +8,9 @@
   makeWrapper,
   stdenv,
   lib,
+  writeShellApplication,
+  fastchess,
+  stockfish,
 }:
 
 let
@@ -28,6 +31,29 @@ let
     package.name
     "--lib"
   ];
+  # UCI_Elo is calibrated at 120s+1s (Stockfish wiki, UCI_Elo). XL's clock is
+  # never the limit: it plays each move without search.
+  match = writeShellApplication {
+    name = "match";
+    runtimeInputs = [ fastchess ];
+    text = ''
+      if (( $# < 3 || $# > 5 )); then
+        echo 'usage: match STATE ELO PAIRS [BOOK [CONCURRENCY]]' >&2
+        exit 64
+      fi
+      state=$1 elo=$2 pairs=$3 book=''${4:-} concurrency=''${5:-6}
+      openings=()
+      if [[ -n $book ]]; then
+        openings=(-openings "file=$book" format=pgn)
+      fi
+      fastchess -engine name=calypso-xl cmd="''${0%/*}/train" args="uci $state" tc=86400+60 \
+        -engine name="stockfish-$elo" cmd=${lib.getExe stockfish} tc=120+1 option.Threads=1 \
+        option.Hash=16 option.UCI_LimitStrength=true option.UCI_Elo="$elo" \
+        "''${openings[@]}" -rounds "$pairs" -concurrency "$concurrency" \
+        -pgnout file=match.pgn -log file=match.log level=info engine=true \
+        -startup-ms 600000 -autosaveinterval 0
+    '';
+  };
   environment = ''
     export HOME="$TMPDIR/home" XDG_DATA_HOME="$TMPDIR/data" CARGO_HOME="$TMPDIR/cargo"
   '';
@@ -147,6 +173,7 @@ rustPlatform.buildRustPackage (
       install -Dm755 target/x86_64-unknown-linux-gnu/release/examples/train "$out/bin/train"
       test -s "$out/bin/train"
       wrapProgram "$out/bin/train" --set CUDA_PATH ${cuda_nvcc}
+      install -Dm755 ${lib.getExe match} "$out/bin/match"
       runHook postInstall
     '';
   }

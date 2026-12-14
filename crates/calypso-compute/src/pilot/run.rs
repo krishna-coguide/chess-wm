@@ -141,24 +141,30 @@ fn read_passes(
     return Ok((passes, games, moves, eof));
 }
 
-fn read_missing(data: &Path, list: &List) -> io::Result<Vec<u64>> {
+// Stages without every held-out file usable, and whether a later train file
+// or a held-out file is marked bad. A marked train file at or before the
+// cursor fails at once: unsaved updates may hold its games.
+fn read_missing(data: &Path, list: &List, file: usize) -> io::Result<(Vec<u64>, bool)> {
     let mut missing = Vec::new();
-    for entry in &list.files {
+    let mut bad = false;
+    for (i, entry) in (0..).zip(&list.files) {
         let path = data.join(format!("S{}/{}", entry.stage, entry.name));
         if path.with_added_extension("bad").try_exists()? {
-            return Err(BAD.into());
+            if i <= file {
+                return Err(BAD.into());
+            }
+            bad = true;
         }
     }
     for (stage, source) in &list.cells {
         let path = data.join(format!("heldout/S{stage}-{source}.uci"));
-        if path.with_added_extension("bad").try_exists()? {
-            return Err(BAD.into());
-        }
-        if !path.try_exists()? || File::open(path)?.metadata()?.len() == 0 {
+        let marked = path.with_added_extension("bad").try_exists()?;
+        if marked || !path.try_exists()? || File::open(path)?.metadata()?.len() == 0 {
             missing.push(*stage);
         }
+        bad |= marked;
     }
-    return Ok(missing);
+    return Ok((missing, bad));
 }
 
 fn write_file(
@@ -247,8 +253,10 @@ pub fn read_write_run(
         let dir = saves.join(format!("{id:010}"));
         previous = fs::read_to_string(dir.join("heldout.csv"))?;
         let mut input = BufReader::new(File::open(dir.join("state"))?);
-        let (p, step, rate) = checkpoint::read_header(&mut input, pass, update, &text)?;
-        if u64::from(step).checked_add(p.skips) != Some(u64::from(id)) {
+        let (p, [roots, moves, step], rate) = checkpoint::read_header(&mut input, text.len())?;
+        if [roots, moves] != [pass, update]
+            || u64::from(step).checked_add(p.skips) != Some(u64::from(id))
+        {
             return Err(BAD.into());
         }
         let payload = checkpoint::read_payload(&mut input, Size::Xl)?;
@@ -286,15 +294,25 @@ pub fn read_write_run(
         let mut stop = matches!(until, RunLimit::Stop(n) if n <= attempt);
         let mut complete = false;
         let mut stage_end = false;
-        let mut failed = false;
+        let mut halt = None;
         if input.is_none() {
-            let missing = read_missing(data, &list)?;
+            // A marked later file or a broken list prefix seals the work since
+            // the last save before exit 65; the saved list stays the old one.
+            match parse_list(&mut p, fs::read_to_string(path)?) {
+                Ok(fresh) => list = fresh,
+                Err(_) => halt = Some("stopped: list changed"),
+            }
+            let (missing, bad) = read_missing(data, &list, p.file)?;
+            if bad {
+                halt = Some("stopped: bad file");
+            }
             let done = list.files.get(p.file).is_some_and(|f| p.line == f.games);
             let index = p.file.strict_add(usize::from(done));
             complete = index == list.files.len() && list.end;
             if let Some(f) = list.files.get(index)
                 && !missing.contains(&f.stage)
                 && !stop
+                && halt.is_none()
             {
                 let file = data.join(format!("S{}/{}", f.stage, f.name));
                 if file.try_exists()? {
@@ -349,7 +367,9 @@ pub fn read_write_run(
                 p.skips = p.skips.strict_add(1);
                 p.skipped = p.skipped.strict_add(games);
                 p.skipped_moves = p.skipped_moves.strict_add(moves);
-                failed = veto(&mut p.vetoes, passed);
+                if veto(&mut p.vetoes, passed) {
+                    halt = Some("stopped: veto limit");
+                }
                 (visits(d.size, attempt), String::new(), String::new())
             };
             (p.line, p.plies) = (line, plies);
@@ -387,12 +407,15 @@ pub fn read_write_run(
             timer = now;
         }
         if !rows.is_empty()
-            && (now.saturating_sub(timer) >= HOUR || waiting || stage_end || stop || failed)
+            && (now.saturating_sub(timer) >= HOUR || waiting || stage_end || stop || halt.is_some())
         {
             if Path::new("disk-low").try_exists()? {
                 return Err(ErrorKind::StorageFull.into());
             }
-            let missing = read_missing(data, &list)?;
+            let (missing, bad) = read_missing(data, &list, p.file)?;
+            if bad {
+                halt = Some("stopped: bad file");
+            }
             let mut scores =
                 String::from("attempt,stage,source,games,moves,loss_per_move,score_ms\n");
             for (stage, source) in &list.cells {
@@ -453,8 +476,8 @@ pub fn read_write_run(
             timer = now;
         }
         let short = complete && !stop && matches!(until, RunLimit::Decay(_));
-        let mode = match (failed, complete, stop, waiting) {
-            (true, ..) => "stopped: veto limit",
+        let mode = match (halt, complete, stop, waiting) {
+            (Some(mode), ..) => mode,
             (_, true, ..) if short => "stopped: insufficient data",
             (_, true, ..) => "complete",
             (_, _, true, _) => "stopped: requested",
@@ -478,10 +501,10 @@ pub fn read_write_run(
         }
         let games = p.trained.strict_add(p.skipped);
         write_status(&format!(
-            "{mode}{location} attempt={attempt} games={games} skipped={} moves/s={rate} save_step={saved_step} save_ms={}{}",
+            "{mode}{location} attempt={attempt} games={games} skipped={} moves/s={rate} save_step={saved_step} saved_unix_ms={}{}",
             p.skipped, p.saved, flag
         ))?;
-        if failed || short {
+        if halt.is_some() || short {
             return Err(BAD.into());
         }
         if complete || stop {
@@ -489,9 +512,6 @@ pub fn read_write_run(
         }
         if waiting {
             wait();
-        }
-        if input.is_none() {
-            list = parse_list(&mut p, fs::read_to_string(path)?)?;
         }
     }
 }
