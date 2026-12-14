@@ -6,9 +6,9 @@ use crate::expansion::{
     ff_tiled_gelu, ff_tiled_reverse, ff_tiled_skip, ff_totals, ff_weights,
 };
 use crate::rows::{
-    ff_add, ff_cast, ff_cast_scanned, ff_gain, ff_gain_narrow, ff_gain_total, ff_gelu,
-    ff_gelu_backward, ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm, ff_norm_backward,
-    ff_norm_backward_narrow, ff_norm_scanned, ff_skip,
+    ff_add, ff_cast, ff_cast_scanned, ff_gain_total, ff_gelu, ff_gelu_backward,
+    ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm, ff_norm_backward, ff_norm_backward_narrow,
+    ff_norm_gain, ff_norm_gain_narrow, ff_norm_scanned, ff_skip,
 };
 use crate::wide::ff_wide_staged;
 use cubecl::bytes::Bytes;
@@ -1359,15 +1359,46 @@ impl Dispatch {
         let parts = [0, terms.min(2) - 1, terms - 1].map(|i| dy[i]);
         let dx = self.empty::<f32>(n)?;
         let units = CubeDim::new_1d(threads(UNITS));
-        let bad = self.bad(rows)?;
+        let shape = (terms, direct.is_some(), g.is_some());
+        let Some(dgain) = dgain else {
+            let bad = self.bad(rows)?;
+            let launch = if narrow {
+                ff_norm_backward_narrow::launch
+            } else {
+                ff_norm_backward::launch
+            };
+            launch(
+                &self.client,
+                grid(rows)?,
+                units,
+                input::<u16>(x, n)?,
+                arg(gain),
+                arg(inv),
+                arg(parts[0]),
+                arg(parts[1]),
+                arg(parts[2]),
+                arg(direct.unwrap_or(inv)),
+                arg(&dx),
+                arg(g.unwrap_or(x)),
+                arg(&bad),
+                shape.0,
+                shape.1,
+                shape.2,
+            );
+            return Ok(dx);
+        };
+        // One cube per ff_gain lane reverses its rows and keeps the lane sums.
+        self.write(dgain);
+        let partials = self.empty::<f32>(UNITS.strict_mul(width))?;
+        let bad = self.bad(UNITS)?;
         let launch = if narrow {
-            ff_norm_backward_narrow::launch
+            ff_norm_gain_narrow::launch
         } else {
-            ff_norm_backward::launch
+            ff_norm_gain::launch
         };
         launch(
             &self.client,
-            grid(rows)?,
+            grid(UNITS)?,
             units,
             input::<u16>(x, n)?,
             arg(gain),
@@ -1378,41 +1409,20 @@ impl Dispatch {
             arg(direct.unwrap_or(inv)),
             arg(&dx),
             arg(g.unwrap_or(x)),
+            arg(&partials),
             arg(&bad),
-            terms,
-            direct.is_some(),
-            g.is_some(),
+            shape,
+            width / UNITS,
         );
-        if let Some(dgain) = dgain {
-            self.write(dgain);
-            let partials = self.empty::<f32>(UNITS.strict_mul(width))?;
-            let launch = if narrow {
-                ff_gain_narrow::launch
-            } else {
-                ff_gain::launch
-            };
-            launch(
-                &self.client,
-                grid(width)?,
-                units,
-                arg(x),
-                arg(inv),
-                arg(parts[0]),
-                arg(parts[1]),
-                arg(parts[2]),
-                arg(&partials),
-                terms,
-            );
-            let bad = self.bad(width)?;
-            ff_gain_total::launch(
-                &self.client,
-                grid(width)?,
-                units,
-                arg(&partials),
-                input::<f32>(dgain, width)?,
-                arg(&bad),
-            );
-        }
+        let bad = self.bad(width)?;
+        ff_gain_total::launch(
+            &self.client,
+            grid(width)?,
+            units,
+            arg(&partials),
+            input::<f32>(dgain, width)?,
+            arg(&bad),
+        );
         return Ok(dx);
     }
 

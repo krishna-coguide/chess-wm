@@ -311,6 +311,123 @@ fn norm_backward(
     report(failed, bad, UNITS);
 }
 
+// ff_norm_backward and ff_gain in one pass: cube l reverses rows l, l + UNITS,
+// ... in order with unchanged row math, and keeps ff_gain's lane sums for its
+// `steps` channels per unit, so dx, g and the partials are bit-identical.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_norm_gain(
+    x: &[u16],
+    gain: &[f32],
+    inv: &[f32],
+    first: &[f32],
+    second: &[f32],
+    third: &[f32],
+    direct: &[f32],
+    dx: &mut [f32],
+    g: &mut [u16],
+    partials: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] shape: (usize, bool, bool),
+    #[comptime] steps: usize,
+) {
+    let wide = ComptimeOption::new_Some((first, second, third));
+    let narrow = ComptimeOption::new_None();
+    norm_gain(
+        x, gain, inv, wide, narrow, direct, dx, g, partials, bad, shape, steps,
+    );
+}
+
+// As ff_norm_gain with BF16 input gradients.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_norm_gain_narrow(
+    x: &[u16],
+    gain: &[f32],
+    inv: &[f32],
+    first: &[u16],
+    second: &[u16],
+    third: &[u16],
+    direct: &[f32],
+    dx: &mut [f32],
+    g: &mut [u16],
+    partials: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] shape: (usize, bool, bool),
+    #[comptime] steps: usize,
+) {
+    let wide = ComptimeOption::new_None();
+    let narrow = ComptimeOption::new_Some((first, second, third));
+    norm_gain(
+        x, gain, inv, wide, narrow, direct, dx, g, partials, bad, shape, steps,
+    );
+}
+
+#[cube]
+fn norm_gain(
+    x: &[u16],
+    gain: &[f32],
+    inv: &[f32],
+    wide: Wide,
+    narrow: Narrow,
+    direct: &[f32],
+    dx: &mut [f32],
+    g: &mut [u16],
+    partials: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] shape: (usize, bool, bool),
+    #[comptime] steps: usize,
+) {
+    let (terms, residual, cast) = comptime!(shape);
+    let width = gain.len();
+    let unit = ABSOLUTE_POS % UNITS;
+    let mut sums = Array::<f32>::new(steps);
+    #[unroll]
+    for step in 0..steps {
+        sums[step] = 0.0;
+    }
+    let mut failed = false;
+    let mut row = CUBE_POS;
+    while row < inv.len() {
+        let start = row * width;
+        let a = inv[row];
+        let mut dot = 0.0f32;
+        #[unroll]
+        for step in 0..steps {
+            let c = step * UNITS + unit;
+            let i = start + c;
+            let dy = joined(wide, narrow, i, terms);
+            let value = widen(x[i]);
+            dot += scaled(value, a, dy * gain[c]);
+            sums[step] += scaled(value, a, dy);
+        }
+        let mean = cube_sum(dot, UNITS) / f32::cast_from(width);
+        failed = failed || invalid(mean);
+        #[unroll]
+        for step in 0..steps {
+            let c = step * UNITS + unit;
+            let i = start + c;
+            let dy = joined(wide, narrow, i, terms);
+            let branch = feedback(widen(x[i]), a, dy * gain[c], mean);
+            let value = if comptime!(residual) {
+                add(direct[i], branch)
+            } else {
+                branch
+            };
+            dx[i] = value;
+            failed = failed || invalid(value);
+            if comptime!(cast) {
+                let overflow = write_bf16(value, false, g, i);
+                failed = failed || overflow;
+            }
+        }
+        row += UNITS;
+    }
+    #[unroll]
+    for step in 0..steps {
+        partials[CUBE_POS * width + step * UNITS + unit] = sums[step];
+    }
+    report(failed, bad, UNITS);
+}
+
 // Lane l sums rows l, l + UNITS, ... of one channel, in row order. Adjacent
 // units read adjacent channels of one row: unit u of cube b serves lane
 // b / chunks * 4 + u / 32 and channel b % chunks * 32 + u % 32.
@@ -836,6 +953,49 @@ mod tests {
                     used(residual, ReadOnly),
                     WriteOnly,
                     used(cast, WriteOnly),
+                    WriteOnly,
+                ],
+            );
+        }
+        for (terms, residual, cast, narrow) in [
+            (1, false, false, false),
+            (1, true, true, false),
+            (3, true, false, false),
+            (1, true, true, true),
+            (3, true, false, true),
+        ] {
+            let (settings, device, target) = setup(units);
+            let shape = (terms, residual, cast);
+            let definition = if narrow {
+                let kernel = ff_norm_gain_narrow::FfNormGainNarrow::new(
+                    settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                    BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, shape, 8,
+                );
+                define_kernel(&kernel).unwrap()
+            } else {
+                let kernel = ff_norm_gain::FfNormGain::new(
+                    settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                    BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, shape, 8,
+                );
+                define_kernel(&kernel).unwrap()
+            };
+            println!(
+                "ff_norm_gain units={units} terms={terms} residual={residual} cast={cast} narrow={narrow} steps=8"
+            );
+            let used = |on: bool, attr| if on { attr } else { Dead };
+            compile(
+                definition,
+                &[
+                    ReadOnly,
+                    ReadOnly,
+                    ReadOnly,
+                    ReadOnly,
+                    used(terms > 1, ReadOnly),
+                    used(terms > 2, ReadOnly),
+                    used(residual, ReadOnly),
+                    WriteOnly,
+                    used(cast, WriteOnly),
+                    WriteOnly,
                     WriteOnly,
                 ],
             );

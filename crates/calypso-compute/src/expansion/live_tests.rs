@@ -319,6 +319,197 @@ fn fused_tiles_on_sm120() {
 
 // Producers that scan what they store must match their plain kernels and
 // `ff_scan` of their output.
+// The fused reverse and gain partials match ff_norm_backward, ff_gain and
+// ff_gain_total bit for bit: FP32 and BF16 parts, three terms and one, with
+// a NaN row and an overflowing row, over 300 rows so lanes take 2 or 3.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn norm_gain_on_sm120() {
+    use crate::rows::{ff_gain_narrow, ff_norm_backward_narrow, ff_norm_gain, ff_norm_gain_narrow};
+    test_support::on_cuda(|client| {
+        const ROWS: usize = 300;
+        const WIDTH: usize = 1024;
+        let n = ROWS * WIDTH;
+        let units = CubeDim::new_1d(128);
+        let sixteenths = |stream| {
+            random(n, stream)
+                .iter()
+                .map(|v| v / 16.0)
+                .collect::<Vec<f32>>()
+        };
+        let mut x = sixteenths(1);
+        x[5 * WIDTH + 17] = f32::NAN;
+        let mut parts = [2, 3, 4].map(sixteenths);
+        parts[0][7 * WIDTH..8 * WIDTH].fill(3e38);
+        for narrow in [false, true] {
+            for terms in [1, 3] {
+                let mut trial = Trial::new(client.clone());
+                let x = trial.upload(bits(x.clone()));
+                let gain = trial.upload(random(WIDTH, 5).iter().map(|v| 1.0 + v / 64.0).collect());
+                let inv = trial.upload(random(ROWS, 6).iter().map(|v| 1.0 / (17.0 + v)).collect());
+                let direct = trial.upload(sixteenths(7));
+                let [first, second, third] = parts.clone().map(|p| {
+                    if narrow {
+                        trial.upload(bits(p))
+                    } else {
+                        trial.upload(p)
+                    }
+                });
+                let [dx0, dx1] = [(); 2].map(|()| trial.upload(vec![f32::NAN; n]));
+                let [g0, g1] = [(); 2].map(|()| trial.upload(vec![0x7fc0u16; n]));
+                let [p0, p1] = [(); 2].map(|()| trial.upload(vec![f32::NAN; 128 * WIDTH]));
+                let [dg0, dg1] = [(); 2].map(|()| trial.upload(vec![f32::NAN; WIDTH]));
+                let b0 = trial.upload(vec![7u32; ROWS]);
+                let b1 = trial.upload(vec![7u32; 128]);
+                let [t0, t1] = [(); 2].map(|()| trial.upload(vec![7u32; WIDTH]));
+                trial.wait();
+                if narrow {
+                    ff_norm_backward_narrow::launch(
+                        &client,
+                        grid(ROWS),
+                        units,
+                        arg(&x),
+                        arg(&gain),
+                        arg(&inv),
+                        arg(&first),
+                        arg(&second),
+                        arg(&third),
+                        arg(&direct),
+                        arg(&dx0),
+                        arg(&g0),
+                        arg(&b0),
+                        terms,
+                        true,
+                        true,
+                    );
+                    ff_gain_narrow::launch(
+                        &client,
+                        grid(WIDTH),
+                        units,
+                        arg(&x),
+                        arg(&inv),
+                        arg(&first),
+                        arg(&second),
+                        arg(&third),
+                        arg(&p0),
+                        terms,
+                    );
+                    ff_norm_gain_narrow::launch(
+                        &client,
+                        grid(128),
+                        units,
+                        arg(&x),
+                        arg(&gain),
+                        arg(&inv),
+                        arg(&first),
+                        arg(&second),
+                        arg(&third),
+                        arg(&direct),
+                        arg(&dx1),
+                        arg(&g1),
+                        arg(&p1),
+                        arg(&b1),
+                        (terms, true, true),
+                        WIDTH / 128,
+                    );
+                } else {
+                    ff_norm_backward::launch(
+                        &client,
+                        grid(ROWS),
+                        units,
+                        arg(&x),
+                        arg(&gain),
+                        arg(&inv),
+                        arg(&first),
+                        arg(&second),
+                        arg(&third),
+                        arg(&direct),
+                        arg(&dx0),
+                        arg(&g0),
+                        arg(&b0),
+                        terms,
+                        true,
+                        true,
+                    );
+                    ff_gain::launch(
+                        &client,
+                        grid(WIDTH),
+                        units,
+                        arg(&x),
+                        arg(&inv),
+                        arg(&first),
+                        arg(&second),
+                        arg(&third),
+                        arg(&p0),
+                        terms,
+                    );
+                    ff_norm_gain::launch(
+                        &client,
+                        grid(128),
+                        units,
+                        arg(&x),
+                        arg(&gain),
+                        arg(&inv),
+                        arg(&first),
+                        arg(&second),
+                        arg(&third),
+                        arg(&direct),
+                        arg(&dx1),
+                        arg(&g1),
+                        arg(&p1),
+                        arg(&b1),
+                        (terms, true, true),
+                        WIDTH / 128,
+                    );
+                }
+                for (partials, dgain, bad) in [(&p0, &dg0, &t0), (&p1, &dg1, &t1)] {
+                    ff_gain_total::launch(
+                        &client,
+                        grid(WIDTH),
+                        units,
+                        arg(partials),
+                        arg(dgain),
+                        arg(bad),
+                    );
+                }
+                trial.wait();
+                let label = format!("narrow {narrow}, terms {terms}");
+                let f32_bits = |t: &TensorHandle| {
+                    trial
+                        .read::<f32>(t)
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(f32_bits(&dx1), f32_bits(&dx0), "dx, {label}");
+                assert_eq!(trial.read::<u16>(&g1), trial.read::<u16>(&g0), "g, {label}");
+                assert_eq!(f32_bits(&p1), f32_bits(&p0), "partials, {label}");
+                assert_eq!(f32_bits(&dg1), f32_bits(&dg0), "dgain, {label}");
+                assert_eq!(trial.read::<u32>(&t1), trial.read::<u32>(&t0), "{label}");
+                // Rows 5 and 7 fail, in lanes 5 and 7.
+                let rows: Vec<_> = (0..)
+                    .zip(trial.read::<u32>(&b0))
+                    .filter(|&(_, b)| b > 0)
+                    .collect();
+                let lanes: Vec<_> = (0..)
+                    .zip(trial.read::<u32>(&b1))
+                    .filter(|&(_, b)| b > 0)
+                    .collect();
+                assert_eq!(
+                    rows.iter().map(|r| r.0).collect::<Vec<usize>>(),
+                    [5, 7],
+                    "{label}"
+                );
+                assert_eq!(
+                    lanes.iter().map(|r| r.0).collect::<Vec<usize>>(),
+                    [5, 7],
+                    "{label}"
+                );
+            }
+        }
+    });
+}
+
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn producer_scans_on_sm120() {
