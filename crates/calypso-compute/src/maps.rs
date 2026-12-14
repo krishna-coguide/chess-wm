@@ -3,14 +3,19 @@ use crate::expansion::{invalid, narrow, widen};
 use crate::{KEYS, center};
 use cubecl::prelude::*;
 
-const WIDTH: usize = 4 * KEYS;
+pub(crate) const WIDTH: usize = 4 * KEYS;
+
+// Bank scratch is contiguous; maps and ordinary attention interleave all
+// heads at each query. Transpose and swap partners in compact coordinates.
+#[cube]
+fn full(i: usize, width: usize, bank: usize) -> usize {
+    return i / WIDTH * width + bank * WIDTH + i % WIDTH;
+}
 
 // Keep S for attention. Only the copy for the write is centered, before any bias.
 #[cube]
-fn fresh(shift: &[f32], raw: &mut [f32], sc: &mut [f32], u: usize) {
-    let start = u * KEYS;
-    board_scores(&mut raw[start..start + KEYS], shift, u);
-    let row = &mut sc[start..start + KEYS];
+fn fresh(raw: &mut [f32], sc: &mut [f32], start: usize, target: usize) {
+    let row = &mut sc[target..target + KEYS];
     // Slice copy leaves an unlowered pointer operation on the LLVM path.
     let mut key = 0usize;
     while key < KEYS {
@@ -30,8 +35,9 @@ pub(crate) fn prepare(
 ) {
     let u = ABSOLUTE_POS;
     if u < bad.len() {
-        fresh(shift, raw, t, u);
         let start = u * KEYS;
+        board_scores(&mut raw[start..start + KEYS], shift, u);
+        fresh(raw, t, start, start);
         let (status, _, _) = softmax(&mut raw[start..start + KEYS]);
         let mut failed = status != 0;
         for key in 0..KEYS {
@@ -48,25 +54,42 @@ pub(crate) fn prepare(
 }
 
 #[cube]
-fn biased(raw: &mut [f32], e: &[u16], start: usize) -> u32 {
-    for key in 0..KEYS {
-        let i = start + key;
-        raw[i] += widen(e[i]) * 0.5;
+fn biased(raw: &mut [f32], e: &[u16], start: usize, active: bool) -> u32 {
+    if active {
+        for key in 0..KEYS {
+            let i = start + key;
+            raw[i] += widen(e[i]) * 0.5;
+        }
     }
     let (status, _, _) = softmax(&mut raw[start..start + KEYS]);
     return status;
 }
 
 #[cube(launch, no_contraction)]
-pub(crate) fn route(shift: &[f32], raw: &mut [f32], e: &[u16], sc: &mut [f32], bad: &mut [u32]) {
+pub(crate) fn route(
+    shift: &[f32],
+    raw: &mut [f32],
+    e: &[u16],
+    sc: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] width: usize,
+    #[comptime] bank: usize,
+) {
     let u = ABSOLUTE_POS;
     if u < bad.len() {
-        fresh(shift, raw, sc, u);
         let start = u * KEYS;
-        let mut failed = biased(raw, e, start) != 0;
-        for key in 0..KEYS {
-            failed = failed || invalid(sc[start + key]);
+        board_scores(&mut raw[start..start + KEYS], shift, u);
+        let active = start % width / WIDTH == bank;
+        let mut failed = false;
+        if active {
+            let target = start / width * WIDTH + start % WIDTH;
+            fresh(raw, sc, start, target);
+            for key in 0..KEYS {
+                failed = failed || invalid(sc[target + key]);
+            }
         }
+        let status = biased(raw, e, start, active);
+        failed = failed || status != 0;
         bad[u] = select(failed, 1u32, 0u32);
     }
 }
@@ -89,21 +112,23 @@ pub(crate) fn transport(
     f: &mut [u16],
     partner: &mut [u16],
     bad: &mut [u32],
+    #[comptime] width: usize,
+    #[comptime] bank: usize,
 ) {
     let u = ABSOLUTE_POS;
     if u < bad.len() {
         let first = u / WIDTH * KEYS * WIDTH + u % WIDTH;
         let mut total = 0.0f32;
         for q in 0..KEYS {
-            total += a[first + q * WIDTH];
+            total += a[full(first + q * WIDTH, width, bank)];
         }
         let mean = total / 64.0;
         let mut failed = false;
         for q in 0..KEYS {
             let i = first + q * WIDTH;
-            let value = a[i] - mean;
+            let value = a[full(i, width, bank)] - mean;
             let bits = narrow(value);
-            let map = e[oriented(i)];
+            let map = e[full(oriented(i), width, bank)];
             failed = failed || invalid(widen(bits)) || invalid(widen(map));
             r[i] = value;
             partner[i ^ KEYS] = bits;
@@ -117,31 +142,40 @@ pub(crate) fn transport(
 pub(crate) fn write(
     sc: &[f32],
     m: &[f32],
-    e: &[u16],
+    e: &mut [u16],
     t: &mut [f32],
-    next: &mut [u16],
     bad: &mut [u32],
+    #[comptime] width: usize,
+    #[comptime] bank: usize,
 ) {
     let i = ABSOLUTE_POS;
     if i < bad.len() {
         let x = sc[i] + m[i] * 0.5;
         let value = x.tanh();
         // Both terms are bounded by tanh. Round only after scaling the sum.
-        let twice_carry = widen(e[i]) + value;
+        let j = full(i, width, bank);
+        let twice_carry = widen(e[j]) + value;
         let carry = narrow(twice_carry * 0.5);
         t[i] = value;
-        next[i] = carry;
+        e[j] = carry;
         bad[i] = select(invalid(x) || invalid(widen(carry)), 1u32, 0u32);
     }
 }
 
 #[cube(launch, no_contraction)]
-pub(crate) fn apply(shift: &[f32], raw: &mut [f32], e: &[u16], bad: &mut [u32]) {
+pub(crate) fn apply(
+    shift: &[f32],
+    raw: &mut [f32],
+    e: &[u16],
+    bad: &mut [u32],
+    #[comptime] width: usize,
+    #[comptime] bank: usize,
+) {
     let u = ABSOLUTE_POS;
     if u < bad.len() {
         let start = u * KEYS;
         board_scores(&mut raw[start..start + KEYS], shift, u);
-        bad[u] = biased(raw, e, start);
+        bad[u] = biased(raw, e, start, start % width / WIDTH == bank);
     }
 }
 
@@ -179,15 +213,18 @@ pub(crate) fn write_backward(
     df: &mut [f32],
     drp: &mut [f32],
     bad: &mut [u32],
+    #[comptime] width: usize,
+    #[comptime] bank: usize,
 ) {
     let u = ABSOLUTE_POS;
     if u < bad.len() {
         let start = u * KEYS;
         let end = start + KEYS;
+        let j = full(start, width, bank);
         bad[u] = write_row(
-            &b[start..end],
+            &b[j..j + KEYS],
             &t[start..end],
-            &mut h[start..end],
+            &mut h[j..j + KEYS],
             &mut l[start..end],
             &mut gc[start..end],
         );
@@ -202,7 +239,14 @@ pub(crate) fn write_backward(
 // dU Fᵀ belongs to this head; Lᵀ U from its neighbor also used this R.
 // Combine them before column centering and the route softmax correction.
 #[cube]
-fn add_column(dr: &[f32], drp: &[f32], z: &mut [f32], first: usize) -> u32 {
+fn add_column(
+    dr: &[f32],
+    drp: &[f32],
+    z: &mut [f32],
+    first: usize,
+    width: usize,
+    bank: usize,
+) -> u32 {
     let mut total = 0.0f32;
     for q in 0..KEYS {
         let i = first + q * WIDTH;
@@ -212,30 +256,47 @@ fn add_column(dr: &[f32], drp: &[f32], z: &mut [f32], first: usize) -> u32 {
     let mut failed = false;
     for q in 0..KEYS {
         let i = first + q * WIDTH;
-        z[i] += (dr[i] + drp[i ^ KEYS]) - mean;
-        failed = failed || invalid(z[i]);
+        let j = full(i, width, bank);
+        z[j] += (dr[i] + drp[i ^ KEYS]) - mean;
+        failed = failed || invalid(z[j]);
     }
     return select(failed, 1u32, 0u32);
 }
 
 #[cube(launch, no_contraction)]
-pub(crate) fn transport_backward(dr: &[f32], drp: &[f32], z: &mut [f32], bad: &mut [u32]) {
+pub(crate) fn transport_backward(
+    dr: &[f32],
+    drp: &[f32],
+    z: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] width: usize,
+    #[comptime] bank: usize,
+) {
     let u = ABSOLUTE_POS;
     if u < bad.len() {
         let first = u / WIDTH * KEYS * WIDTH + u % WIDTH;
-        bad[u] = add_column(dr, drp, z, first);
+        bad[u] = add_column(dr, drp, z, first, width, bank);
     }
 }
 
 #[cube(launch, no_contraction)]
-pub(crate) fn map_backward(df: &[f32], gc: &[f32], h: &mut [f32], b: &mut [f32], bad: &mut [u32]) {
+pub(crate) fn map_backward(
+    df: &[f32],
+    gc: &[f32],
+    h: &mut [f32],
+    b: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] width: usize,
+    #[comptime] bank: usize,
+) {
     let i = ABSOLUTE_POS;
     if i < bad.len() {
-        let both = h[i] + b[i];
+        let j = full(i, width, bank);
+        let both = h[j] + b[j];
         let de = df[oriented(i)] + both * 0.5;
-        let ds = b[i] + gc[i];
-        h[i] = de;
-        b[i] = ds;
+        let ds = b[j] + gc[i];
+        h[j] = de;
+        b[j] = ds;
         bad[i] = select(invalid(de) || invalid(ds), 1u32, 0u32);
     }
 }
@@ -277,75 +338,78 @@ mod tests {
             &[ReadOnly, ReadWrite, ReadWrite, WriteOnly, WriteOnly],
         );
 
-        let (settings, device, target) = setup(64);
-        let kernel = route::Route::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-        );
-        compile(
-            define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadWrite, ReadOnly, ReadWrite, WriteOnly],
-        );
+        for (width, bank) in [(256, 0), (1024, 0), (1024, 1), (1024, 2), (1024, 3)] {
+            println!("maps width={width} bank={bank}");
+            let (settings, device, target) = setup(64);
+            let kernel = route::Route::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadWrite, ReadOnly, ReadWrite, WriteOnly],
+            );
 
-        let (settings, device, target) = setup(64);
-        let kernel = transport::Transport::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-        );
-        compile(
-            define_kernel(&kernel).unwrap(),
-            &[
-                ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly, WriteOnly,
-            ],
-        );
+            let (settings, device, target) = setup(64);
+            let kernel = transport::Transport::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width,
+                bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[
+                    ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly, WriteOnly,
+                ],
+            );
 
-        let (settings, device, target) = setup(64);
-        let kernel = write::Write::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-        );
-        compile(
-            define_kernel(&kernel).unwrap(),
-            &[
-                ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly,
-            ],
-        );
+            let (settings, device, target) = setup(64);
+            let kernel = write::Write::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadOnly, ReadWrite, WriteOnly, WriteOnly],
+            );
 
-        let (settings, device, target) = setup(64);
-        let kernel = apply::Apply::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
-        compile(
-            define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadWrite, ReadOnly, WriteOnly],
-        );
+            let (settings, device, target) = setup(64);
+            let kernel = apply::Apply::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadWrite, ReadOnly, WriteOnly],
+            );
 
-        let (settings, device, target) = setup(64);
-        let kernel = write_backward::WriteBackward::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-            BUFFER,
-        );
-        compile(
-            define_kernel(&kernel).unwrap(),
-            &[
-                ReadOnly, ReadOnly, ReadWrite, ReadWrite, ReadWrite, WriteOnly, WriteOnly,
-                WriteOnly,
-            ],
-        );
+            let (settings, device, target) = setup(64);
+            let kernel = write_backward::WriteBackward::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                BUFFER, width, bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[
+                    ReadOnly, ReadOnly, ReadWrite, ReadWrite, ReadWrite, WriteOnly, WriteOnly,
+                    WriteOnly,
+                ],
+            );
 
-        let (settings, device, target) = setup(64);
-        let kernel = transport_backward::TransportBackward::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
-        );
-        compile(
-            define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadOnly, ReadWrite, WriteOnly],
-        );
+            let (settings, device, target) = setup(64);
+            let kernel = transport_backward::TransportBackward::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadOnly, ReadWrite, WriteOnly],
+            );
 
-        let (settings, device, target) = setup(64);
-        let kernel = map_backward::MapBackward::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-        );
-        compile(
-            define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadOnly, ReadWrite, ReadWrite, WriteOnly],
-        );
-
+            let (settings, device, target) = setup(64);
+            let kernel = map_backward::MapBackward::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width, bank,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadOnly, ReadWrite, ReadWrite, WriteOnly],
+            );
+        }
         let (settings, device, target) = setup(64);
         let kernel = prepare_backward::PrepareBackward::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
@@ -361,7 +425,8 @@ mod tests {
         let mut raw = [8.0; 2 * KEYS];
         raw[127] = 24.0;
         let mut sc = [0.0; 2 * KEYS];
-        fresh(&[1.0; 225], &mut raw, &mut sc, 1);
+        board_scores(&mut raw[KEYS..], &[1.0; 225], 1);
+        fresh(&mut raw, &mut sc, KEYS, KEYS);
         // The second row has 63 twos and one four. Its mean is exactly 65/32.
         for (i, score, centered) in [
             (63, 8.0f32, 0.0f32),
@@ -409,7 +474,7 @@ mod tests {
         dr[258] = 2.0 / 128.0;
         drp[66] = 1.0 / 128.0;
         z[2] = 0.5;
-        assert_eq!(add_column(&dr, &drp, &mut z, 2), 0);
+        assert_eq!(add_column(&dr, &drp, &mut z, 2, WIDTH, 0), 0);
         // One own and one partner entry; column mean 3/8192, all dyadic.
         for (i, expected) in [(2, 4157.0f32), (258, 125.0), (514, -3.0), (66, 0.0)] {
             assert_eq!(z[i].to_bits(), (expected / 8192.0).to_bits(), "{i}");

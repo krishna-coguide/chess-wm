@@ -1,4 +1,5 @@
 use super::BATCH_ROOTS;
+use super::model::Size;
 use crate::expansion::{
     REDUCE, SPLITS, UNITS, ff_factors, ff_gradients, ff_inputs, ff_merge, ff_product, ff_scan,
     ff_totals, ff_weights,
@@ -14,15 +15,11 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::{e2m1x2, e4m3};
 use std::io::{self, ErrorKind};
 
-pub(crate) const D: usize = 256;
-pub(crate) const H: usize = 128;
-// The largest Pilot array is the board FF pre-activation.
-const ELEMENTS: usize = 64 * BATCH_ROOTS * (2 * D);
-
 // One caller and stream. Never rebind a write for another write until sync_writes:
 // a successful overwrite can clear the claim on a failed launch.
 pub(crate) struct Dispatch {
     pub(crate) client: Client,
+    pub(crate) size: Size,
     writes: Vec<Handle>,
     statuses: Vec<(TensorHandle, Option<u32>)>,
     totals: Vec<(Handle, Option<u32>)>,
@@ -56,7 +53,7 @@ pub(crate) fn grid(cubes: usize) -> io::Result<CubeCount> {
 }
 
 impl Dispatch {
-    pub(crate) fn new(client: &Client) -> io::Result<Self> {
+    pub(crate) fn new(client: &Client, size: Size) -> io::Result<Self> {
         let reduce = threads(REDUCE);
         let properties = client.properties();
         let hw = &properties.hardware;
@@ -95,6 +92,7 @@ impl Dispatch {
         }
         return Ok(Self {
             client: client.clone(),
+            size,
             writes: Vec::new(),
             statuses: Vec::new(),
             totals: Vec::new(),
@@ -104,7 +102,10 @@ impl Dispatch {
     }
 
     fn bytes<T: CubeElement>(&self, n: usize) -> io::Result<usize> {
-        if !(1..=ELEMENTS).contains(&n) {
+        // The board FF at the hard root limit covers even a full model slab.
+        let (d, ..) = self.size.shape();
+        let elements = d.strict_mul(2 * 64 * BATCH_ROOTS);
+        if !(1..=elements).contains(&n) {
             return Err(ErrorKind::InvalidInput.into());
         }
         let bytes = n.strict_mul(size_of::<T>());
@@ -196,7 +197,7 @@ impl Dispatch {
 
     fn counts(&mut self, n: usize, span: usize) -> io::Result<TensorHandle> {
         let counts = self.empty::<u32>((n / span).strict_mul(2))?;
-        let limit = u32::try_from(n).expect("a packed field has at most ELEMENTS events");
+        let limit = u32::try_from(n).expect("a packed field count fits in u32");
         self.statuses.push((counts.clone(), Some(limit)));
         return Ok(counts);
     }
@@ -295,14 +296,23 @@ impl Projection {
 
 // One independent occurrence per real decision within the update: low word
 // is the packed root index, high word the one-based update number.
-fn draws(step: u32, matrix: u32, visit: usize, boards: usize) -> io::Result<Vec<u32>> {
+fn draws(size: Size, step: u32, matrix: u32, visit: usize, boards: usize) -> io::Result<Vec<u32>> {
+    let (_, _, stages, pairs, main) = size.shape();
+    let ordinal = usize::try_from(matrix / 6).expect("block index fits in usize");
+    let finish = stages.strict_add(pairs.strict_mul(2));
+    let end = finish.strict_add(stages).strict_sub(1);
+    let tied = (stages..finish).contains(&ordinal);
     if step == 0
-        || (matrix < 6 && visit != 0)
-        || (matrix >= 6 && !(1..=super::MAIN).contains(&visit))
+        || ordinal >= end
+        || (tied && !(1..=main).contains(&visit))
+        || (!tied && visit != 0)
     {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let visit = u32::try_from(visit).expect("Pilot has at most three visits");
+    // Only two visit bits precede the width bit in the Philox tag.
+    // Keep Pilot's one-based visits; XL uses all four codes.
+    let visit = visit.strict_sub(usize::from(tied && size == Size::Xl));
+    let visit = u32::try_from(visit).expect("encoded visit fits in two bits");
     let mut words = vec![super::SEED, 2, step, matrix, visit];
     let count = u32::try_from(boards).expect("Pilot root count fits in u32");
     words.extend((0..count).flat_map(|root| [root, step]));
@@ -364,10 +374,22 @@ impl Dispatch {
         o: usize,
         native: Option<u32>,
     ) -> io::Result<Projection> {
-        let board = [(D, D), (D, 2 * D), (2 * D, D)].contains(&(i, o));
+        let (d, h, ..) = self.size.shape();
+        let ff = d.strict_mul(2);
+        let time_ff = h.strict_mul(2);
+        let board = [(d, d), (d, ff), (ff, d)].contains(&(i, o));
         if !board
             && (native.is_some()
-                || ![(64, D), (H, H), (H, D), (D, H), (D, crate::policy::WIDTH)].contains(&(i, o)))
+                || ![
+                    (64, d),
+                    (h, h),
+                    (h, d),
+                    (d, h),
+                    (h, time_ff),
+                    (time_ff, h),
+                    (d, crate::policy::WIDTH),
+                ]
+                .contains(&(i, o)))
         {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -555,7 +577,7 @@ impl Dispatch {
         self.write(dw);
         if let Some((matrix, scale, [_, transpose])) = &w.native {
             let boards = rows / 64;
-            let draw = self.upload(draws(step, *matrix, visit, boards)?)?;
+            let draw = self.upload(draws(self.size, step, *matrix, visit, boards)?)?;
             let (sg, pg) = self.pack_rows(g, boards, false, Some(&draw))?;
             self.product(&pg, &sg, transpose, scale, &dx, o, i, 0)?;
             // dW has a different reduction axis. Rotate both original BF16
@@ -587,7 +609,8 @@ impl Dispatch {
         rows: usize,
     ) -> io::Result<(TensorHandle, TensorHandle)> {
         let width = gain.shape()[0];
-        if ![D, H].contains(&width) || rows == 0 || rows > 64 * BATCH_ROOTS {
+        let (d, h, ..) = self.size.shape();
+        if ![d, h].contains(&width) || rows == 0 || rows > 64 * BATCH_ROOTS {
             return Err(ErrorKind::InvalidInput.into());
         }
         let n = rows.strict_mul(width);
@@ -782,20 +805,33 @@ mod tests {
 
     #[test]
     fn addresses_gradient_draws() {
-        for (step, matrix, visit, expected) in [
-            (0, 0, 0, None),
-            (1, 0, 1, None),
-            (1, 5, 0, Some([0, 2, 1, 5, 0, 0, 1, 1, 1])),
-            (2, 6, 0, None),
-            (2, 6, 1, Some([0, 2, 2, 6, 1, 0, 2, 1, 2])),
-            (42, 17, 3, Some([0, 2, 42, 17, 3, 0, 42, 1, 42])),
-            (42, 17, 4, None),
+        use Size::{Pilot, Xl};
+        for (size, step, matrix, visit, expected) in [
+            (Pilot, 0, 0, 0, None),
+            (Pilot, 1, 0, 1, None),
+            (Pilot, 1, 5, 0, Some([0, 2, 1, 5, 0, 0, 1, 1, 1])),
+            (Pilot, 2, 6, 0, None),
+            (Pilot, 2, 6, 1, Some([0, 2, 2, 6, 1, 0, 2, 1, 2])),
+            (Pilot, 42, 17, 3, Some([0, 2, 42, 17, 3, 0, 42, 1, 42])),
+            (Pilot, 42, 17, 4, None),
+            (Pilot, 1, 18, 0, None),
+            (Xl, 1, 0, 0, Some([0, 2, 1, 0, 0, 0, 1, 1, 1])),
+            (Xl, 1, 17, 1, None),
+            (Xl, 1, 18, 1, Some([0, 2, 1, 18, 0, 0, 1, 1, 1])),
+            (Xl, 1, 18, 2, Some([0, 2, 1, 18, 1, 0, 1, 1, 1])),
+            (Xl, 1, 65, 3, Some([0, 2, 1, 65, 2, 0, 1, 1, 1])),
+            (Xl, 1, 65, 4, Some([0, 2, 1, 65, 3, 0, 1, 1, 1])),
+            (Xl, 1, 65, 5, None),
+            (Xl, 1, 66, 1, None),
+            (Xl, 1, 77, 0, Some([0, 2, 1, 77, 0, 0, 1, 1, 1])),
+            (Xl, 1, 78, 0, None),
         ] {
-            let words = draws(step, matrix, visit, 2).ok();
+            let words = draws(size, step, matrix, visit, 2).ok();
             assert_eq!(
                 words.as_deref(),
                 expected.as_ref().map(|v| v.as_slice()),
-                "{step} {matrix} {visit}"
+                "width {} {step} {matrix} {visit}",
+                size.shape().0
             );
         }
     }
