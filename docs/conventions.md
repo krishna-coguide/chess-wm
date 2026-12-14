@@ -190,6 +190,7 @@ re-points its row.
 | Dependency entry | root `Cargo.toml` (`[workspace.dependencies]`, `[patch.crates-io]`), `crates/chess-wm/Cargo.toml` (§14) |
 | State root, accessor, startup install | §2 examples |
 | Context struct | §1 example (C-45) |
+| Generic data struct | `crates/calypso-compute/src/pilot/model.rs::Model<P>` (§15.3, one layout for working projections and gradient views). `libs/cubecl/crates/cubecl-environment/src/records/base.rs::Stamped<V>` (concrete field and generic payload only). |
 | Closed enum | §5 example (`GameResult`) |
 | Variation by enum, injected behaviour | §12 examples (C-1) |
 | Bounded job dispatcher, periodic task, shutdown and join | §15.2 examples |
