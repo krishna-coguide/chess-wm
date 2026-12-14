@@ -2,9 +2,9 @@ use cubecl::prelude::barrier::{Barrier, copy_async};
 use cubecl::prelude::*;
 use cubecl::{e2m1x2, e4m3};
 
-const TILE: usize = 64;
+pub(crate) const TILE: usize = 64;
 pub(crate) const PLANE: usize = 32;
-const GROUP: usize = 16;
+pub(crate) const GROUP: usize = 16;
 pub(crate) const REDUCE: usize = 256;
 pub(crate) const UNITS: usize = 128;
 pub(crate) const SPLITS: usize = 8;
@@ -624,19 +624,23 @@ pub(crate) fn narrow(value: f32) -> u16 {
     return u16::cast_from(bf16_bits(value));
 }
 
-// Every unit publishes before any leader reads, even on invalid rows and tails.
-// The same barrier publishes the maxima in ff_scan.
+// Every plane publishes its sum before any leader reads, even on invalid rows
+// and tails. The same barrier publishes the maxima in ff_scan.
 #[cube]
 pub(crate) fn count(value: u32, #[comptime] units: usize, #[comptime] span: usize) -> u32 {
     let unit = ABSOLUTE_POS % units;
-    let mut slots = Shared::<[u32]>::new_slice(units);
-    slots[unit] = value;
+    let mut slots = Shared::<[u32]>::new_slice(units / PLANE);
+    let sum = plane_sum(value);
+    let lane = unit % PLANE;
+    if lane == 0 {
+        slots[unit / PLANE] = sum;
+    }
     sync_cube();
     let start = unit / span * span;
     let mut total = 0u32;
     if unit == start {
-        for i in 0..span {
-            total += slots[start + i];
+        for i in 0..span / PLANE {
+            total += slots[start / PLANE + i];
         }
     }
     return total;
@@ -664,35 +668,63 @@ pub(crate) fn ff_scan(input: &[u16], g: &mut [f32], bad: &mut [u32], #[comptime]
         let group = CUBE_POS * groups + step * REDUCE + unit;
         let mut values = Array::<f32>::new(GROUP);
         gather(input, group, groups / 4, values.as_mut_slice(), rotated);
-        let mut rejected = 0u32;
-        if comptime!(rotated) {
-            // Reject the whole block before any butterfly, even for a single NaN.
-            for j in 0..GROUP {
-                rejected += select(invalid(values[j]), 1u32, 0u32);
-            }
-            if rejected == 0 {
-                rotate(values.as_mut_slice());
-            }
+        let (top, failed) = screen(values.as_mut_slice(), rotated);
+        maximum = maximum.max(top);
+        failures += failed;
+    }
+    settle(maximum, failures, g, bad, CUBE_POS, REDUCE);
+}
+
+// The peak of one group's finite values and its failures. A rotated group
+// is rejected whole before any butterfly, even for a single NaN.
+#[cube]
+pub(crate) fn screen(values: &mut [f32], #[comptime] rotated: bool) -> (f32, u32) {
+    let mut rejected = 0u32;
+    if comptime!(rotated) {
+        let mut j = 0usize;
+        while j < GROUP {
+            rejected += select(invalid(values[j]), 1u32, 0u32);
+            j += 1;
         }
         if rejected == 0 {
-            for j in 0..GROUP {
-                let value = values[j];
-                if invalid(value) {
-                    failures += 1;
-                } else {
-                    maximum = maximum.max(value.abs());
-                }
-            }
+            rotate(values);
         }
-        failures += rejected;
     }
-    let mut maxima = Shared::<[f32]>::new_slice(REDUCE);
+    let mut maximum = 0.0f32;
+    let mut failures = rejected;
+    if rejected == 0 {
+        let mut j = 0usize;
+        while j < GROUP {
+            let value = values[j];
+            if invalid(value) {
+                failures += 1;
+            } else {
+                maximum = maximum.max(value.abs());
+            }
+            j += 1;
+        }
+    }
+    (maximum, failures)
+}
+
+// One board's outer scale and failures from every unit's share.
+#[cube]
+pub(crate) fn settle(
+    maximum: f32,
+    failures: u32,
+    g: &mut [f32],
+    bad: &mut [u32],
+    board: usize,
+    #[comptime] units: usize,
+) {
+    let unit = ABSOLUTE_POS % units;
+    let mut maxima = Shared::<[f32]>::new_slice(units);
     maxima[unit] = maximum;
-    let total = count(failures, REDUCE, REDUCE);
+    let total = count(failures, units, units);
     if unit == 0 {
         let result = peak(maxima.as_slice());
-        bad[CUBE_POS] = total;
-        g[CUBE_POS] = outer(select(total == 0, result, 0.0));
+        bad[board] = total;
+        g[board] = outer(select(total == 0, result, 0.0));
     }
 }
 
@@ -806,22 +838,13 @@ fn pack(
     }
 }
 
+// One aligned plane owns each count slot, so its lanes sum without a barrier.
 #[cube]
-fn publish(local: &[u32], counts: &mut [u32], #[comptime] units: usize) {
-    let unit = ABSOLUTE_POS % units;
-    let mut low = Shared::<[u32]>::new_slice(units);
-    let mut high = Shared::<[u32]>::new_slice(units);
-    low[unit] = local[0];
-    high[unit] = local[1];
-    sync_cube();
-    let lane = unit % PLANE;
+fn publish(local: &[u32], counts: &mut [u32]) {
+    let underflow = plane_sum(local[0]);
+    let clipped = plane_sum(local[1]);
+    let lane = ABSOLUTE_POS % PLANE;
     if lane == 0 {
-        let mut underflow = 0u32;
-        let mut clipped = 0u32;
-        for i in 0..PLANE {
-            underflow += low[unit + i];
-            clipped += high[unit + i];
-        }
         let plane = ABSOLUTE_POS / PLANE;
         counts[plane] = underflow;
         counts[counts.len() / 2 + plane] = clipped;
@@ -879,7 +902,7 @@ fn pack_board(
         group,
         codes,
     );
-    publish(local.as_slice(), counts, UNITS);
+    publish(local.as_slice(), counts);
 }
 
 #[cube(launch, no_contraction)]
@@ -987,7 +1010,7 @@ pub(crate) fn ff_weights(
         local[0] = 0u32;
         local[1] = 0u32;
     }
-    publish(local.as_slice(), counts, PLANE);
+    publish(local.as_slice(), counts);
 }
 
 #[cfg(test)]
