@@ -215,9 +215,10 @@ Worker and reviewer are roles inside the orchestrator skill.
 - Logs are `env_logger` lines on stderr: time, level, target, message,
   key-values. The level is `info`; `RUST_LOG` overrides it.
 - [crates/game](crates/game/src/lib.rs) owns checked replay, endings, draw
-  claims and legal move selection. Build a `Game` with `initial` and advance
-  it only with `play`. For [one decision](docs/calypso/player.md#one-decision),
-  read `Game::events` and `square_rows` before calling `play` for the target.
+  claims and legal move selection. Build a `Game` with `initial` or `from_fen`
+  and advance it only with `play`. For
+  [one decision](docs/calypso/player.md#one-decision), read `Game::events`
+  and `square_rows` before calling `play` for the target.
   Callers decide whether to claim a draw and supply any external result.
 - [crates/game-records](crates/game-records/src/lib.rs) selects and replays
   private games. The [operator](README.md#private-game-records) owns source

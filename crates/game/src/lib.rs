@@ -12,12 +12,16 @@ const SUFFIXES: usize = 5;
 const FIVEFOLD: usize = 5;
 const THREEFOLD: usize = 3;
 const FIFTY_MOVE_PLIES: u16 = 100;
+// owlchess increments a u16 after Black. At most 30 non-kings can each
+// move as pawns six times and be captured once, so at most 211 stretches
+// of 75 moves remain, including the final stretch before a forced draw.
+const LAST_START: u16 = u16::MAX.strict_sub(211u16.strict_mul(75));
 
 /// Raw score cells per decision, including illegal choices (docs/calypso/player.md).
 pub const MOVE_COUNT: usize = SQUARES.strict_mul(SQUARES).strict_mul(SUFFIXES);
 
 /// A legal prefix in plies (docs/calypso/learning.md). Treat fields as read-only:
-/// only records built by `initial` and advanced by `play` are valid.
+/// start with `initial` or `from_fen` and advance only with `play`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Game {
     /// Current position with the real halfmove clock and en passant marker.
@@ -41,13 +45,27 @@ pub struct Event {
     pub suffix: usize,
 }
 
-/// Standard start at zero plies (docs/calypso/player.md).
-pub fn initial() -> Game {
+fn start(board: Board) -> Game {
     return Game {
-        board: Board::initial(),
+        board,
         past: Vec::new(),
         events: Vec::new(),
     };
+}
+
+/// Standard start at zero plies (docs/calypso/player.md).
+pub fn initial() -> Game {
+    return start(Board::initial());
+}
+
+/// Start at zero recorded plies from canonical six-field FEN (docs/calypso/player.md).
+/// Preserve the fullmove number (1–49,710), but infer no earlier history.
+pub fn from_fen(fen: &str) -> Option<Game> {
+    let board = Board::from_fen(fen).ok()?;
+    if !(1..=LAST_START).contains(&board.raw().move_number) || board.to_string() != fen {
+        return None;
+    }
+    return Some(start(board));
 }
 
 /// Parse one absolute UCI move into a candidate, not a promise of legality.
@@ -350,7 +368,7 @@ mod tests {
         let material = Some(Outcome::Draw(DrawReason::InsufficientMaterial));
         let stalemate = Some(Outcome::Draw(DrawReason::Stalemate));
         for (fen, expected) in [
-            ("k7/8/1QK5/8/8/8/8/8 b - - 0 1", stalemate),
+            ("k7/8/1QK5/8/8/8/8/8 b - - 0 49710", stalemate),
             ("7k/8/8/8/8/8/8/K7 w - - 0 1", material),
             ("7k/8/8/8/8/8/8/KN6 w - - 0 1", material),
             ("7k/8/8/8/8/8/8/K1B5 w - - 0 1", material),
@@ -358,8 +376,8 @@ mod tests {
             ("2b4k/8/8/8/8/8/8/K1B5 w - - 0 1", None),
             ("7k/8/8/8/8/8/8/KNN5 w - - 0 1", None),
         ] {
-            let mut diagram = initial();
-            diagram.board = Board::from_fen(fen).unwrap();
+            let diagram = from_fen(fen).unwrap();
+            assert_eq!(diagram.board.to_string(), fen);
             assert_eq!(ending(&diagram), expected, "{fen}");
         }
     }

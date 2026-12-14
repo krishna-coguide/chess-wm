@@ -195,6 +195,7 @@ re-points its row.
 | Bounded job dispatcher, periodic task, shutdown and join | §15.2 examples |
 | Data flow between tasks | §15.6 |
 | Library crate | `crates/game/src/lib.rs::Game` and `play` (§17) |
+| Canonical FEN start | `crates/game/src/lib.rs::from_fen` and `crates/game-records/src/lib.rs::read_game`. `libs/owlchess/chess/src/board.rs::{Board::from_fen,Display for Board}` (parse and display); `crates/game-records/src/archive.rs::{evaluation,resolve}` (split once and compare rendered text). |
 | Bounded byte lines and checked set report | `crates/game-records/src/lib.rs::{read_line,read_game,read_sets,write_totals}` (§17). `std::io::{Read::take,BufRead::read_until,BufReader,Write::flush}`, `std::fs::File::open`, `std::path::Path::join`. |
 | Checked staged files | `crates/game-records/src/lib.rs::read_write_month` (§17). `std::fs::File::{create_new,sync_all}`, `std::io::{BufWriter,Write::flush}` before sync. |
 | Bounded in-memory join | `crates/game-records/src/archive.rs::{read_frame,read_month}`. `Vec::{try_reserve,dedup_by,extract_if}`, `slice::{sort_unstable,sort_unstable_by_key,binary_search,array_windows}`, `std::collections::HashMap::{try_reserve,entry}`. |
