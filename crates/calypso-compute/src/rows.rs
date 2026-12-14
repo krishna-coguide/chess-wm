@@ -800,10 +800,10 @@ mod tests {
         );
         for (terms, residual, cast, narrow) in [
             (1, false, false, false),
-            (1, true, true, false),
             (2, true, false, false),
             (3, true, false, false),
             (1, true, true, true),
+            (1, true, false, true),
             (3, true, false, true),
         ] {
             let (settings, device, target) = setup(units);
