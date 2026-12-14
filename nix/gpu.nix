@@ -6,6 +6,8 @@
 
   nixpkgs.config.allowUnfreePackages = [ "nvidia-x11" ];
   services.xserver.videoDrivers = [ "nvidia" ];
+  hardware.graphics.enable = true;
+  virtualisation.amazon-init.enable = false;
   hardware.nvidia = {
     open = true;
     nvidiaSettings = false;
