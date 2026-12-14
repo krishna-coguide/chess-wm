@@ -1,4 +1,4 @@
-use super::dispatch::{Dispatch, Projection, Then, arg, grid, input, threads};
+use super::dispatch::{Dispatch, Projection, Then, Wide, arg, grid, input, threads};
 use crate::expansion::{UNITS, invalid, philox};
 use crate::policy::WIDTH;
 use crate::rows::store;
@@ -589,7 +589,7 @@ impl Dispatch {
         // rows enter this wide product; its checked result includes padding.
         let g = self.cast(dx)?;
         let dw = self.empty::<f32>(d.strict_mul(64))?;
-        self.wide(&model.feature, &g, padded, &dw, false, true)?;
+        self.wide(&model.feature, &g, padded, Wide::Keep(&dw), false, true)?;
         let (grid, units, bad) = self.owners(d.strict_mul(64))?;
         self.write(&grad.squares);
         self.write(&grad.feature);

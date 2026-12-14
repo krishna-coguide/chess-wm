@@ -3,8 +3,10 @@ use crate::rows::{
     ff_cast, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
 };
 use crate::test_support::{self, Trial, arg, grid};
-use crate::wide::ff_wide_staged;
 use crate::wide::test_support::ff_wide;
+use crate::wide::{
+    ff_wide_cast, ff_wide_gelu, ff_wide_reverse, ff_wide_skip, ff_wide_staged, ff_wide_sum,
+};
 use cubecl::e2m1;
 use cubecl::features::ScaledMmaConfig;
 use cubecl::std::tensor::TensorHandle;
@@ -754,6 +756,330 @@ fn tiles_on_sm120() {
     });
 }
 
+// A split dW gives each depth slice the unsplit product of that slice, bit
+// for bit, and ff_wide_sum adds them in slice order. A NaN in one slice
+// reaches the summed status.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn split_wide_on_sm120() {
+    test_support::on_cuda(|client| {
+        let (i, o, m, splits) = (256usize, 128usize, 4096usize, 8usize);
+        let mut seed = 7u32;
+        let mut draw = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            0x3e80u16.strict_add(u16::try_from(seed >> 24).unwrap())
+        };
+        let g: Vec<u16> = (0..m * o).map(|_| draw()).collect();
+        let x: Vec<u16> = (0..m * i).map(|_| draw()).collect();
+        let cells = o * i;
+        let tiles = (o / 64) * (i / 64);
+        let planes = (o / 16) * (i / 32);
+        let dw = |trial: &mut Trial, g: &TensorHandle, x: &TensorHandle, splits: usize| {
+            let out = trial.upload(vec![f32::NAN; splits * cells]);
+            let bad = trial.upload(vec![u32::MAX; splits * planes]);
+            trial.wait();
+            ff_wide_staged::launch(
+                &client,
+                grid(splits * tiles),
+                CubeDim::new_1d(128),
+                arg(g),
+                arg(x),
+                arg(&out),
+                arg(&bad),
+                i,
+                o,
+                false,
+                true,
+                64usize,
+                2usize,
+                splits,
+            );
+            assert!(trial.read::<u32>(&bad).iter().all(|&v| v == 0));
+            trial.read::<f32>(&out)
+        };
+        for poison in [false, true] {
+            let mut g = g.clone();
+            if poison {
+                g[5 * (m / splits) * o + 3] = 0x7fc0;
+            }
+            let mut trial = Trial::new(client.clone());
+            let depth = m / splits;
+            let mut expected = Vec::new();
+            for s in 0..splits {
+                let gs = trial.upload(g[s * depth * o..(s + 1) * depth * o].to_vec());
+                let xs = trial.upload(x[s * depth * i..(s + 1) * depth * i].to_vec());
+                if poison && s == 5 {
+                    expected.extend(vec![f32::NAN; cells]);
+                    continue;
+                }
+                expected.extend(dw(&mut trial, &gs, &xs, 1));
+            }
+            let (gh, xh) = (trial.upload(g.clone()), trial.upload(x.clone()));
+            let out = trial.upload(vec![f32::NAN; splits * cells]);
+            let bad = trial.upload(vec![u32::MAX; splits * planes]);
+            let total = trial.upload(vec![f32::NAN; cells]);
+            let summed = trial.upload(vec![u32::MAX; cells / 128]);
+            trial.wait();
+            ff_wide_staged::launch(
+                &client,
+                grid(splits * tiles),
+                CubeDim::new_1d(128),
+                arg(&gh),
+                arg(&xh),
+                arg(&out),
+                arg(&bad),
+                i,
+                o,
+                false,
+                true,
+                64usize,
+                2usize,
+                splits,
+            );
+            ff_wide_sum::launch(
+                &client,
+                grid(cells / 128),
+                CubeDim::new_1d(128),
+                arg(&out),
+                arg(&total),
+                arg(&summed),
+            );
+            let parts = trial.read::<f32>(&out);
+            let status = trial.read::<u32>(&bad);
+            let sums = trial.read::<f32>(&total);
+            let flags = trial.read::<u32>(&summed);
+            if poison {
+                assert!(status[5 * planes..6 * planes].iter().any(|&v| v > 0));
+                assert!(flags.iter().any(|&v| v > 0));
+                assert!(status[..5 * planes].iter().all(|&v| v == 0));
+                continue;
+            }
+            for (j, (p, q)) in parts.iter().zip(&expected).enumerate() {
+                assert_eq!(p.to_bits(), q.to_bits(), "part cell {j}");
+            }
+            assert!(status.iter().all(|&v| v == 0) && flags.iter().all(|&v| v == 0));
+            for c in 0..cells {
+                let mut sum = expected[c];
+                for s in 1..splits {
+                    sum += expected[s * cells + c];
+                }
+                assert_eq!(sums[c].to_bits(), sum.to_bits(), "sum cell {c}");
+            }
+            println!("split dW i={i} o={o} m={m} splits={splits} poison={poison}: ok");
+        }
+    });
+}
+
+// The fused epilogues store what ff_cast, ff_skip, ff_gelu and
+// ff_gelu_backward make of the staged FP32 product, bit for bit, with
+// matching vetoes. M=200 tails the row tile; one poisoned row overflows.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn wide_epilogues_on_sm120() {
+    test_support::on_cuda(|client| {
+        let (i, o, m) = (256usize, 512usize, 200usize);
+        let mut seed = 11u32;
+        let mut draw = |n: usize| -> Vec<u16> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let sign = u16::try_from(seed >> 31).unwrap() << 15;
+                    sign | 0x3e00u16.strict_add(u16::try_from(seed >> 22 & 0x1ff).unwrap())
+                })
+                .collect()
+        };
+        let units = CubeDim::new_1d(128);
+        for poison in [false, true] {
+            let mut x = draw(m * i);
+            let mut g = draw(m * o);
+            if poison {
+                for k in 0..i {
+                    x[37 * i + k] = 0x7f70;
+                }
+                for k in 0..o {
+                    g[41 * o + k] = 0x7f70;
+                }
+            }
+            let w = draw(o * i);
+            let skip = draw(m * o);
+            let mut trial = Trial::new(client.clone());
+            let [xh, gh, wh, sh] = [x, g, w, skip].map(|v| trial.upload(v));
+            let f32s = |trial: &mut Trial, n: usize| trial.upload(vec![f32::NAN; n]);
+            let u16s = |trial: &mut Trial, n: usize| trial.upload(vec![0x7fc0u16; n]);
+            let flags = |trial: &mut Trial, n: usize| trial.upload(vec![u32::MAX; n]);
+            let (y, da) = (f32s(&mut trial, m * o), f32s(&mut trial, m * i));
+            let planes_y = m.div_ceil(16) * (o / 32);
+            let planes_x = m.div_ceil(16) * (i / 32);
+            let [by, bx] = [planes_y, planes_x].map(|n| flags(&mut trial, n));
+            trial.wait();
+            let staged = |left: &TensorHandle, out: &TensorHandle, bad: &TensorHandle, dx: bool| {
+                let cols = if dx { i } else { o };
+                ff_wide_staged::launch(
+                    &client,
+                    grid(m.div_ceil(128) * (cols / 128)),
+                    units,
+                    arg(left),
+                    arg(&wh),
+                    arg(out),
+                    arg(bad),
+                    i,
+                    o,
+                    dx,
+                    false,
+                    128usize,
+                    3usize,
+                    1usize,
+                );
+            };
+            staged(&xh, &y, &by, false);
+            staged(&gh, &da, &bx, true);
+            // References from the separate kernels on the FP32 products.
+            let ny = m * o;
+            let nx = m * i;
+            let [cast, skipped, act] = [(); 3].map(|()| u16s(&mut trial, ny));
+            let [act_r, dz] = [(); 2].map(|()| u16s(&mut trial, nx));
+            let [b_cast, b_skip, b_act] = [(); 3].map(|()| flags(&mut trial, ny / 128));
+            let b_rev = flags(&mut trial, nx / 128);
+            trial.wait();
+            ff_cast::launch(
+                &client,
+                grid(ny / 128),
+                units,
+                arg(&y),
+                arg(&cast),
+                arg(&b_cast),
+            );
+            ff_skip::launch(
+                &client,
+                grid(ny / 128),
+                units,
+                arg(&sh),
+                arg(&y),
+                arg(&skipped),
+                arg(&b_skip),
+            );
+            ff_gelu::launch(
+                &client,
+                grid(ny / 128),
+                units,
+                arg(&y),
+                arg(&act),
+                arg(&b_act),
+            );
+            // Z for the reverse is the forward product of the same rows.
+            let z = trial.upload(trial.read::<f32>(&y)[..nx].to_vec());
+            trial.wait();
+            ff_gelu_backward::launch(
+                &client,
+                grid(nx / 128),
+                units,
+                arg(&z),
+                arg(&da),
+                arg(&act_r),
+                arg(&dz),
+                arg(&b_rev),
+            );
+            // The fused forms.
+            let [f_cast, f_skip, f_act] = [(); 3].map(|()| u16s(&mut trial, ny));
+            let [f_act_r, f_dz] = [(); 2].map(|()| u16s(&mut trial, nx));
+            let f_z = f32s(&mut trial, ny);
+            let st: [_; 8] =
+                std::array::from_fn(|k| flags(&mut trial, if k < 6 { planes_y } else { planes_x }));
+            trial.wait();
+            let tiles_y = grid(m.div_ceil(128) * (o / 128));
+            let tiles_x = grid(m.div_ceil(128) * (i / 128));
+            ff_wide_cast::launch(
+                &client,
+                tiles_y.clone(),
+                units,
+                arg(&xh),
+                arg(&wh),
+                arg(&f_cast),
+                arg(&st[0]),
+                arg(&st[1]),
+                i,
+                o,
+                false,
+            );
+            ff_wide_skip::launch(
+                &client,
+                tiles_y.clone(),
+                units,
+                arg(&xh),
+                arg(&wh),
+                arg(&sh),
+                arg(&f_skip),
+                arg(&st[2]),
+                arg(&st[3]),
+                i,
+                o,
+            );
+            ff_wide_gelu::launch(
+                &client,
+                tiles_y,
+                units,
+                arg(&xh),
+                arg(&wh),
+                arg(&f_z),
+                arg(&f_act),
+                arg(&st[4]),
+                arg(&st[5]),
+                i,
+                o,
+            );
+            ff_wide_reverse::launch(
+                &client,
+                tiles_x,
+                units,
+                arg(&gh),
+                arg(&wh),
+                arg(&z),
+                arg(&f_act_r),
+                arg(&f_dz),
+                arg(&st[6]),
+                arg(&st[7]),
+                i,
+                o,
+            );
+            let same16 = |a: &TensorHandle, b: &TensorHandle, what: &str| {
+                assert_eq!(
+                    trial.read::<u16>(a),
+                    trial.read::<u16>(b),
+                    "{what} poison={poison}"
+                );
+            };
+            same16(&f_cast, &cast, "cast");
+            same16(&f_skip, &skipped, "skip");
+            same16(&f_act, &act, "gelu");
+            same16(&f_act_r, &act_r, "rebuilt activation");
+            same16(&f_dz, &dz, "dz");
+            let zf: Vec<u32> = trial
+                .read::<f32>(&f_z)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let zy: Vec<u32> = trial.read::<f32>(&y).iter().map(|v| v.to_bits()).collect();
+            assert_eq!(zf, zy, "z poison={poison}");
+            let any = |h: &TensorHandle| trial.read::<u32>(h).iter().any(|&v| v != 0);
+            let product_y = any(&by);
+            let product_x = any(&bx);
+            assert_eq!(product_y, poison);
+            assert_eq!(product_x, poison);
+            for (k, reference) in [(0, &b_cast), (2, &b_skip), (4, &b_act)] {
+                assert!(
+                    !any(&st[k + 1]) || any(reference),
+                    "flags {k} poison={poison}"
+                );
+                assert_eq!(any(&st[k]), product_y, "bad {k} poison={poison}");
+                assert_eq!(any(&st[k + 1]), any(reference), "flags {k} poison={poison}");
+            }
+            assert_eq!(any(&st[6]), product_x);
+            assert_eq!(any(&st[7]), any(&b_rev), "reverse flags poison={poison}");
+            println!("wide epilogues poison={poison}: ok");
+        }
+    });
+}
+
 struct Pack {
     codes: TensorHandle,
     scales: TensorHandle,
@@ -1069,8 +1395,10 @@ fn pilot_time(client: Client) {
         [2 * C, 2 * H, 2 * C, 2 * C, 2 * H, 2 * C, 2 * H].map(|n| trial.upload(vec![0x7fc0u16; n]));
     let [inv, dg, indirect, dx, partials] =
         [2, C, 2 * C, 2 * C, 128 * C].map(|n| trial.upload(vec![f32::NAN; n]));
-    let [bn, ba, bs, bg, bz, b_gain, b_norm, b_add] =
-        [2, 4, 2, 2, 4, C, 2, 2].map(|n| trial.status(n, 1, 0));
+    let z = trial.upload(vec![f32::NAN; 2 * H]);
+    // The trainer's fused GELU forms: one 128-row tile, H / 32 planes.
+    let [bn, ba, fa, bs, bg, bz, fz, b_gain, b_norm, b_add] =
+        [2, 8, 8, 2, 2, 8, 8, C, 2, 2].map(|n| trial.status(n, 1, 0));
     trial.wait();
 
     let wide = |trial: &mut Trial,
@@ -1107,6 +1435,7 @@ fn pilot_time(client: Client) {
             dw,
             size,
             stages,
+            1usize,
         );
         out
     };
@@ -1121,8 +1450,19 @@ fn pilot_time(client: Client) {
         arg(&inv),
         arg(&bn),
     );
-    let z = wide(&mut trial, &norm, &up, C, H, false, false);
-    ff_gelu::launch(&client, grid(4), units, arg(&z), arg(&act), arg(&ba));
+    ff_wide_gelu::launch(
+        &client,
+        grid(H / 128),
+        units,
+        arg(&norm),
+        arg(&up),
+        arg(&z),
+        arg(&act),
+        arg(&ba),
+        arg(&fa),
+        C,
+        H,
+    );
     let update = wide(&mut trial, &act, &down, H, C, false, false);
     ff_skip::launch(
         &client,
@@ -1136,16 +1476,19 @@ fn pilot_time(client: Client) {
 
     ff_cast::launch(&client, grid(2), units, arg(&incoming), arg(&g), arg(&bg));
     let d_down = wide(&mut trial, &g, &act, H, C, false, true);
-    let da = wide(&mut trial, &g, &down, H, C, true, false);
-    ff_gelu_backward::launch(
+    ff_wide_reverse::launch(
         &client,
-        grid(4),
+        grid(H / 128),
         units,
+        arg(&g),
+        arg(&down),
         arg(&z),
-        arg(&da),
         arg(&rebuilt),
         arg(&dz),
         arg(&bz),
+        arg(&fz),
+        H,
+        C,
     );
     let d_up = wide(&mut trial, &dz, &norm, C, H, false, true);
     let dn = wide(&mut trial, &dz, &up, C, H, true, false);
@@ -1247,7 +1590,6 @@ fn pilot_time(client: Client) {
     bf("skip", &skip, &input);
     bf("G", &g, &sparse(2 * C, &[(2, 1.0), (C + 2, 3.0)]));
     fp("dDown", &d_down, &sparse(W, &[(2 * H, 189.0 / 512.0)]));
-    fp("dA", &da, &sparse(2 * H, &[(0, 2.0), (H, 6.0)]));
     let p = 2.171_875;
     let q = -129.0 / 256.0;
     bf("dZ", &dz, &sparse(2 * H, &[(0, p), (H, q)]));
@@ -1582,6 +1924,7 @@ fn staged_wide_on_sm120() {
                     dw,
                     staged.1,
                     staged.2,
+                    1usize,
                 );
                 trial.wait();
                 let [r0, r1] = [&y0, &y1].map(|y| trial.read::<f32>(y));
