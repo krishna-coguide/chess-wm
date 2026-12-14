@@ -5,7 +5,7 @@ const TILE: usize = 64;
 const PLANE: usize = 32;
 const GROUP: usize = 16;
 const REDUCE: usize = 256;
-const UNITS: usize = 128;
+pub(crate) const UNITS: usize = 128;
 const SPLITS: usize = 8;
 const WORD: u64 = 0xffff_ffff;
 
@@ -194,7 +194,7 @@ fn restore(sum: f32, r1: f32, r2: f32) -> f32 {
 }
 
 #[cube]
-fn invalid(value: f32) -> bool {
+pub(crate) fn invalid(value: f32) -> bool {
     return (value.to_bits() & 0x7fff_ffff) >= 0x7f80_0000;
 }
 
@@ -313,14 +313,27 @@ fn sample(p: &mut [f32], group: usize, width: usize, draw: &[u32], #[comptime] r
 }
 
 #[cube]
-fn widen(bits: u16) -> f32 {
+pub(crate) fn widen(bits: u16) -> f32 {
     return f32::from_bits(u32::cast_from(bits) << 16);
+}
+
+#[cube]
+fn bf16_bits(value: f32) -> u32 {
+    // Canonical quiet NaN for invalid inputs. Even -MAX (0xff7f_ffff) plus
+    // the largest tie-to-even bias (0x8000) fits in u32.
+    let bits = select(invalid(value), 0x7fc0_0000u32, value.to_bits());
+    return (bits + 0x7fff + ((bits >> 16) & 1)) >> 16;
+}
+
+#[cube]
+pub(crate) fn narrow(value: f32) -> u16 {
+    return u16::cast_from(bf16_bits(value));
 }
 
 // Every unit publishes before any leader reads, even on invalid rows and tails.
 // The same barrier publishes the maxima in ff_scan.
 #[cube]
-fn count(value: u32, #[comptime] units: usize, #[comptime] span: usize) -> u32 {
+pub(crate) fn count(value: u32, #[comptime] units: usize, #[comptime] span: usize) -> u32 {
     let unit = ABSOLUTE_POS % units;
     let mut slots = Shared::<[u32]>::new_slice(units);
     slots[unit] = value;
@@ -759,6 +772,44 @@ mod tests {
         let s = e4m3::from_f32(local_scale(69.0 / 1024.0, g)).to_f32();
         assert_eq!(s.to_bits(), 28.0f32.to_bits());
         assert_eq!(nearest(161.0 / 8192.0, g, s, &mut [0; 2]), 3);
+    }
+
+    #[test]
+    fn rounds_bf16_operands() {
+        for (tie, lower, even) in [
+            (0x3f80_8000, 0x3f80u32, 0x3f80),
+            (0x3f81_8000, 0x3f81, 0x3f82),
+        ] {
+            let x = f32::from_bits(tie);
+            for (v, code) in [
+                (x.next_down(), lower),
+                (x, even),
+                (x.next_up(), lower.strict_add(1)),
+            ] {
+                assert_eq!(bf16_bits(v), code, "{v}");
+                assert_eq!(bf16_bits(-v), code | 0x8000, "-{v}");
+            }
+        }
+        // GELU and feedback at -1, 0, 1, then both sparse rows at ±257/256
+        // and their unrounded skip sums (2.6875 and -1.31640625).
+        for (bits, code) in [
+            (0xbe22_7686, 0xbe22),
+            (0xbe2a_a14d, 0xbe2b),
+            (0, 0),
+            (0x3f80_0000, 0x3f80),
+            (0x3f57_625f, 0x3f57),
+            (0x400a_aa15, 0x400b),
+            (0x3f58_77d2, 0x3f58),
+            (0xbe22_20ba, 0xbe22),
+            (0x400a_c8df, 0x400b),
+            (0xbf01_6a78, 0xbf01),
+            (0x402c_0000, 0x402c),
+            (0xbfa8_8000, 0xbfa8),
+            (f32::MAX.to_bits(), 0x7f80),
+            (0xffff_ffff, 0x7fc0),
+        ] {
+            assert_eq!(bf16_bits(f32::from_bits(bits)), code, "{bits:x}");
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@
         system:
         import nixpkgs {
           inherit system;
+          config.allowUnfreePackages = [ "cuda_nvcc" ];
           overlays = [ rust-overlay.overlays.default ];
         }
       );
@@ -162,7 +163,10 @@
           };
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
-          calypso-sm120 = pkgs.callPackage ./nix/calypso.nix { inherit rustPlatform src cargoLock; };
+          calypso-sm120 = pkgs.callPackage ./nix/calypso.nix {
+            inherit rustPlatform src cargoLock;
+            cuda_nvcc = pkgs.cudaPackages_12_8.cuda_nvcc;
+          };
         }
       );
 

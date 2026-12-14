@@ -1,6 +1,7 @@
 use cubecl::prelude::*;
 
 mod expansion;
+mod rows;
 
 #[cfg(test)]
 mod test_support;

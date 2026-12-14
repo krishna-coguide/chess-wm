@@ -3,6 +3,7 @@
   src,
   cargoLock,
   fetchurl,
+  cuda_nvcc,
   autoPatchelfHook,
   stdenv,
   lib,
@@ -63,6 +64,8 @@ rustPlatform.buildRustPackage {
   preCheck = ''
     cargo clippy --frozen --release --target x86_64-unknown-linux-gnu -j "$NIX_BUILD_CORES" \
       -p ${package.name} --features cuda --all-targets -- -D warnings
+    export CUDA_PATH=${cuda_nvcc}
+    test -s "$CUDA_PATH/nvvm/libdevice/libdevice.10.bc"
     CUBECL_DEBUG_PLIRON=$(mktemp -d)
     export CUBECL_DEBUG_PLIRON
   '';
