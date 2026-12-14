@@ -1,9 +1,9 @@
 use cubecl::prelude::*;
 use cubecl::{e2m1x2, e4m3};
 
-const TILE: usize = 64;
+pub(crate) const TILE: usize = 64;
 pub(crate) const PLANE: usize = 32;
-const GROUP: usize = 16;
+pub(crate) const GROUP: usize = 16;
 pub(crate) const REDUCE: usize = 256;
 pub(crate) const UNITS: usize = 128;
 pub(crate) const SPLITS: usize = 8;
@@ -382,35 +382,63 @@ pub(crate) fn ff_scan(input: &[u16], g: &mut [f32], bad: &mut [u32], #[comptime]
         let group = CUBE_POS * groups + step * REDUCE + unit;
         let mut values = Array::<f32>::new(GROUP);
         gather(input, group, groups / 4, values.as_mut_slice(), rotated);
-        let mut rejected = 0u32;
-        if comptime!(rotated) {
-            // Reject the whole block before any butterfly, even for a single NaN.
-            for j in 0..GROUP {
-                rejected += select(invalid(values[j]), 1u32, 0u32);
-            }
-            if rejected == 0 {
-                rotate(values.as_mut_slice());
-            }
+        let (top, failed) = screen(values.as_mut_slice(), rotated);
+        maximum = maximum.max(top);
+        failures += failed;
+    }
+    settle(maximum, failures, g, bad, CUBE_POS, REDUCE);
+}
+
+// The peak of one group's finite values and its failures. A rotated group
+// is rejected whole before any butterfly, even for a single NaN.
+#[cube]
+pub(crate) fn screen(values: &mut [f32], #[comptime] rotated: bool) -> (f32, u32) {
+    let mut rejected = 0u32;
+    if comptime!(rotated) {
+        let mut j = 0usize;
+        while j < GROUP {
+            rejected += select(invalid(values[j]), 1u32, 0u32);
+            j += 1;
         }
         if rejected == 0 {
-            for j in 0..GROUP {
-                let value = values[j];
-                if invalid(value) {
-                    failures += 1;
-                } else {
-                    maximum = maximum.max(value.abs());
-                }
-            }
+            rotate(values);
         }
-        failures += rejected;
     }
-    let mut maxima = Shared::<[f32]>::new_slice(REDUCE);
+    let mut maximum = 0.0f32;
+    let mut failures = rejected;
+    if rejected == 0 {
+        let mut j = 0usize;
+        while j < GROUP {
+            let value = values[j];
+            if invalid(value) {
+                failures += 1;
+            } else {
+                maximum = maximum.max(value.abs());
+            }
+            j += 1;
+        }
+    }
+    (maximum, failures)
+}
+
+// One board's outer scale and failures from every unit's share.
+#[cube]
+pub(crate) fn settle(
+    maximum: f32,
+    failures: u32,
+    g: &mut [f32],
+    bad: &mut [u32],
+    board: usize,
+    #[comptime] units: usize,
+) {
+    let unit = ABSOLUTE_POS % units;
+    let mut maxima = Shared::<[f32]>::new_slice(units);
     maxima[unit] = maximum;
-    let total = count(failures, REDUCE, REDUCE);
+    let total = count(failures, units, units);
     if unit == 0 {
         let result = peak(maxima.as_slice());
-        bad[CUBE_POS] = total;
-        g[CUBE_POS] = outer(select(total == 0, result, 0.0));
+        bad[board] = total;
+        g[board] = outer(select(total == 0, result, 0.0));
     }
 }
 

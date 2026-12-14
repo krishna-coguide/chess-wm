@@ -112,7 +112,7 @@ impl Dispatch {
         rows: usize,
     ) -> io::Result<(TensorHandle, TensorHandle, TensorHandle)> {
         let mut casts = Vec::new();
-        for out in self.project_shared(x, &[&w.q, &w.k, &w.v], rows)? {
+        for out in self.project_shared(x, &[&w.q, &w.k, &w.v], rows, None)? {
             casts.push(self.cast(&out)?);
         }
         let [q, k, v] = casts.as_slice() else {
@@ -430,11 +430,12 @@ impl Dispatch {
         step: u32,
         visit: usize,
     ) -> io::Result<(TensorHandle, TensorHandle)> {
-        let g = self.cast(incoming)?;
-        let dz = self.down_backward(&ff.z, &w.down, &g, &grad.down, step, visit)?;
+        let (dz, scans) = self.down_backward(&ff.z, &w.down, incoming, &grad.down, step, visit)?;
         self.sync_writes()?;
         let (norm, _) = self.norm(&ff.middle, &w.gain, ff.inv.shape()[0])?;
-        let dn = self.project_backward(&norm, &w.up, &dz, &grad.up, step, visit)?;
+        let up = (&w.up, &dz, &grad.up, scans.as_ref());
+        let mut dn = self.shared_backward(&norm, &[up], step, visit)?;
+        let dn = dn.pop().ok_or(io::ErrorKind::InvalidData)?;
         let g = self.empty::<u16>(incoming.shape()[0])?;
         let direct = self.join_backward(
             &ff.middle,
@@ -558,7 +559,7 @@ impl Dispatch {
             let shared = products
                 .iter()
                 .zip(&g)
-                .map(|(&(_, w, dw), g)| (w, g, dw))
+                .map(|(&(_, w, dw), g)| (w, g, dw, None))
                 .collect::<Vec<_>>();
             self.shared_backward(&norm, &shared, step, visit)?
         };
