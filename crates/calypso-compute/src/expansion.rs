@@ -683,6 +683,10 @@ fn ff_weights(
 }
 
 #[cfg(test)]
+#[cfg(feature = "cuda")]
+mod live_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(feature = "cuda")]
