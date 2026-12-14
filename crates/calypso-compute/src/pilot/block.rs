@@ -2,7 +2,8 @@ use super::dispatch::{Dispatch, Projection, arg, grid, input, threads};
 use super::model::{Block, Model, Read};
 use crate::KEYS;
 use crate::attention::{
-    CHANNELS, attn_backward, attn_displacement, attn_dot, attn_history, attn_keys, attn_read,
+    CHANNELS, attn_backward, attn_dot, attn_history, attn_keys, attn_read, attn_shift,
+    attn_shift_parts,
 };
 use crate::grouped::{ff_cross, ff_cross_dx, ff_time, ff_time_dx};
 use crate::position::{attn_rotate, attn_tag, attn_tags};
@@ -603,14 +604,27 @@ impl Dispatch {
         let n = read.q.shape()[0];
         let dk = self.zeros(n)?;
         let dv = self.zeros(n)?;
+        // S = ceil(boards / 64) stripes: stripe s sums boards s, s+S, ... in
+        // order. One cube per shift cell then adds stripes, then squares.
+        let (d, ..) = self.size.shape();
+        let span = KEYS.strict_mul(d);
         self.sync_writes()?;
-        let (grid, units, bad) = self.owners(shift.shape()[0])?;
+        let parts = self.empty::<f32>((n / span).div_ceil(KEYS).strict_mul(span))?;
+        let cells = shift.shape()[0];
+        let bad = self.bad(cells)?;
         self.write(shift);
-        attn_displacement::launch(
+        attn_shift_parts::launch(
             &self.client,
-            grid,
-            units,
+            grid(parts.shape()[0] / UNITS)?,
+            CubeDim::new_1d(threads(UNITS)),
             input::<f32>(ds, n)?,
+            arg(&parts),
+        );
+        attn_shift::launch(
+            &self.client,
+            grid(cells)?,
+            CubeDim::new_1d(threads(KEYS)),
+            arg(&parts),
             arg(shift),
             arg(&bad),
         );

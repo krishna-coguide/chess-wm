@@ -411,7 +411,8 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
 3. Keep direct FP32 feedback and cast a copy for both O gradients. Cast O's
    input gradient to BF16 dY. Replay A from saved Q,K. `attn_dot` on dY,V
    gives Z. `attn_backward` uses FP32 A and Z for the [row correction](#one-slot-versus-many-queries),
-   replacing Z with dS. `attn_displacement` sums unscaled FP32 board dS.
+   replacing Z with dS. `attn_shift_parts` sums unscaled FP32 board dS into
+   ceil(boards/64) strided stripes; `attn_shift` adds stripes, then squares, in order.
 4. `attn_read` takes dS,K for dQ. `attn_keys` takes A,dY for dV and dS,Q
    for dK. Both round coefficients to BF16 for products with FP32 sums;
    set `scaled` only for dQ,dK to divide the new subtotal by eight.
@@ -505,7 +506,10 @@ Reverse the full history and [every visit](player.md#where-feedback-goes).
 Sum the tied calls in reverse order before computing one global norm and
 clipping at 1. The [update](../../crates/calypso-compute/src/pilot/update.rs)
 batches 40 hidden matrices by six shapes for Muon (rate 0.01) and runs one
-AdamW pass (0.001) over all other weights. Neither uses weight decay.
+AdamW pass (0.001) over all other weights. Each of Muon's five
+Newton-Schulz steps forms its three products on tensor cores from BF16
+operands with FP32 sums, one launch per shape, and rounds X to BF16
+between steps, as [Muon's reference iteration](https://kellerjordan.github.io/posts/muon/) does. Neither uses weight decay.
 Rebuild working weights and packs before checking the complete update.
 The [checkpoint](../../crates/calypso-compute/src/pilot/checkpoint.rs)
 uses a 24-byte header and 24,711,216 bytes of FP32 masters and optimizer
@@ -911,7 +915,9 @@ block, plus two H×D and two H×H cross matrices, give `6n+10` = 40 / 100
 matrices including the temporal block. Total `220nD³+300H³+40H²D` =
 19.25 / 3,551.07 billion FLOPs per update. Equal shapes can batch but
 norms stay separate. Charge AdamW, state traffic, synchronization,
-workspace and weight refresh too.
+workspace and weight refresh too. On one RTX PRO 6000 (2026-12-14, `pilot::live_tests::xl_update_timing`),
+the XL update with weight refresh took 2.92 s with scalar FP32 products
+and 0.156 s with batched BF16 tensor-core products, about 23 TFLOP/s.
 
 ## How to judge a faster schedule
 
