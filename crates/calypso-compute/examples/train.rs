@@ -33,7 +33,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
             (path, Some(reserved), Some(prior), None)
         }
         [cmd, action, path, data, rate, pass, update, rest @ ..]
-            if cmd == "xl" && action == "run" && rest.len() <= 2 =>
+            if cmd == "xl" && action == "run" && rest.len() <= 3 =>
         {
             let number = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).ok_or(bad);
             let rate = rate.to_str().ok_or(bad)?.parse::<f64>().map_err(|_| bad)?;
@@ -41,21 +41,27 @@ fn run(args: &[OsString]) -> io::Result<()> {
             let moves = number(update.to_str().ok_or(bad)?)?;
             let mut stop = RunLimit::Open;
             let mut depths = None;
+            let mut pools = None;
+            let weight = |w: &str| w.parse::<u32>().map_err(|_| bad);
+            // `S<k>:<weight>`
+            let pool = |p: &str| {
+                let (stage, w) = p.split_once(':').ok_or(bad)?;
+                let k = stage.strip_prefix('S').and_then(|k| k.parse::<u64>().ok());
+                let k = k.filter(|k| format!("S{k}") == stage).ok_or(bad)?;
+                Ok::<_, ErrorKind>((k, weight(w)?))
+            };
             for arg in rest {
                 let text = arg.to_str().ok_or(bad)?;
                 let open = matches!(stop, RunLimit::Open);
-                match (text.strip_prefix("depths="), text.strip_prefix("decay=")) {
-                    (Some(weights), _) if depths.is_none() => {
-                        let parse = |w: &str| w.parse::<u32>().map_err(|_| bad);
-                        depths = Some(
-                            weights
-                                .split(',')
-                                .map(parse)
-                                .collect::<Result<Vec<_>, _>>()?,
-                        );
+                match text.split_once('=') {
+                    Some(("depths", weights)) if depths.is_none() => {
+                        depths = Some(weights.split(',').map(weight).collect::<Result<_, _>>()?);
                     }
-                    (None, Some(d)) if open => stop = RunLimit::Decay(number(d)?),
-                    (None, None) if open => stop = RunLimit::Stop(number(text)?),
+                    Some(("pools", list)) if pools.is_none() => {
+                        pools = Some(list.split(',').map(pool).collect::<Result<_, _>>()?);
+                    }
+                    Some(("decay", d)) if open => stop = RunLimit::Decay(number(d)?),
+                    None if open => stop = RunLimit::Stop(number(text)?),
                     _ => return Err(bad.into()),
                 }
             }
@@ -72,7 +78,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 path,
                 Some(data),
                 None,
-                Some((rate, roots, moves, stop, depths)),
+                Some((rate, roots, moves, stop, depths, pools)),
             )
         }
         _ => return Err(bad.into()),
@@ -124,7 +130,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 )?;
                 return Ok(String::new());
             }
-            if let Some((rate, roots, moves, stop, depths)) = xl {
+            if let Some((rate, roots, moves, stop, depths, pools)) = xl {
                 return calypso_compute::read_write_run(
                     &client,
                     sample,
@@ -134,6 +140,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     moves,
                     stop,
                     depths,
+                    pools,
                     || {
                         let now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)

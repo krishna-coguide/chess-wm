@@ -1,5 +1,5 @@
 use super::*;
-use checkpoint::Progress;
+use checkpoint::{Cursor, Progress};
 use std::collections::VecDeque;
 use std::fs;
 
@@ -35,7 +35,6 @@ fn parse_list(p: &mut Progress, text: String) -> io::Result<List> {
         return Err(BAD.into());
     }
     let mut list = List::default();
-    let mut last = 0;
     for line in text.lines() {
         if list.end {
             return Err(BAD.into());
@@ -45,7 +44,7 @@ fn parse_list(p: &mut Progress, text: String) -> io::Result<List> {
             let k = s.strip_prefix('S')?.parse::<u64>().ok()?;
             (k > 0 && s == format!("S{k}")).then_some(k)
         };
-        let k = match fields.as_slice() {
+        match fields.as_slice() {
             ["heldout", s, source] => {
                 let k = stage(s).ok_or(BAD)?;
                 let cell = (k, String::from(*source));
@@ -54,12 +53,11 @@ fn parse_list(p: &mut Progress, text: String) -> io::Result<List> {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
                     || source.is_empty()
                     || list.cells.contains(&cell)
-                    || list.files.last().is_some_and(|f| f.stage == k)
+                    || list.files.iter().any(|f| f.stage == k)
                 {
                     return Err(BAD.into());
                 }
                 list.cells.push(cell);
-                k
             }
             [s, name, count, plies] => {
                 let k = stage(s).ok_or(BAD)?;
@@ -85,18 +83,10 @@ fn parse_list(p: &mut Progress, text: String) -> io::Result<List> {
                     games: n,
                     plies,
                 });
-                k
             }
-            ["end"] if list.files.last().is_some_and(|f| f.stage == last) => {
-                list.end = true;
-                last
-            }
+            ["end"] if !list.files.is_empty() => list.end = true,
             _ => return Err(BAD.into()),
-        };
-        if k < last {
-            return Err(BAD.into());
         }
-        last = k;
     }
     p.list = text;
     return Ok(list);
@@ -125,36 +115,190 @@ fn veto(times: &mut [u64; 3], now: u64) -> bool {
     return first != 0 && now.saturating_sub(first) < HOUR;
 }
 
-// A non-fitting game stays pending even when the shorter limit is the
-// remaining update budget rather than the remaining room in a pass.
-fn read_passes(
-    input: &mut impl BufRead,
-    pending: &mut Option<Record>,
-    roots: usize,
-    limit: usize,
-) -> io::Result<(Vec<Batch>, usize, usize, bool)> {
-    let mut passes = Vec::new();
-    let (mut games, mut moves) = (0usize, 0usize);
-    let capacity = |n| roots.min(limit.strict_sub(n));
-    while let Some(batch) = read_batch(input, pending, usize::MAX, capacity(moves))? {
-        games = games.strict_add(batch.games);
-        moves = moves.strict_add(batch.targets.len());
-        passes.push(batch);
+// A pool file open at its cursor, and a game read past the cursor that did
+// not fit the previous update.
+struct Open {
+    stage: u64,
+    input: BufReader<File>,
+    pending: Option<Record>,
+}
+
+// The update being filled and the pools it reads. `next` runs ahead of the
+// committed cursors by the games in `games`; `files` counts them per listed
+// file in first-read order.
+struct Pools {
+    shares: Vec<u32>,
+    next: Vec<Cursor>,
+    open: Vec<Open>,
+    games: Vec<Record>,
+    moves: usize,
+    files: Vec<(usize, u64)>,
+}
+
+enum Fill {
+    Full,
+    Dry,
+    Done,
+    Halt(&'static str),
+}
+
+// The listed file a pool reads next: its cursor's file until every game is
+// committed, then the next listed file of its stage.
+fn upcoming(list: &List, cursors: &[Cursor], stage: u64) -> Option<usize> {
+    let cursor = cursors.iter().find(|c| list.files[c.file].stage == stage);
+    if let Some(c) = cursor
+        && c.line < list.files[c.file].games
+    {
+        return Some(c.file);
     }
-    let eof = pending.is_none() && input.fill_buf()?.is_empty();
-    return Ok((passes, games, moves, eof));
+    let after = cursor.map_or(0, |c| c.file.strict_add(1));
+    return (after..list.files.len()).find(|&i| list.files[i].stage == stage);
+}
+
+// Fills the update with whole games until the next drawn game would pass
+// `limit` real moves (Full). Game n of the attempt comes from the pool drawn
+// in lane n + 1 (pilot.rs::draw), so the same cursors give the same games.
+// A pool reads its stage's files in list order and opens one only after the
+// list and markers are re-read, with its stage's held-out files present and
+// the file staged; otherwise the update waits for it (Dry), or the list is
+// complete (Done). Never skips ahead.
+fn read_fill(
+    pools: &mut Pools,
+    p: &mut Progress,
+    list: &mut List,
+    path: &Path,
+    data: &Path,
+    attempt: u32,
+    limit: usize,
+) -> io::Result<Fill> {
+    loop {
+        let lane = u32::try_from(pools.games.len()).map_err(io::Error::other)?;
+        let stage = p.pools[draw(attempt, lane.strict_add(1), &pools.shares).strict_sub(1)].0;
+        let index = if let Some(i) = pools.open.iter().position(|o| o.stage == stage) {
+            i
+        } else {
+            // A marked later file or a broken list prefix seals the work since
+            // the last save before exit 65; the saved list stays the old one.
+            let Ok(fresh) = parse_list(p, fs::read_to_string(path)?) else {
+                return Ok(Fill::Halt("stopped: list changed"));
+            };
+            *list = fresh;
+            let (missing, bad) = read_missing(data, list, &pools.next)?;
+            if bad {
+                return Ok(Fill::Halt("stopped: bad file"));
+            }
+            let Some(i) = upcoming(list, &pools.next, stage) else {
+                return Ok(if list.end { Fill::Done } else { Fill::Dry });
+            };
+            let file = data.join(format!("S{stage}/{}", list.files[i].name));
+            if missing.contains(&stage) || !file.try_exists()? {
+                return Ok(Fill::Dry);
+            }
+            let mut input = BufReader::new(File::open(file)?);
+            match pools
+                .next
+                .iter_mut()
+                .find(|c| list.files[c.file].stage == stage)
+            {
+                Some(c) if c.file == i => {
+                    for _ in 0..c.line {
+                        if input.skip_until(b'\n')? == 0 {
+                            return Err(BAD.into());
+                        }
+                    }
+                }
+                Some(c) => {
+                    *c = Cursor {
+                        file: i,
+                        line: 0,
+                        plies: 0,
+                    }
+                }
+                None => pools.next.push(Cursor {
+                    file: i,
+                    line: 0,
+                    plies: 0,
+                }),
+            }
+            pools.open.push(Open {
+                stage,
+                input,
+                pending: None,
+            });
+            pools.open.len().strict_sub(1)
+        };
+        let open = &mut pools.open[index];
+        let game = match open.pending.take() {
+            Some(game) => game,
+            None => read_game(&mut open.input)?.ok_or(BAD)?,
+        };
+        let n = game.decisions.len();
+        if pools.moves.strict_add(n) > limit {
+            open.pending = Some(game);
+            return Ok(Fill::Full);
+        }
+        let c = pools
+            .next
+            .iter_mut()
+            .find(|c| list.files[c.file].stage == stage)
+            .expect("an open pool has a cursor");
+        let f = &list.files[c.file];
+        c.line = c.line.strict_add(1);
+        c.plies = c.plies.strict_add(u64::try_from(n).expect("plies fit"));
+        let last = c.line == f.games;
+        // The listed counts must end exactly at EOF.
+        if c.plies > f.plies || (last && (c.plies != f.plies || !open.input.fill_buf()?.is_empty()))
+        {
+            return Err(BAD.into());
+        }
+        if last {
+            pools.open.swap_remove(index);
+        }
+        match pools.files.iter_mut().find(|(i, _)| *i == c.file) {
+            Some((_, games)) => *games = games.strict_add(1),
+            None => pools.files.push((c.file, 1)),
+        }
+        pools.moves = pools.moves.strict_add(n);
+        pools.games.push(game);
+    }
+}
+
+// Whole games in draw order, split into passes of at most `roots` real moves,
+// each sorted shortest first as read_batch does.
+fn split(games: Vec<Record>, roots: usize) -> io::Result<Vec<Batch>> {
+    let mut passes: Vec<(Vec<Record>, usize)> = Vec::new();
+    for game in games {
+        let n = game.decisions.len();
+        match passes.last_mut() {
+            Some((pass, moves)) if moves.strict_add(n) <= roots => {
+                pass.push(game);
+                *moves = moves.strict_add(n);
+            }
+            _ => passes.push((vec![game], n)),
+        }
+    }
+    return passes
+        .into_iter()
+        .filter_map(|(mut pass, moves)| {
+            pass.sort_unstable_by_key(|game| game.decisions.len());
+            pack(pass, moves).transpose()
+        })
+        .collect();
 }
 
 // Stages without every held-out file usable, and whether a later train file
-// or a held-out file is marked bad. A marked train file at or before the
-// cursor fails at once: unsaved updates may hold its games.
-fn read_missing(data: &Path, list: &List, file: usize) -> io::Result<(Vec<u64>, bool)> {
+// or a held-out file is marked bad. A marked train file at or before its
+// pool's cursor fails at once: unsaved updates may hold its games.
+fn read_missing(data: &Path, list: &List, cursors: &[Cursor]) -> io::Result<(Vec<u64>, bool)> {
     let mut missing = Vec::new();
     let mut bad = false;
     for (i, entry) in (0..).zip(&list.files) {
         let path = data.join(format!("S{}/{}", entry.stage, entry.name));
         if path.with_added_extension("bad").try_exists()? {
-            if i <= file {
+            if cursors
+                .iter()
+                .any(|c| c.file >= i && list.files[c.file].stage == entry.stage)
+            {
                 return Err(BAD.into());
             }
             bad = true;
@@ -219,10 +363,54 @@ fn streak(previous: &str, current: &str, count: u64) -> io::Result<u64> {
     return Ok(if change > 0.0 { count.strict_add(1) } else { 0 });
 }
 
+// A version 2 or 3 save read the list in order up to its one cursor, so
+// every other stage's files before it are done.
+fn finish_earlier(list: &List, cursors: &mut Vec<Cursor>) {
+    let [c] = cursors[..] else {
+        return;
+    };
+    let stage = list.files[c.file].stage;
+    let earlier = (0..)
+        .zip(&list.files[..c.file])
+        .filter(|(_, f)| f.stage != stage);
+    for (file, f) in earlier {
+        let done = Cursor {
+            file,
+            line: f.games,
+            plies: f.plies,
+        };
+        match cursors
+            .iter_mut()
+            .find(|d| list.files[d.file].stage == f.stage)
+        {
+            Some(d) => *d = done,
+            None => cursors.push(done),
+        }
+    }
+}
+
+// The lead's pool weights without zero entries: distinct positive stages
+// and a total from 1 to 2^32, which one draw covers (pilot.rs::draw).
+fn weighted(pools: Vec<(u64, u32)>) -> Option<Vec<(u64, u32)>> {
+    let pools = pools
+        .into_iter()
+        .filter(|&(_, w)| w > 0)
+        .collect::<Vec<_>>();
+    let total = pools
+        .iter()
+        .map(|&(_, w)| u64::from(w))
+        .fold(0, u64::strict_add);
+    let distinct = (1..pools.len()).all(|i| pools[..i].iter().all(|q| q.0 != pools[i].0));
+    let valid = distinct && pools.iter().all(|&(stage, _)| stage > 0);
+    return (valid && (1..=1 << 32).contains(&total)).then_some(pools);
+}
+
 /// Run XL with fixed pass and update limits in real moves (docs/calypso/performance.md).
 /// Each update draws its visit depth d with weight `depths[d - 1]` (at most
 /// four, the last nonzero). A fresh run needs them; a resume without them
-/// keeps the saved weights. The caller owns the working directory, device,
+/// keeps the saved weights. Each game comes from a pool drawn by `pools`
+/// weights: (stage, weight) pairs, needed when no weights are saved, else
+/// kept as saved. The caller owns the working directory, device,
 /// Unix millisecond clock, one-minute wait, memory checks and startup report.
 pub fn read_write_run(
     client: &Client,
@@ -233,6 +421,7 @@ pub fn read_write_run(
     update: u32,
     until: RunLimit,
     depths: Option<Vec<u32>>,
+    pools: Option<Vec<(u64, u32)>>,
     clock: impl Fn() -> u64,
     wait: impl Fn(),
     memory: impl Fn(bool) -> io::Result<()>,
@@ -284,7 +473,25 @@ pub fn read_write_run(
         return Err(ErrorKind::InvalidInput.into());
     }
     let weights = shown(&depths);
+    let listed = |pools: &[(u64, u32)]| {
+        let pools = pools.iter().map(|(stage, w)| format!("S{stage}:{w}"));
+        pools.collect::<Vec<_>>().join(",")
+    };
+    let previous_pools = listed(&p.pools);
+    let unweighted = p.pools.is_empty();
+    let pools = pools.unwrap_or_else(|| std::mem::take(&mut p.pools));
+    p.pools = weighted(pools).ok_or(ErrorKind::InvalidInput)?;
+    let mix = listed(&p.pools);
     let mut list = parse_list(&mut p, text)?;
+    if !p.cursors.iter().all(|c| {
+        let f = list.files.get(c.file);
+        f.is_some_and(|f| c.line <= f.games && c.plies <= f.plies)
+    }) {
+        return Err(BAD.into());
+    }
+    if unweighted {
+        finish_earlier(&list, &mut p.cursors);
+    }
     let roots = usize::try_from(pass).expect("u32 fits");
     let limit = usize::try_from(update).expect("u32 fits");
     let mut d = Dispatch::new(client, Size::Xl)?;
@@ -292,15 +499,21 @@ pub fn read_write_run(
     d.read_totals()?;
     let (width, h, blocks, pairs, main) = d.size.shape();
     report(format!(
-        "XL D={width} H={h} heads={}/{} blocks={blocks}/{}/{blocks} values={} pass_roots={pass} update_moves={update} multiplier={multiplier} previous={old} depths={weights} previous_depths={previous_depths}",
+        "XL D={width} H={h} heads={}/{} blocks={blocks}/{}/{blocks} values={} pass_roots={pass} update_moves={update} multiplier={multiplier} previous={old} depths={weights} previous_depths={previous_depths} pools={mix} previous_pools={previous_pools}",
         width / 64,
         h / 64,
         pairs.strict_mul(2),
         state.layout.values
     ));
     memory(true)?;
-    let mut input = None;
-    let mut pending = None;
+    let mut pools = Pools {
+        shares: p.pools.iter().map(|&(_, w)| w).collect(),
+        next: p.cursors.clone(),
+        open: Vec::new(),
+        games: Vec::new(),
+        moves: 0,
+        files: Vec::new(),
+    };
     let mut rows = Vec::new();
     let mut work_ms = 0.0;
     let mut recent = VecDeque::new();
@@ -313,60 +526,23 @@ pub fn read_write_run(
             .step
             .strict_add(u32::try_from(p.skips).map_err(io::Error::other)?);
         let mut stop = matches!(until, RunLimit::Stop(n) if n <= attempt);
-        let mut complete = false;
-        let mut stage_end = false;
-        let mut halt = None;
-        if input.is_none() {
-            // A marked later file or a broken list prefix seals the work since
-            // the last save before exit 65; the saved list stays the old one.
-            match parse_list(&mut p, fs::read_to_string(path)?) {
-                Ok(fresh) => list = fresh,
-                Err(_) => halt = Some("stopped: list changed"),
-            }
-            let (missing, bad) = read_missing(data, &list, p.file)?;
-            if bad {
-                halt = Some("stopped: bad file");
-            }
-            let done = list.files.get(p.file).is_some_and(|f| p.line == f.games);
-            let index = p.file.strict_add(usize::from(done));
-            complete = index == list.files.len() && list.end;
-            if let Some(f) = list.files.get(index)
-                && !missing.contains(&f.stage)
-                && !stop
-                && halt.is_none()
-            {
-                let file = data.join(format!("S{}/{}", f.stage, f.name));
-                if file.try_exists()? {
-                    let mut stream = BufReader::new(File::open(file)?);
-                    if done {
-                        (p.file, p.line, p.plies) = (index, 0, 0);
-                    }
-                    for _ in 0..p.line {
-                        if stream.skip_until(b'\n')? == 0 {
-                            return Err(BAD.into());
-                        }
-                    }
-                    input = Some(stream);
-                }
-            }
-        }
-        let waiting = input.is_none();
-        if let Some(stream) = input.as_mut() {
-            let f = &list.files[p.file];
-            let start = clock();
-            let (passes, games, moves, eof) = read_passes(stream, &mut pending, roots, limit)?;
-            let games = u64::try_from(games).expect("game count fits");
-            let moves = u64::try_from(moves).expect("move count fits");
-            let line = p.line.strict_add(games);
-            let plies = p.plies.strict_add(moves);
-            if games == 0
-                || line > f.games
-                || plies > f.plies
-                || (line == f.games) != eof
-                || (plies == f.plies) != eof
-            {
-                return Err(BAD.into());
-            }
+        let start = clock();
+        let fill = if stop {
+            Fill::Dry
+        } else {
+            let next = attempt.strict_add(1);
+            read_fill(&mut pools, &mut p, &mut list, path, data, next, limit)?
+        };
+        let mut halt = match fill {
+            Fill::Halt(reason) => Some(reason),
+            _ => None,
+        };
+        let complete = matches!(fill, Fill::Done);
+        let waiting = matches!(fill, Fill::Dry) && !stop;
+        if matches!(fill, Fill::Full) {
+            let games = u64::try_from(pools.games.len()).expect("game count fits");
+            let moves = u64::try_from(pools.moves).expect("move count fits");
+            let passes = split(std::mem::take(&mut pools.games), roots)?;
             let (scale, last) = factor(
                 p.moves.strict_add(p.skipped_moves).strict_add(moves),
                 state.step.strict_sub(step),
@@ -375,7 +551,7 @@ pub fn read_write_run(
             let batches = passes.len();
             attempt = attempt.strict_add(1);
             let fed = clock();
-            let depth = visits(attempt, &depths);
+            let depth = draw(attempt, 0, &depths);
             let outcome = d.read_accumulation(&state, &model, passes, attempt, depth)?;
             let passed = clock();
             let skipped = u8::from(outcome.is_none());
@@ -394,17 +570,29 @@ pub fn read_write_run(
                 }
                 (String::new(), String::new())
             };
-            (p.line, p.plies) = (line, plies);
+            p.cursors = pools.next.clone();
             memory(attempt == newest.unwrap_or(0).strict_add(1))?;
             let now = clock();
             let feed_ms = fed.saturating_sub(start);
             let passes_ms = passed.saturating_sub(fed);
             let update_ms = now.saturating_sub(passed);
             work_ms += now.saturating_sub(start) as f64;
+            let files = pools
+                .files
+                .iter()
+                .map(|&(i, games)| (&list.files[i], games));
+            let stages = files
+                .clone()
+                .map(|(f, games)| format!("S{}:{games}", f.stage));
+            let names = files.map(|(f, _)| f.name.as_str());
             let row = format!(
-                "{attempt},{},S{},{},{games},{moves},{batches},{depth},{loss},{scale},{multiplier},{norm},{now},{feed_ms},{passes_ms},{update_ms}",
-                state.step, f.stage, f.name
+                "{attempt},{},{},{},{games},{moves},{batches},{depth},{loss},{scale},{multiplier},{norm},{now},{feed_ms},{passes_ms},{update_ms}",
+                state.step,
+                stages.collect::<Vec<_>>().join(" "),
+                names.collect::<Vec<_>>().join(" ")
             );
+            pools.files.clear();
+            pools.moves = 0;
             rows.push((row, skipped));
             if recent.len() == WINDOW {
                 recent.pop_front();
@@ -414,14 +602,6 @@ pub fn read_write_run(
                 timer = now;
             }
             tick = now;
-            if eof {
-                input = None;
-                stage_end = list
-                    .files
-                    .get(p.file.strict_add(1))
-                    .is_none_or(|next| next.stage != f.stage);
-                complete = list.end && p.file.strict_add(1) == list.files.len();
-            }
             stop = matches!(until, RunLimit::Stop(n) if n == attempt) || (last && skipped == 0);
         }
         let now = clock();
@@ -429,12 +609,12 @@ pub fn read_write_run(
             timer = now;
         }
         if !rows.is_empty()
-            && (now.saturating_sub(timer) >= HOUR || waiting || stage_end || stop || halt.is_some())
+            && (now.saturating_sub(timer) >= HOUR || waiting || complete || stop || halt.is_some())
         {
             if Path::new("disk-low").try_exists()? {
                 return Err(ErrorKind::StorageFull.into());
             }
-            let (missing, bad) = read_missing(data, &list, p.file)?;
+            let (missing, bad) = read_missing(data, &list, &pools.next)?;
             if bad {
                 halt = Some("stopped: bad file");
             }
@@ -477,14 +657,16 @@ pub fn read_write_run(
             p.streak = streak(&previous, &scores, p.streak)?;
             previous = scores;
             fs::create_dir(staging)?;
-            let f = &list.files[p.file];
             write_file(&staging.join("cursor"), |out| {
-                writeln!(out, "S{} {} {}", f.stage, f.name, p.line)
+                p.cursors.iter().try_for_each(|c| {
+                    let f = &list.files[c.file];
+                    writeln!(out, "S{} {} {}", f.stage, f.name, c.line)
+                })
             })?;
             write_file(&staging.join("heldout.csv"), |out| {
                 out.write_all(previous.as_bytes())
             })?;
-            if stage_end || p.saved / DAY != now / DAY {
+            if p.saved / DAY != now / DAY {
                 write_file(&staging.join("kept"), |_| Ok(()))?;
             }
             saved_step = state.step;
@@ -529,10 +711,10 @@ pub fn read_write_run(
             RISES.. => " heldout-rising",
             _ => "",
         };
-        let location = list
-            .files
-            .get(p.file)
-            .map_or_else(String::new, |f| format!(" S{} {}", f.stage, f.name));
+        let location = p.cursors.iter().fold(String::new(), |text, c| {
+            let f = &list.files[c.file];
+            format!("{text} S{} {}", f.stage, f.name)
+        });
         let mut rate = 0;
         if let Some(&(start, _)) = recent.front()
             && tick > start
@@ -542,7 +724,7 @@ pub fn read_write_run(
         }
         let games = p.trained.strict_add(p.skipped);
         write_status(&format!(
-            "{mode}{location} attempt={attempt} games={games} skipped={} moves/s={rate} depths={weights} save_step={saved_step} saved_unix_ms={}{gap}{}",
+            "{mode}{location} attempt={attempt} games={games} skipped={} moves/s={rate} depths={weights} pools={mix} save_step={saved_step} saved_unix_ms={}{gap}{}",
             p.skipped, p.saved, flag
         ))?;
         if halt.is_some() || short {
@@ -569,29 +751,183 @@ mod tests {
         assert!(parse_list(&mut p, String::new()).is_err());
         for (text, ok) in [
             ("heldout S10 noise\n", false),
+            ("heldout S4 noise\n", false),
             ("S10 train-0000.uci 1 2\n", false),
             ("S10 test-pawn.uci 1 2\n", false),
-            ("heldout S9 noise\n", false),
+            ("S9 train-0000.uci 1 2\n", false),
+            ("heldout S9 noise\nS9 train-0000.uci 1 2\n", true),
+            ("S4 train-0001.uci 1 2\n", true),
             ("heldout S011 pawn\n", false),
             ("end\n", true),
             ("end\nend\n", false),
         ] {
+            p.list = prefix.to_owned();
             let parsed = parse_list(&mut p, format!("{prefix}{text}"));
             assert_eq!(parsed.is_ok(), ok, "{text}");
+        }
+    }
+
+    // A version 3 cursor in S2 marks S1 done: S1 is never read again, S2
+    // continues at its cursor and S3 starts at its first file.
+    #[test]
+    fn earlier_stages_done() {
+        let mut p = Progress::default();
+        let text = "heldout S1 a\nS1 train-0000.uci 2 4\nS1 train-0001.uci 3 6\nheldout S2 a\nS2 train-0000.uci 2 4\nS2 train-0001.uci 5 10\nheldout S3 a\nS3 train-0000.uci 1 2\n";
+        let list = parse_list(&mut p, text.to_owned()).unwrap();
+        for (file, line, next) in [
+            (3, 2, [None, Some(3), Some(4)]),
+            (1, 1, [Some(1), Some(2), Some(4)]),
+        ] {
+            let mut cursors = vec![Cursor {
+                file,
+                line,
+                plies: 4,
+            }];
+            finish_earlier(&list, &mut cursors);
+            let read = [1, 2, 3].map(|stage| upcoming(&list, &cursors, stage));
+            assert_eq!(read, next, "{file} {line}");
+        }
+    }
+
+    #[test]
+    fn pool_weights() {
+        for (pools, kept) in [
+            (&[(1, 9), (2, 1)][..], Some(&[(1, 9), (2, 1)][..])),
+            (&[(1, 9), (2, 0)], Some(&[(1, 9)])),
+            (&[(2, 1), (1, 3), (2, 1)], None),
+            (&[(0, 1)], None),
+            (&[(1, 0)], None),
+            (&[], None),
+            (&[(1, u32::MAX), (2, 1)], Some(&[(1, u32::MAX), (2, 1)])),
+            (&[(1, u32::MAX), (2, 2)], None),
+        ] {
+            let weights = weighted(pools.to_vec());
+            assert_eq!(weights.as_deref(), kept, "{pools:?}");
         }
     }
 
     #[test]
     fn whole_passes() {
         let mut input = "e2e4 e7e5 g1f3\ne2e4 e7e5\nd2d4 d7d5\nd2d4 d7d5 c2c4\n".as_bytes();
-        let mut pending = None;
-        for expected in [(2, 3, 7, false), (1, 1, 3, true)] {
-            let (v, g, m, eof) = read_passes(&mut input, &mut pending, 5, 8).unwrap();
-            assert_eq!((v.len(), g, m, eof), expected, "{expected:?}");
-            if !eof {
-                assert_eq!(v[0].bounds[..4], [0, 2, 0, 2]);
-            }
+        let games = (0..4)
+            .map(|_| read_game(&mut input).unwrap().unwrap())
+            .collect();
+        let passes = split(games, 5).unwrap();
+        let sizes = passes.iter().map(|b| (b.games, b.targets.len()));
+        assert_eq!(sizes.collect::<Vec<_>>(), [(2, 5), (2, 5)]);
+        assert_eq!(passes[0].bounds[..4], [0, 2, 0, 2]);
+    }
+
+    // Two pools at equal weight, four real moves (two games) per update. S2
+    // runs dry, waits, gets a second file and later `end`. A run resumed from
+    // the committed cursors at the wait reads the same games in the same
+    // attempts: the partial update is redone, nothing is read twice.
+    #[test]
+    fn pooled_games() {
+        let root = std::env::temp_dir().join(format!("pooled_games-{}", std::process::id()));
+        if root.try_exists().unwrap() {
+            fs::remove_dir_all(&root).unwrap();
         }
+        fs::create_dir(&root).unwrap();
+        let files = [
+            (
+                "S1/train-0000.uci",
+                "a2a3 a7a6\nb2b3 b7b6\nc2c3 c7c6\nd2d3 d7d6\ne2e3 e7e6\n",
+            ),
+            ("S2/train-0000.uci", "g1f3 g8f6\nb1c3 b8c6\nh2h3 h7h6\n"),
+            ("heldout/S1-a.uci", "e2e4 e7e5\n"),
+            ("heldout/S2-a.uci", "d2d4 d7d5\n"),
+        ];
+        for dir in ["S1", "S2", "heldout"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        let write = |name: &str, text: &str| {
+            let path = root.join(name);
+            if path.try_exists().unwrap() {
+                fs::remove_file(&path).unwrap();
+            }
+            write_file(&path, |out| out.write_all(text.as_bytes())).unwrap();
+        };
+        for (name, text) in files {
+            write(name, text);
+        }
+        let path = root.join("run.list");
+        let list_text =
+            "heldout S1 a\nS1 train-0000.uci 5 10\nheldout S2 a\nS2 train-0000.uci 3 6\n";
+        write("run.list", list_text);
+        let start = |cursors: &[Cursor]| {
+            let p = Progress {
+                pools: vec![(1, 1), (2, 1)],
+                cursors: cursors.to_vec(),
+                ..Progress::default()
+            };
+            let pools = Pools {
+                shares: vec![1, 1],
+                next: p.cursors.clone(),
+                open: Vec::new(),
+                games: Vec::new(),
+                moves: 0,
+                files: Vec::new(),
+            };
+            (p, pools, List::default())
+        };
+        // Fills and commits updates until one does not fill.
+        let run = |state: &mut (Progress, Pools, List), attempt: &mut u32, seen: &mut Vec<_>| loop {
+            let (p, pools, list) = state;
+            match read_fill(pools, p, list, &path, &root, *attempt, 4).unwrap() {
+                Fill::Full => {
+                    seen.extend(
+                        pools
+                            .games
+                            .drain(..)
+                            .map(|g| (*attempt, format!("{:?}", g.events))),
+                    );
+                    p.cursors = pools.next.clone();
+                    (pools.moves, pools.files) = (0, Vec::new());
+                    *attempt = attempt.strict_add(1);
+                }
+                fill => return fill,
+            }
+        };
+        let (mut first, mut attempt, mut seen) = (start(&[]), 1, Vec::new());
+        assert!(matches!(
+            run(&mut first, &mut attempt, &mut seen),
+            Fill::Dry
+        ));
+        let (cursors, at, committed) = (first.0.cursors.clone(), attempt, seen.len());
+        let line = |c: &Cursor| (first.2.files[c.file].stage, c.file, c.line);
+        let mut lines = cursors.iter().map(line).collect::<Vec<_>>();
+        lines.sort_unstable();
+        // S2's only file is done; S1 has two games left.
+        assert_eq!((lines, committed), (vec![(1, 0, 3), (2, 1, 3)], 6));
+        write("S2/train-0001.uci", "a2a4 a7a5\nh2h4 h7h5\n");
+        write("run.list", &format!("{list_text}S2 train-0001.uci 2 4\n"));
+        assert!(matches!(
+            run(&mut first, &mut attempt, &mut seen),
+            Fill::Dry
+        ));
+        write(
+            "run.list",
+            &format!("{list_text}S2 train-0001.uci 2 4\nend\n"),
+        );
+        assert!(matches!(
+            run(&mut first, &mut attempt, &mut seen),
+            Fill::Done
+        ));
+
+        let (mut again, mut resumed, mut tail) = (start(&cursors), at, Vec::new());
+        assert!(matches!(
+            run(&mut again, &mut resumed, &mut tail),
+            Fill::Done
+        ));
+        assert_eq!((&seen[committed..], resumed), (&tail[..], attempt));
+        let mut unique = seen.iter().map(|(_, game)| game).collect::<Vec<_>>();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len());
+        // The update waiting at `end` is never committed.
+        assert_eq!(seen.len(), 8);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

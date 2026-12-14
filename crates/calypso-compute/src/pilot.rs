@@ -844,7 +844,7 @@ impl Dispatch {
 }
 
 // XL depth weights: at most four, the deepest nonzero (dispatch.rs::draws
-// encodes four tied visits), summing to at most 2^32 so `visits` can draw.
+// encodes four tied visits), summing to at most 2^32 so `draw` covers them.
 fn drawable(weights: &[u32]) -> bool {
     let sum = weights
         .iter()
@@ -855,10 +855,10 @@ fn drawable(weights: &[u32]) -> bool {
         && sum <= 1 << 32;
 }
 
-// The draw is addressed by update alone: depth d with probability
-// weights[d - 1] / sum. Rejecting the top 2^32 mod sum values gives every
-// residue the same number of preimages.
-fn visits(step: u32, weights: &[u32]) -> usize {
+// Index d from 1 with probability weights[d - 1] / sum, addressed by the
+// update and a lane: 0 for its depth, 1 + n for its game n. Rejecting the
+// top 2^32 mod sum values gives every residue the same number of preimages.
+fn draw(step: u32, lane: u32, weights: &[u32]) -> usize {
     let n = weights
         .iter()
         .map(|&w| u64::from(w))
@@ -867,7 +867,7 @@ fn visits(step: u32, weights: &[u32]) -> usize {
     let end = span.strict_sub(span % n);
     let mut retry = 0u32;
     loop {
-        let mut words = [u64::from(step), u64::from(retry), 0, 0];
+        let mut words = [u64::from(step), u64::from(retry), u64::from(lane), 0];
         philox(&mut words, u64::from(SEED), 1);
         if words[0] < end {
             let residue = words[0] % n;
@@ -1008,7 +1008,7 @@ impl Dispatch {
         batch: Batch,
     ) -> io::Result<(Model<Projection>, usize, f64)> {
         let attempt = state.step.strict_add(1);
-        let depth = visits(attempt, &PILOT_DEPTHS);
+        let depth = draw(attempt, 0, &PILOT_DEPTHS);
         let (gradient, mean, _) = self
             .read_accumulation(state, &model, vec![batch], attempt, depth)?
             .ok_or(ErrorKind::InvalidData)?;
@@ -1225,18 +1225,23 @@ mod tests {
         // words 3438479210, 2671459428, 4234583397 and 3964271087 for steps
         // 1 to 4: residues 0 0 1 1 mod 2, 2 0 0 2 mod 3, 2 0 1 3 mod 4 and
         // 10 28 97 87 mod 100. Pilot and the version 2 XL mix keep 1/3 fast.
-        for (weights, depths) in [
-            (&PILOT_DEPTHS[..], [3, 1, 1, 3]),
-            (&[1, 0, 0, 2], [4, 1, 1, 4]),
-            (&[1], [1, 1, 1, 1]),
-            (&[1, 1], [1, 1, 2, 2]),
-            (&[0, 1], [2, 2, 2, 2]),
-            (&[1, 1, 1, 1], [3, 1, 2, 4]),
-            (&[50, 20, 15, 15], [1, 1, 4, 4]),
+        // Lane 0 is the depth. Lanes 1, 2 and 10 (counter [step,0,lane,0])
+        // give residues 1 0 3 1 and 2 3 0 0 mod 4, and 9 2 3 5 mod 10.
+        for (lane, weights, depths) in [
+            (0, &PILOT_DEPTHS[..], [3, 1, 1, 3]),
+            (0, &[1, 0, 0, 2], [4, 1, 1, 4]),
+            (0, &[1], [1, 1, 1, 1]),
+            (0, &[1, 1], [1, 1, 2, 2]),
+            (0, &[0, 1], [2, 2, 2, 2]),
+            (0, &[1, 1, 1, 1], [3, 1, 2, 4]),
+            (0, &[50, 20, 15, 15], [1, 1, 4, 4]),
+            (1, &[1, 1, 1, 1], [2, 1, 4, 2]),
+            (2, &[1, 1, 1, 1], [3, 4, 1, 1]),
+            (10, &[9, 1], [2, 1, 1, 1]),
+            (1, &[0, 1, 0], [2, 2, 2, 2]),
         ] {
-            for (step, depth) in (1..).zip(depths) {
-                assert_eq!(visits(step, weights), depth, "{weights:?} {step}");
-            }
+            let drawn = [1, 2, 3, 4].map(|step| draw(step, lane, weights));
+            assert_eq!(drawn, depths, "{lane} {weights:?}");
         }
     }
 
