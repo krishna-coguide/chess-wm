@@ -726,7 +726,10 @@ took 119.5 s at main depth on the same card (2026-12-14), about 47 ms per
 game. The [run](../../README.md#xl-run) scores the same 1,472 games at
 four visits and at one; by the forward MACs above (about 0.9 + d visits
 per game at depth d) that costs as much as 2,048 games at four visits:
-about 96 s, under 3% of an hour for any cell count.
+about 96 s, under 3% of an hour for any cell count. Checking the first
+eight games of each cell for illegal choices at both depths adds an
+estimated 0.7 s per cell: eight games at the rate above plus reading back
+about 50 MB of raw scores per depth.
 
 ## Mixed execution
 

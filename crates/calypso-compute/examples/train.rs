@@ -22,8 +22,17 @@ fn run(args: &[OsString]) -> io::Result<()> {
         .filter(|_| uci)
         .and_then(|arg| arg.to_str()?.parse::<usize>().ok());
     let args = &args[..args.len().strict_sub(usize::from(depth.is_some()))];
+    let count = |n: &OsString| n.to_str()?.parse::<usize>().ok().filter(|&n| n > 0);
+    // `xl legal <state> <games.uci> <depth> <games>`
+    let legal = match args {
+        [cmd, action, _, _, depth, games] if cmd == "xl" && action == "legal" => {
+            Some((count(depth).ok_or(bad)?, count(games).ok_or(bad)?))
+        }
+        _ => None,
+    };
     let seeded = OsString::new();
     let (sample, reserved, prior, xl) = match args {
+        [_, _, state, games, ..] if legal.is_some() => (state, Some(games), None, None),
         [_, state @ ..] if uci && state.len() <= 1 => {
             (state.first().unwrap_or(&seeded), None, None, None)
         }
@@ -129,6 +138,16 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     memory,
                 )?;
                 return Ok(String::new());
+            }
+            if let Some((depth, games)) = legal {
+                return calypso_compute::read_legal(
+                    &client,
+                    sample,
+                    reserved.expect("game file"),
+                    depth,
+                    games,
+                    memory,
+                );
             }
             if let Some((rate, roots, moves, stop, depths, pools)) = xl {
                 return calypso_compute::read_write_run(

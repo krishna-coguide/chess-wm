@@ -22,7 +22,7 @@ pub use run::{RunLimit, read_write_run};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;
-pub use uci::read_write_uci;
+pub use uci::{read_legal, read_write_uci};
 
 const SEED: u32 = 0;
 // Pilot visits once on a third of updates, else three times.

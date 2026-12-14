@@ -37,17 +37,17 @@ let
     name = "match";
     runtimeInputs = [ fastchess ];
     text = ''
-      if (( $# < 4 || $# > 6 )) || [[ ! $2 =~ ^[1-4]$ ]]; then
-        echo 'usage: match STATE VISITS ELO PAIRS [BOOK [CONCURRENCY]]' >&2
+      if (( $# < 4 || $# > 7 )) || [[ ! $2 =~ ^[1-4]$ ]]; then
+        echo 'usage: match STATE VISITS ELO PAIRS [BOOK [CONCURRENCY [TC]]]' >&2
         exit 64
       fi
-      state=$1 depth=$2 elo=$3 pairs=$4 book=''${5:-} concurrency=''${6:-6}
+      state=$1 depth=$2 elo=$3 pairs=$4 book=''${5:-} concurrency=''${6:-6} tc=''${7:-120+1}
       openings=()
       if [[ -n $book ]]; then
         openings=(-openings "file=$book" format=pgn)
       fi
       fastchess -engine name="calypso-xl-v$depth" cmd="''${0%/*}/train" args="uci $state $depth" tc=86400+60 \
-        -engine name="stockfish-$elo" cmd=${lib.getExe stockfish} tc=120+1 option.Threads=1 \
+        -engine name="stockfish-$elo" cmd=${lib.getExe stockfish} tc="$tc" option.Threads=1 \
         option.Hash=16 option.UCI_LimitStrength=true option.UCI_Elo="$elo" \
         "''${openings[@]}" -rounds "$pairs" -concurrency "$concurrency" \
         -pgnout file=match.pgn -log file=match.log level=info engine=true \

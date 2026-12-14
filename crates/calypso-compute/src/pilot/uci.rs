@@ -5,6 +5,8 @@ use game_records::Decision;
 // "position startpos moves " and five UCI bytes plus a space per ply, up to
 // the forward's root limit. Longer lines are invalid input.
 const LINE: usize = BATCH_ROOTS.strict_mul(6).strict_add(24);
+// Real moves per offline forward of whole games, the size of a run's pass.
+const ROOTS: usize = 1_024;
 
 // One root per board so far, the current one last, as read_game builds
 // them. The current board has no played move: forward reads targets only
@@ -28,7 +30,123 @@ fn replay(moves: &[&str]) -> Option<(Game, Record)> {
     return Some((game, record));
 }
 
+// One decision's raw softmax probability on illegal cells, and whether an
+// illegal cell scores highest (a tie goes to the legal move). Sums run in
+// FP64 over all finite raw scores, for reporting only.
+fn illegal(scores: &[f32], legal: &[usize]) -> (f64, bool) {
+    let top = scores.iter().copied().fold(f32::MIN, f32::max);
+    let best = legal
+        .iter()
+        .map(|&cell| scores[cell])
+        .fold(f32::MIN, f32::max);
+    let weight = |score: &f32| (f64::from(*score) - f64::from(top)).exp();
+    let total = scores.iter().map(weight).sum::<f64>();
+    let allowed = legal.iter().map(|&cell| weight(&scores[cell])).sum::<f64>();
+    return (1.0 - allowed / total, best < top);
+}
+
+// One game line as read_game reads it, with the target cells of the legal
+// moves before each ply, numbered as `play` returns them.
+fn read_legal_game(input: &mut impl BufRead) -> io::Result<Option<(Record, Vec<Vec<usize>>)>> {
+    let limit = u64::try_from(LINE.strict_add(1)).expect("line limit fits in u64");
+    let mut line = Vec::new();
+    if io::Read::take(&mut *input, limit).read_until(b'\n', &mut line)? == 0 {
+        return Ok(None);
+    }
+    // LINE bounds the read; read_game checks the length, start and moves.
+    let record = read_game(&mut line.as_slice())?.ok_or(ErrorKind::InvalidData)?;
+    let text = str::from_utf8(&line).expect("read_game checked UTF-8");
+    let text = text.strip_suffix('\n').expect("read_game checked LF");
+    let (mut game, moves) = match text.split_once('\t') {
+        Some((fen, moves)) => (game::from_fen(fen).expect("read_game checked FEN"), moves),
+        None => (game::initial(), text),
+    };
+    let legal = moves
+        .split(' ')
+        .map(|text| {
+            let options = game::legal_moves(&game);
+            let cells = options.iter().map(|&mv| game::play(&mut game.clone(), mv));
+            let cells = cells.collect::<Option<Vec<_>>>().expect("legal moves play");
+            let mv = game::parse_uci(&game, text).expect("read_game checked moves");
+            game::play(&mut game, mv).expect("read_game checked moves");
+            cells
+        })
+        .collect();
+    return Ok(Some((record, legal)));
+}
+
+// XL with the masters of a version 2 to 4 state and its deepest weighted
+// depth, else seed-zero weights and depth 1.
+fn read_xl(
+    client: &Client,
+    state: Option<&Path>,
+) -> io::Result<(Dispatch, Model<Projection>, usize)> {
+    let mut d = Dispatch::new(client, Size::Xl)?;
+    let layout = layout(d.size);
+    let (master, saved) = if let Some(path) = state {
+        let (values, k) = checkpoint::read_masters(path)?;
+        (d.upload(values)?, k)
+    } else {
+        let offsets = d.upload(layout.offsets.clone())?;
+        (d.read_initial(&layout, &offsets, SEED)?, 1)
+    };
+    let model = d.read_model(&layout, &master)?;
+    d.read_totals()?;
+    return Ok((d, model, saved));
+}
+
 impl Dispatch {
+    // The first `games` games of `input` in forwards of whole games up to
+    // `roots` real moves: decisions, their summed illegal probability and how
+    // many have an illegal top score.
+    pub(super) fn read_illegal(
+        &mut self,
+        model: &Model<Projection>,
+        input: &mut impl BufRead,
+        games: usize,
+        roots: usize,
+        depth: usize,
+    ) -> io::Result<(u32, f64, u32)> {
+        let mut sums = (0u32, 0.0f64, 0u32);
+        let mut legal: Vec<Vec<usize>> = Vec::new();
+        let (mut records, mut moves) = (Vec::new(), 0usize);
+        for game in 0..=games {
+            let next = if game < games {
+                read_legal_game(input)?
+            } else {
+                None
+            };
+            let n = next
+                .as_ref()
+                .map_or(0, |(record, _)| record.decisions.len());
+            if !records.is_empty() && (next.is_none() || moves.strict_add(n) > roots) {
+                let batch = pack(std::mem::take(&mut records), moves)?.expect("games were read");
+                let Forward { logits, .. } = self.forward(model, batch, depth)?;
+                let scores = self.read_phase(&[logits])?.ok_or(ErrorKind::InvalidData)?;
+                let (rows, _) = scores.as_chunks::<MOVE_COUNT>();
+                for (row, cells) in rows.iter().zip(legal.drain(..)) {
+                    let (mass, top) = illegal(row, &cells);
+                    sums = (
+                        sums.0.strict_add(1),
+                        sums.1 + mass,
+                        sums.2.strict_add(u32::from(top)),
+                    );
+                }
+                moves = 0;
+            }
+            let Some((record, cells)) = next else {
+                break;
+            };
+            moves = moves.strict_add(n);
+            records.push(record);
+            legal.extend(cells);
+        }
+        if sums.0 == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        return Ok(sums);
+    }
+
     // The unchanged training forward at the given depth over the whole game.
     // Read and check only the current board's raw scores.
     fn read_scores(
@@ -64,17 +182,7 @@ pub fn read_write_uci(
     output: &mut impl Write,
     memory: impl Fn(bool) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut d = Dispatch::new(client, Size::Xl)?;
-    let layout = layout(d.size);
-    let (master, saved) = if let Some(path) = state {
-        let (values, k) = checkpoint::read_masters(path)?;
-        (d.upload(values)?, k)
-    } else {
-        let offsets = d.upload(layout.offsets.clone())?;
-        (d.read_initial(&layout, &offsets, SEED)?, 1)
-    };
-    let model = d.read_model(&layout, &master)?;
-    d.read_totals()?;
+    let (mut d, model, saved) = read_xl(client, state)?;
     memory(true)?;
     let depth = depth.unwrap_or(saved);
     if !(1..=d.size.shape().4).contains(&depth) {
@@ -115,5 +223,58 @@ pub fn read_write_uci(
             _ => {}
         }
         output.flush()?;
+    }
+}
+
+/// Illegal-move check of a version 2 to 4 XL state at `depth` visits (1 to
+/// 4) over the first `games` games of a UCI game file, as at each held-out
+/// save (docs/calypso/learning.md, Which rook moved?). Returns decisions,
+/// the mean raw softmax probability on illegal moves and the share of
+/// decisions whose top raw score is illegal. The caller owns and drains the
+/// client.
+pub fn read_legal(
+    client: &Client,
+    state: &Path,
+    path: &Path,
+    depth: usize,
+    games: usize,
+    memory: impl Fn(bool) -> io::Result<()>,
+) -> io::Result<String> {
+    let (mut d, model, _) = read_xl(client, Some(state))?;
+    memory(true)?;
+    if !(1..=d.size.shape().4).contains(&depth) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut input = BufReader::new(File::open(path)?);
+    let (decisions, mass, top) = d.read_illegal(&model, &mut input, games, ROOTS, depth)?;
+    let n = f64::from(decisions);
+    return Ok(format!(
+        "decisions={decisions} illegal_mass={} illegal_top={}",
+        mass / n,
+        f64::from(top) / n
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn illegal_choices() {
+        let e = std::f64::consts::E;
+        for (scores, legal, mass, top) in [
+            (&[0.0, 0.0, 0.0, 0.0][..], &[1][..], 0.75, false),
+            (&[0.0, 0.0, 0.0, 0.0], &[0, 1, 2, 3], 0.0, false),
+            (&[0.0, 0.0, 0.0, 1.0], &[3], 3.0 / (3.0 + e), false),
+            (&[0.0, 0.0, 0.0, 1.0], &[0, 2], (1.0 + e) / (3.0 + e), true),
+            (&[-200.0, 0.0, 0.0], &[1], 0.5, false),
+        ] {
+            // A few FP64 roundings; e^-200 is far below one ulp of 0.5.
+            let (got, illegal_top) = illegal(scores, legal);
+            assert!(
+                (got - mass).abs() <= 1e-15 && illegal_top == top,
+                "{scores:?} {legal:?}: {got} {illegal_top}"
+            );
+        }
     }
 }

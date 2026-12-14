@@ -524,7 +524,13 @@ fn uci() {
             let Forward { logits, .. } = d.forward(&model, batch, depth).unwrap();
             d.read_totals().unwrap();
             let rows = d.read_values(&logits).unwrap();
+            let (decisions, mass, top) = d
+                .read_illegal(&model, &mut line.as_bytes(), 1, BATCH_ROOTS, depth)
+                .unwrap();
             drop((model, master, offsets));
+            let mean = mass / f64::from(decisions);
+            assert!((0.0..=1.0).contains(&mean), "depth {depth}: {mean}");
+            let mut tops = 0;
             // Row t of the training game sees only its first t moves: the start,
             // then Black, White and Black to move, the last row included.
             let mut game = game::initial();
@@ -537,10 +543,18 @@ fn uci() {
                 writeln!(input, "position startpos moves{played}\ngo wtime 1 btime 1").unwrap();
                 let mv = game::choose(&game, row).unwrap();
                 writeln!(expected, "bestmove {mv}").unwrap();
+                let options = game::legal_moves(&game);
+                let legal = options.iter().map(|&mv| {
+                    let cell = game::play(&mut game.clone(), mv).unwrap();
+                    row[cell]
+                });
+                let peak = row.iter().copied().fold(f32::MIN, f32::max);
+                tops += u32::from(legal.fold(f32::MIN, f32::max) < peak);
                 let next = game::parse_uci(&game, text).unwrap();
                 game::play(&mut game, next).unwrap();
                 write!(played, " {text}").unwrap();
             }
+            assert_eq!((decisions, top), (4, tops), "depth {depth}");
             input.push_str("quit\n");
             let mut output = Vec::new();
             read_write_uci(
