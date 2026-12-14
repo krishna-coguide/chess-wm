@@ -1,7 +1,8 @@
-use crate::expansion::{count, invalid};
-use crate::rows::report;
+use crate::expansion::{count, invalid, rounded, widen};
+use crate::rows::{TAIL, add, gelu, gelu_backward, report};
 use cubecl::prelude::barrier::{Barrier, copy_async, copy_async_checked};
 use cubecl::prelude::*;
+use std::f32::consts::FRAC_1_SQRT_2;
 
 // Only the real slot count M can tail: rows in X Wᵀ and G W, depth in Gᵀ X.
 // Widths are multiples of 64. Even rounding M up to 16 fits 2^30 elements.
@@ -144,31 +145,6 @@ fn cell(slot: usize, #[comptime] n: usize, #[comptime] k: usize) -> usize {
     return y * n + x;
 }
 
-// A lane's cells k and k+1 for even k are adjacent columns from an even
-// column, so each pair is one aligned eight-byte word. dW tiles are whole;
-// only forward and dX rows can tail.
-#[cube]
-fn store(
-    sums: &[Vector<f32, Const<2>>],
-    out: &mut [f32],
-    offset: usize,
-    slot: usize,
-    #[comptime] n: usize,
-) {
-    let len = out.len();
-    let pairs = out.as_vectorized_mut().with_vector_size_mut::<Const<2>>();
-    #[unroll]
-    for piece in 0..4usize {
-        #[unroll]
-        for half in 0..2usize {
-            let at = offset + cell(slot, n, 4 * piece + 2 * half);
-            if at < len {
-                pairs[at / 2] = sums[2 * piece + half];
-            }
-        }
-    }
-}
-
 // One logical 16x32 plane: four A registers of row group y, eight B
 // registers of column group x, one K16 step of each eight-column piece.
 #[cube]
@@ -287,6 +263,128 @@ pub(crate) fn ff_wide_staged(
     #[comptime] stages: usize,
     #[comptime] splits: usize,
 ) {
+    staged(
+        left,
+        right,
+        bad,
+        ComptimeOption::new_Some(out),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        comptime!((i, o, dx, dw, size, stages, splits, false)),
+    );
+}
+
+// What becomes of the forward or dX values runs in the epilogue with the
+// arithmetic of ff_cast, ff_skip, ff_gelu and ff_gelu_backward. Their
+// failures go to `flags`, laid out as `bad`.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_wide_cast(
+    left: &[u16],
+    right: &[u16],
+    out: &mut [u16],
+    bad: &mut [u32],
+    flags: &mut [u32],
+    #[comptime] i: usize,
+    #[comptime] o: usize,
+    #[comptime] dx: bool,
+) {
+    staged(
+        left,
+        right,
+        bad,
+        ComptimeOption::new_None(),
+        ComptimeOption::new_Some((out, flags)),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        comptime!((i, o, dx, false, 128, 3, 1, false)),
+    );
+}
+
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_wide_skip(
+    left: &[u16],
+    right: &[u16],
+    x: &[u16],
+    out: &mut [u16],
+    bad: &mut [u32],
+    flags: &mut [u32],
+    #[comptime] i: usize,
+    #[comptime] o: usize,
+) {
+    staged(
+        left,
+        right,
+        bad,
+        ComptimeOption::new_None(),
+        ComptimeOption::new_Some((out, flags)),
+        ComptimeOption::new_Some(x),
+        ComptimeOption::new_None(),
+        comptime!((i, o, false, false, 128, 3, 1, false)),
+    );
+}
+
+// Z stays in FP32 next to its BF16 activation.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_wide_gelu(
+    left: &[u16],
+    right: &[u16],
+    z: &mut [f32],
+    activation: &mut [u16],
+    bad: &mut [u32],
+    flags: &mut [u32],
+    #[comptime] i: usize,
+    #[comptime] o: usize,
+) {
+    staged(
+        left,
+        right,
+        bad,
+        ComptimeOption::new_Some(z),
+        ComptimeOption::new_Some((activation, flags)),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        comptime!((i, o, false, false, 128, 3, 1, true)),
+    );
+}
+
+// The product is dA: rebuild the activation from the saved Z and store dZ.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_wide_reverse(
+    left: &[u16],
+    right: &[u16],
+    z: &[f32],
+    activation: &mut [u16],
+    dz: &mut [u16],
+    bad: &mut [u32],
+    flags: &mut [u32],
+    #[comptime] i: usize,
+    #[comptime] o: usize,
+) {
+    staged(
+        left,
+        right,
+        bad,
+        ComptimeOption::new_None(),
+        ComptimeOption::new_Some((dz, flags)),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_Some((z, activation)),
+        comptime!((i, o, true, false, 128, 3, 1, false)),
+    );
+}
+
+#[cube]
+fn staged(
+    left: &[u16],
+    right: &[u16],
+    bad: &mut [u32],
+    mut fp32: ComptimeOption<&mut [f32]>,
+    mut bf16: ComptimeOption<(&mut [u16], &mut [u32])>,
+    skip: ComptimeOption<&[u16]>,
+    mut saved: ComptimeOption<(&[f32], &mut [u16])>,
+    #[comptime] shape: (usize, usize, bool, bool, usize, usize, usize, bool),
+) {
+    let (i, o, dx, dw, size, stages, splits, activate) = comptime!(shape);
     let define!(Bf) = comptime!(ElemType::Float(cubecl::ir::FloatKind::BF16));
     let def = cmma::MmaDefinition::<Bf, Bf, f32>::new(16usize, 8usize, 16usize);
     let reverse = comptime!(dx || dw);
@@ -412,14 +510,88 @@ pub(crate) fn ff_wide_staged(
     }
     let first = (top + row) / 16 * (n / 32) + (left_col + col) / 32;
     let planes = rows.div_ceil(16usize) * (n / 32);
+    let offset = slice * rows * n;
+    let limit = offset + rows * n;
     #[unroll]
     for p in 0..comptime!(down * across) {
         let slot = subplane(first, p, across, n);
-        let dots = sums.as_slice();
-        store(&dots[8 * p..8 * p + 8], out, slice * rows * n, slot, n);
+        let mut rejected = false;
+        #[unroll]
+        for piece in 0..4usize {
+            #[unroll]
+            for half in 0..2usize {
+                // Each pair is one aligned word: adjacent columns from an
+                // even column. dW tiles are whole; only F and dX rows tail.
+                let at = offset + cell(slot, n, 4 * piece + 2 * half);
+                if at < limit {
+                    let values = sums[8 * p + 2 * piece + half];
+                    #[comptime]
+                    match &mut fp32 {
+                        ComptimeOption::Some(out) => {
+                            let pairs = out.as_vectorized_mut().with_vector_size_mut::<Const<2>>();
+                            pairs[at / 2] = values;
+                        }
+                        ComptimeOption::None => {}
+                    }
+                    #[comptime]
+                    match &mut bf16 {
+                        ComptimeOption::Some((out, _)) => {
+                            let mut bits = Vector::<u16, Const<2>>::empty();
+                            #[unroll]
+                            for e in 0..2usize {
+                                let v = values.extract(e);
+                                let mut stored = v;
+                                let mut refused = false;
+                                #[comptime]
+                                match skip {
+                                    ComptimeOption::Some(x) => {
+                                        stored = add(widen(x[at + e]), v);
+                                    }
+                                    ComptimeOption::None => {}
+                                }
+                                if comptime!(activate) {
+                                    let t = v.clamp(-TAIL, TAIL);
+                                    stored = gelu(v, Erf::erf(t * FRAC_1_SQRT_2));
+                                    refused = invalid(v);
+                                }
+                                #[comptime]
+                                match &mut saved {
+                                    ComptimeOption::Some((z, activation)) => {
+                                        let x = z[at + e];
+                                        let t = x.clamp(-TAIL, TAIL);
+                                        let erf = Erf::erf(t * FRAC_1_SQRT_2);
+                                        let b = ((-0.5f32 * t) * t).exp();
+                                        let (forward, failed) = rounded(gelu(x, erf), invalid(x));
+                                        activation[at + e] = select(failed, 0u16, forward);
+                                        rejected = rejected || failed;
+                                        stored = gelu_backward(x, v, erf, b);
+                                        refused = invalid(x) || invalid(v);
+                                    }
+                                    ComptimeOption::None => {}
+                                }
+                                let (value, failed) = rounded(stored, refused);
+                                bits.insert(e, select(failed, 0u16, value));
+                                rejected = rejected || failed;
+                            }
+                            let pairs = out.as_vectorized_mut().with_vector_size_mut::<Const<2>>();
+                            pairs[at / 2] = bits;
+                        }
+                        ComptimeOption::None => {}
+                    }
+                }
+            }
+        }
         let total = fold(select(final_check(&sums, comptime!(8 * p)), 1u32, 0u32));
+        let failures = fold(select(rejected, 1u32, 0u32));
         if lane == 0 && slot < planes {
             bad[slice * planes + slot] = total;
+            #[comptime]
+            match &mut bf16 {
+                ComptimeOption::Some((_, flags)) => {
+                    flags[slot] = failures;
+                }
+                ComptimeOption::None => {}
+            }
         }
     }
 }

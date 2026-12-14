@@ -329,7 +329,7 @@ pub(crate) fn ff_settle(
 
 // BF16 bits as `write_bf16` checks them.
 #[cube]
-fn rounded(value: f32, rejected: bool) -> (u16, bool) {
+pub(crate) fn rounded(value: f32, rejected: bool) -> (u16, bool) {
     let bits = narrow(value);
     (bits, rejected || invalid(value) || invalid(widen(bits)))
 }

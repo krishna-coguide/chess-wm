@@ -4,7 +4,9 @@ use crate::rows::{
 };
 use crate::test_support::{self, Trial, arg, grid};
 use crate::wide::test_support::ff_wide;
-use crate::wide::{ff_wide_staged, ff_wide_sum};
+use crate::wide::{
+    ff_wide_cast, ff_wide_gelu, ff_wide_reverse, ff_wide_skip, ff_wide_staged, ff_wide_sum,
+};
 use cubecl::e2m1;
 use cubecl::features::ScaledMmaConfig;
 use cubecl::std::tensor::TensorHandle;
@@ -734,6 +736,216 @@ fn split_wide_on_sm120() {
                 assert_eq!(sums[c].to_bits(), sum.to_bits(), "sum cell {c}");
             }
             println!("split dW i={i} o={o} m={m} splits={splits} poison={poison}: ok");
+        }
+    });
+}
+
+// The fused epilogues store what ff_cast, ff_skip, ff_gelu and
+// ff_gelu_backward make of the staged FP32 product, bit for bit, with
+// matching vetoes. M=200 tails the row tile; one poisoned row overflows.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn wide_epilogues_on_sm120() {
+    test_support::on_cuda(|client| {
+        let (i, o, m) = (256usize, 512usize, 200usize);
+        let mut seed = 11u32;
+        let mut draw = |n: usize| -> Vec<u16> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let sign = u16::try_from(seed >> 31).unwrap() << 15;
+                    sign | 0x3e00u16.strict_add(u16::try_from(seed >> 22 & 0x1ff).unwrap())
+                })
+                .collect()
+        };
+        let units = CubeDim::new_1d(128);
+        for poison in [false, true] {
+            let mut x = draw(m * i);
+            let mut g = draw(m * o);
+            if poison {
+                for k in 0..i {
+                    x[37 * i + k] = 0x7f70;
+                }
+                for k in 0..o {
+                    g[41 * o + k] = 0x7f70;
+                }
+            }
+            let w = draw(o * i);
+            let skip = draw(m * o);
+            let mut trial = Trial::new(client.clone());
+            let [xh, gh, wh, sh] = [x, g, w, skip].map(|v| trial.upload(v));
+            let f32s = |trial: &mut Trial, n: usize| trial.upload(vec![f32::NAN; n]);
+            let u16s = |trial: &mut Trial, n: usize| trial.upload(vec![0x7fc0u16; n]);
+            let flags = |trial: &mut Trial, n: usize| trial.upload(vec![u32::MAX; n]);
+            let (y, da) = (f32s(&mut trial, m * o), f32s(&mut trial, m * i));
+            let planes_y = m.div_ceil(16) * (o / 32);
+            let planes_x = m.div_ceil(16) * (i / 32);
+            let [by, bx] = [planes_y, planes_x].map(|n| flags(&mut trial, n));
+            trial.wait();
+            let staged = |left: &TensorHandle, out: &TensorHandle, bad: &TensorHandle, dx: bool| {
+                let cols = if dx { i } else { o };
+                ff_wide_staged::launch(
+                    &client,
+                    grid(m.div_ceil(128) * (cols / 128)),
+                    units,
+                    arg(left),
+                    arg(&wh),
+                    arg(out),
+                    arg(bad),
+                    i,
+                    o,
+                    dx,
+                    false,
+                    128usize,
+                    3usize,
+                    1usize,
+                );
+            };
+            staged(&xh, &y, &by, false);
+            staged(&gh, &da, &bx, true);
+            // References from the separate kernels on the FP32 products.
+            let ny = m * o;
+            let nx = m * i;
+            let [cast, skipped, act] = [(); 3].map(|()| u16s(&mut trial, ny));
+            let [act_r, dz] = [(); 2].map(|()| u16s(&mut trial, nx));
+            let [b_cast, b_skip, b_act] = [(); 3].map(|()| flags(&mut trial, ny / 128));
+            let b_rev = flags(&mut trial, nx / 128);
+            trial.wait();
+            ff_cast::launch(
+                &client,
+                grid(ny / 128),
+                units,
+                arg(&y),
+                arg(&cast),
+                arg(&b_cast),
+            );
+            ff_skip::launch(
+                &client,
+                grid(ny / 128),
+                units,
+                arg(&sh),
+                arg(&y),
+                arg(&skipped),
+                arg(&b_skip),
+            );
+            ff_gelu::launch(
+                &client,
+                grid(ny / 128),
+                units,
+                arg(&y),
+                arg(&act),
+                arg(&b_act),
+            );
+            // Z for the reverse is the forward product of the same rows.
+            let z = trial.upload(trial.read::<f32>(&y)[..nx].to_vec());
+            trial.wait();
+            ff_gelu_backward::launch(
+                &client,
+                grid(nx / 128),
+                units,
+                arg(&z),
+                arg(&da),
+                arg(&act_r),
+                arg(&dz),
+                arg(&b_rev),
+            );
+            // The fused forms.
+            let [f_cast, f_skip, f_act] = [(); 3].map(|()| u16s(&mut trial, ny));
+            let [f_act_r, f_dz] = [(); 2].map(|()| u16s(&mut trial, nx));
+            let f_z = f32s(&mut trial, ny);
+            let st: [_; 8] =
+                std::array::from_fn(|k| flags(&mut trial, if k < 6 { planes_y } else { planes_x }));
+            trial.wait();
+            let tiles_y = grid(m.div_ceil(128) * (o / 128));
+            let tiles_x = grid(m.div_ceil(128) * (i / 128));
+            ff_wide_cast::launch(
+                &client,
+                tiles_y.clone(),
+                units,
+                arg(&xh),
+                arg(&wh),
+                arg(&f_cast),
+                arg(&st[0]),
+                arg(&st[1]),
+                i,
+                o,
+                false,
+            );
+            ff_wide_skip::launch(
+                &client,
+                tiles_y.clone(),
+                units,
+                arg(&xh),
+                arg(&wh),
+                arg(&sh),
+                arg(&f_skip),
+                arg(&st[2]),
+                arg(&st[3]),
+                i,
+                o,
+            );
+            ff_wide_gelu::launch(
+                &client,
+                tiles_y,
+                units,
+                arg(&xh),
+                arg(&wh),
+                arg(&f_z),
+                arg(&f_act),
+                arg(&st[4]),
+                arg(&st[5]),
+                i,
+                o,
+            );
+            ff_wide_reverse::launch(
+                &client,
+                tiles_x,
+                units,
+                arg(&gh),
+                arg(&wh),
+                arg(&z),
+                arg(&f_act_r),
+                arg(&f_dz),
+                arg(&st[6]),
+                arg(&st[7]),
+                i,
+                o,
+            );
+            let same16 = |a: &TensorHandle, b: &TensorHandle, what: &str| {
+                assert_eq!(
+                    trial.read::<u16>(a),
+                    trial.read::<u16>(b),
+                    "{what} poison={poison}"
+                );
+            };
+            same16(&f_cast, &cast, "cast");
+            same16(&f_skip, &skipped, "skip");
+            same16(&f_act, &act, "gelu");
+            same16(&f_act_r, &act_r, "rebuilt activation");
+            same16(&f_dz, &dz, "dz");
+            let zf: Vec<u32> = trial
+                .read::<f32>(&f_z)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let zy: Vec<u32> = trial.read::<f32>(&y).iter().map(|v| v.to_bits()).collect();
+            assert_eq!(zf, zy, "z poison={poison}");
+            let any = |h: &TensorHandle| trial.read::<u32>(h).iter().any(|&v| v != 0);
+            let product_y = any(&by);
+            let product_x = any(&bx);
+            assert_eq!(product_y, poison);
+            assert_eq!(product_x, poison);
+            for (k, reference) in [(0, &b_cast), (2, &b_skip), (4, &b_act)] {
+                assert!(
+                    !any(&st[k + 1]) || any(reference),
+                    "flags {k} poison={poison}"
+                );
+                assert_eq!(any(&st[k]), product_y, "bad {k} poison={poison}");
+                assert_eq!(any(&st[k + 1]), any(reference), "flags {k} poison={poison}");
+            }
+            assert_eq!(any(&st[6]), product_x);
+            assert_eq!(any(&st[7]), any(&b_rev), "reverse flags poison={poison}");
+            println!("wide epilogues poison={poison}: ok");
         }
     });
 }
