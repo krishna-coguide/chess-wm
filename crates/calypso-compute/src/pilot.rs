@@ -120,8 +120,8 @@ fn pack(games: Vec<Record>, roots: usize) -> io::Result<Option<Batch>> {
     return Ok(Some(batch));
 }
 
+// Ordinary blocks have no map.
 enum Map {
-    Ordinary,
     Prepare,
     Route(TensorHandle, usize),
     Apply(TensorHandle, usize),
@@ -250,7 +250,6 @@ impl Dispatch {
         let bad = arg(&bad);
         let (width, _, _, pairs, _) = self.size.shape();
         let next = match map {
-            Map::Ordinary => return Err(ErrorKind::InvalidInput.into()),
             Map::Prepare => {
                 let t = self.empty::<f32>(n)?;
                 let e = self.empty::<u16>(n)?;
@@ -341,8 +340,8 @@ impl Dispatch {
                 let (norm, inv) = d.norm(x, &weights.read.gain, rows)?;
                 let (q, k, v) = d.project_read(&norm, &weights.read, rows)?;
                 let (joined, a, next) = match map {
-                    Map::Ordinary => (d.board_read(&model.shift, &q, &k, &v)?, None, None),
-                    map => {
+                    None => (d.board_read(&model.shift, &q, &k, &v)?, None, None),
+                    Some(map) => {
                         let a = d.dot(&heads, &q, &k, KEYS)?;
                         let next = d.normalize(&bank_heads, &model.shift, &a, map)?;
                         let joined = d.empty::<f32>(n)?;
@@ -370,7 +369,7 @@ impl Dispatch {
                 };
                 Ok((out, next, Board { read, ff, a }))
             };
-        let (spatial, _, first) = block(self, &model.spatial, &board, Map::Ordinary)?;
+        let (spatial, _, first) = block(self, &model.spatial, &board, None)?;
         let (combined, history) =
             self.read_history(model, &spatial, &time, &absolute, &batch.bounds)?;
         let [before @ .., last] = model.prepare.as_slice() else {
@@ -379,11 +378,11 @@ impl Dispatch {
         let mut x = combined;
         let mut prepare = Vec::new();
         for w in before {
-            let (out, _, board) = block(self, w, &x, Map::Ordinary)?;
+            let (out, _, board) = block(self, w, &x, None)?;
             x = out;
             prepare.push(board);
         }
-        let (prepared, map, board) = block(self, last, &x, Map::Prepare)?;
+        let (prepared, map, board) = block(self, last, &x, Some(Map::Prepare))?;
         prepare.push(board);
         let initial = map.expect("preparation creates a map");
         let ones = self.upload(vec![1.0f32; width])?;
@@ -407,10 +406,11 @@ impl Dispatch {
             let mut pairs = Vec::new();
             let (middle, _) = model.middle.as_chunks::<2>();
             for (bank, [route, apply]) in (0..).zip(middle) {
-                let (routed, next, route) = block(self, route, &used, Map::Route(e, bank))?;
+                let (routed, next, route) = block(self, route, &used, Some(Map::Route(e, bank)))?;
                 let update = next.expect("route updates the map");
                 e = update.e;
-                let (out, _, use_block) = block(self, apply, &routed, Map::Apply(e.clone(), bank))?;
+                let (out, _, use_block) =
+                    block(self, apply, &routed, Some(Map::Apply(e.clone(), bank)))?;
                 used = out;
                 pairs.push(Pair {
                     route,
@@ -432,7 +432,7 @@ impl Dispatch {
         }
         let mut finish = Vec::new();
         for w in &model.finish {
-            let (out, _, board) = block(self, w, &x, Map::Ordinary)?;
+            let (out, _, board) = block(self, w, &x, None)?;
             x = out;
             finish.push(board);
         }
