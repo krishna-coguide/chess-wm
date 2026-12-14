@@ -286,6 +286,14 @@ An agent keeps the dev shell it started in, so a bare `cargo` in another
 worktree uses the wrong toolchain after a `flake.lock` change. Run a lane's
 checks through its own flake: `nix develop -c just` from the lane root.
 
+Build the [Calypso](docs/calypso/README.md) GPU system locally with
+`nix build --no-link --print-out-paths .#nixosConfigurations.calypso-gpu.config.system.build.toplevel`.
+Use `nix copy` to transfer the printed path and its closure to an instance running
+the official x86_64 NixOS 26.05 AMI (legacy BIOS). On the instance, as root,
+set `system` to the printed store path and run
+`nix-env -p /nix/var/nix/profiles/system --set "$system"`, then
+`"$system/bin/switch-to-configuration" switch`. Reboot to load the new kernel.
+
 On x86_64-linux with pinned submodules and a local Nix sandbox, prepare
 [Calypso](docs/calypso/performance.md#what-cubecl-supplies) without a GPU, driver or toolkit:
 `nix build --no-write-lock-file --no-link --print-out-paths -L --cores 4 .#calypso-sm120`.
