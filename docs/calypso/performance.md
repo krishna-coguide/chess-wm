@@ -391,7 +391,8 @@ cross Q D→H, K,V H→H and O H→D.
   Time Q,K,V and cross K,V each [share one launch](../../crates/calypso-compute/src/grouped.rs) per direction.
 
 **Ordinary attention.** The [read kernels](../../crates/calypso-compute/src/attention.rs)
-cover board, time and cross reads, not map updates or map-biased heads.
+cover map-block boards, time and cross reads, not map updates or map-biased
+heads. Ordinary board blocks use [flash board attention](#flash-board-attention).
 Bind the shared projections above in [player order](player.md#one-decision).
 Use contiguous `[row,head,64]` views so joining heads needs no copy.
 
@@ -403,7 +404,8 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
    Use time layout starting at zero for the full K bank. Never rotate V
    or board projections.
    Round Q,K,V with `ff_cast` only after positioning.
-2. `attn_dot` forms raw QKᵀ. `attn_board` or `attn_history` divides by eight,
+2. `attn_dot` forms raw QKᵀ. A [map kernel](../../crates/calypso-compute/src/maps.rs)
+   or `attn_history` divides by eight,
    adds `[head,15,15]` displacement (key minus query, axes shifted by seven)
    on boards only and normalizes visible scores in place
    to FP32 A. `attn_read` with A,V gives Y. Round joined Y for O, then
@@ -425,6 +427,20 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
    original input and saved inverse RMS.
    Add direct feedback once. Sum shared gradients in FP32 and finish cross
    history feedback before [reversing time once](player.md#where-feedback-goes).
+
+**Flash board attention.** Ordinary board blocks (spatial, all but the last
+prepare block, finish) never store scores. In [square](../../crates/calypso-compute/src/attention/square.rs)
+one cube of 128 units owns one head of ceil(boards/16) strided boards.
+Q, K, V and dY panels land in shared memory padded to 72 BF16 per row.
+
+- `attn_square`: S = QKᵀ/8 + displacement in FP32 MMA sums, row softmax in
+  registers, then P (BF16) times V. Writes BF16 Y directly.
+- `attn_square_backward`: replays S and P, Z = dY Vᵀ, dS = P(Z − rowsum(PZ))
+  in FP32. P and dS pass to the products as BF16. Writes BF16 dQ, dK, dV
+  for the projection gradients and the cube's in-order board sum of FP32 dS
+  as one stripe of parts; `attn_shift` adds stripes, then squares.
+- Status is one count per cube from an FP32 probe (`x·0` is zero only for
+  finite x) over scores, sums, outputs and parts.
 
 **How much scratch?** Take b consecutive decisions at a time without
 shrinking the physical projections. For h heads and R questions per decision,
