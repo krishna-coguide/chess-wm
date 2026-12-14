@@ -53,15 +53,33 @@ test `.json` at that revision and exclude `args.book` containing `FRC` or
 `960` (case insensitive). Keep source, work, reports and records private
 outside Git. No unprotected swap, tracing, raw diagnostics or competing writers.
 
-- The [reader](crates/game-records/src/archive.rs) expects LF-terminated tag
-  lines, a blank line, then movetext through a result token (including `*`)
-  and a blank line or EOF. Missing frames or broken framing abort the run.
+Use `records prepare <pgn|san|lines> <seen-keys> [10]` with LF-terminated input:
+
+- `pgn`: tag lines, a blank line, then movetext through a result token
+  (including `*`) and a blank line or EOF. Missing frames or broken framing
+  abort the run. Append `0 1` to four-field PGN starts.
+- `san`: one game per line from the standard start, numbered SAN (`1.e4 e5`
+  or `1. e4 e5`), optional result including `0.5-0.5`.
+- `lines`: one game per line in the reader's UCI form below, with or without FEN.
+  Both line forms require at least one valid game before checking earlier keys.
+
+The [converter](crates/game-records/src/archive.rs) applies these rules:
+
 - Count and skip whole games for a variant other than Standard or normal,
-  invalid start, failed move replay or length outside 2–599 plies. Append
-  `0 1` to four-field FENs. Omit the standard initial FEN. Ignore comments,
-  check suffixes and results; keep adjudicated and unfinished games that
-  replay. Drop duplicate lines within this file. Order by FNV-1a 64 of the
-  line without LF, breaking ties by line.
+  invalid start, failed move replay or length outside 2–599 plies. Omit the
+  standard initial FEN. Ignore SAN comments, check suffixes and results;
+  keep adjudicated and unfinished games that replay.
+- Optional `10` requires input without FEN. After full replay, skip games
+  shorter than 12 plies; write the rest from the FEN after ten plies,
+  discarding earlier history. This does not change the set.
+- Supply concatenated `keys` files from earlier runs, or `/dev/null` for
+  the first. Limit: 536,870,912 little-endian u64 values (4 GiB). Hash the
+  complete canonical line and the emitted line without LF using FNV-1a 64.
+  Drop a game if either hash was seen earlier. Within the run deduplicate
+  by full hash then emitted hash; order by emitted hash. Write their sorted
+  unique union for kept games to `keys`. If every valid game was seen,
+  preparation succeeds with empty sets and empty `keys`. Hash collisions
+  can cost games (about 0.001 expected false drops over 170 million games).
 - Split by supplied start or, without FEN, the position after ten plies
   (final position if shorter). Hash the first four canonical FEN fields,
   writing `-` for en passant unless a legal capture exists. Take the high
@@ -74,7 +92,7 @@ outside Git. No unprotected swap, tracing, raw diagnostics or competing writers.
 Record the exact code revision privately. Check for Bash, GNU grep, cmp,
 gzip and coreutils supporting the `mv` options below. Allow space for all
 outputs and memory for all retained lines: at most 4,194,304 games before
-deduplication, with a 256 KiB input frame budget.
+deduplication, with a 256 KiB input frame or line budget.
 
 In a private directory on one filesystem with immutable `source.pgn.gz` and no
 `ready`, supply trusted variables: `tool` absolute path to `target/release/examples/records`,
@@ -93,13 +111,13 @@ printf '%s  source.pgn.gz\n' "$digest" | sha256sum --check --strict --status
 stage=$(mktemp -d ./pending.XXXXXXXX)
 (
   cd "$stage"
-  gzip -dc < ../source.pgn.gz | "$tool" prepare pgn > report
+  gzip -dc < ../source.pgn.gz | "$tool" prepare pgn /dev/null > report
   head -n 3 report > expected
   "$tool" check | cmp -s expected -
   cat report
   printf 'a11434f5ccdc5b7ad9ce4266b5cf6aa1dc4e29d0 %s %s\n' "$path" "$digest" > source
-  sha256sum source report train.uci validation.uci test.uci > hashes
-  sha256sum source report train.uci validation.uci test.uci | cmp -s hashes -
+  sha256sum source report keys train.uci validation.uci test.uci > hashes
+  sha256sum source report keys train.uci validation.uci test.uci | cmp -s hashes -
   ok=$(grep -c ' ok$' expected)
   test "$ok" = 3
   rm -- expected
@@ -110,9 +128,9 @@ mv -T --no-copy --update=none-fail "$stage" ready
 `prepare` streams decompressed input into `read_write_games`; `check` calls
 `read_sets` to replay; `cmp` compares counts. Each set reports
 filename, games, decisions and status. Check the arithmetic: frames equal
-skips plus duplicates plus saved games. Empty sets report `shortfall`
-even with successful tool exit. Never relax selection. On any failure (including
-producer, limits, storage, interruption or shortfall), reject the run. Never
+skips plus duplicates plus seen plus saved games. Empty sets report `shortfall`
+even with successful tool exit. For this one-file recipe reject a shortfall.
+On any failure (producer, limits, storage or interruption), reject the run. Never
 use pending files; retry from verified input in fresh space. No crash durability
 or protection against hostile filesystem changes.
 
@@ -129,7 +147,7 @@ umask 077
 ulimit -c 0
 cmp -s hashes "$trusted"
 printf 'a11434f5ccdc5b7ad9ce4266b5cf6aa1dc4e29d0 %s %s\n' "$path" "$digest" | cmp -s source -
-sha256sum source report train.uci validation.uci test.uci | cmp -s hashes -
+sha256sum source report keys train.uci validation.uci test.uci | cmp -s hashes -
 expected=$(mktemp ../expected.XXXXXXXX)
 head -n 3 report > "$expected"
 "$tool" check | cmp -s "$expected" -

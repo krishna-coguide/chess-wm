@@ -125,16 +125,47 @@ pub fn read_sets(directory: &Path, report: &mut impl Write) -> io::Result<()> {
     return report.flush();
 }
 
-/// Read one verified fishtest PGN file and write
-/// private LF-terminated UCI games to a fresh staging directory. Report
-/// games and plies per set plus frame counts. Discard staging on any error,
-/// producer failure or shortfall; replay with `read_sets` before publication.
+/// Input framing and move notation for one batch of games.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Pgn,
+    San,
+    Lines,
+}
+
+impl Form {
+    /// Accepted forms for `prepare`.
+    pub const ALL: [Self; 3] = [Self::Pgn, Self::San, Self::Lines];
+
+    /// Command-line name of this form.
+    pub const fn as_str(self) -> &'static str {
+        return match self {
+            Self::Pgn => "pgn",
+            Self::San => "san",
+            Self::Lines => "lines",
+        };
+    }
+}
+
+/// Read one verified batch and earlier little-endian u64 keys. Write new keys
+/// and private LF-terminated UCI games to a fresh staging directory, optionally
+/// cutting the first ten plies. Report games and plies per set plus frame counts.
+/// Discard staging on any error or producer failure; replay before publication.
 pub fn read_write_games(
     input: &mut impl BufRead,
+    form: Form,
+    seen: &Path,
+    cut: bool,
     directory: &Path,
     report: &mut impl Write,
 ) -> io::Result<()> {
-    let (sets, funnel) = archive::read_games(input)?;
+    let (sets, funnel, keys) = archive::read_games(input, form, &archive::read_keys(seen)?, cut)?;
+    let mut output = BufWriter::new(File::create_new(directory.join("keys"))?);
+    for key in keys {
+        output.write_all(&key.to_le_bytes())?;
+    }
+    output.flush()?;
+    output.get_ref().sync_all()?;
     for (set, games) in Set::ALL.into_iter().zip(sets) {
         let file = File::create_new(directory.join(set.as_str()))?;
         let mut output = BufWriter::new(file);
@@ -166,7 +197,17 @@ mod tests {
             [Event \"normal\"]\n\n1. e4 e5 *\n";
         let mut report = Vec::new();
         let mut checked = Vec::new();
-        read_write_games(&mut input.as_bytes(), &directory, &mut report).unwrap();
+        let seen = directory.join("seen");
+        File::create_new(&seen).unwrap();
+        read_write_games(
+            &mut input.as_bytes(),
+            Form::Pgn,
+            &seen,
+            false,
+            &directory,
+            &mut report,
+        )
+        .unwrap();
         read_sets(&directory, &mut checked).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
         assert!(checked.starts_with(b"train.uci 2 4 ok\n"));

@@ -1,8 +1,12 @@
-//! Fishtest PGN files (official-stockfish/fishtest_pgns), not a general PGN reader.
+//! Engine PGN frames and single-game SAN or UCI lines.
 
-use crate::{PLIES, Set, read_line};
+use crate::{Form, PLIES, Set, read_line};
 use std::fmt::Write;
-use std::io::{self, BufRead, ErrorKind};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+use std::path::Path;
+
+const SEEN_KEYS: u64 = 536_870_912;
 
 const FRAME_BYTES: usize = 262_144;
 const GAMES: usize = 4_194_304;
@@ -136,75 +140,189 @@ fn set_of(key: &str) -> Set {
     };
 }
 
-fn replay(mut game: game::Game, moves: &[u8]) -> Result<(String, Set), Skip> {
+fn replay(header: &[u8], moves: &[u8], form: Form, cut: bool) -> Result<(u64, String, Set), Skip> {
+    let mut text = str::from_utf8(moves).map_err(|_| Skip::Moves)?;
+    let mut game = match form {
+        Form::Pgn => start(header)?,
+        Form::Lines if let Some((fen, rest)) = text.split_once('\t') => {
+            text = rest;
+            game::from_fen(fen).ok_or(Skip::Start)?
+        }
+        Form::San | Form::Lines => game::initial(),
+    };
+    if form == Form::Lines && text.split(' ').count() > *PLIES.end() {
+        return Err(Skip::Length);
+    }
+    if form == Form::San
+        && let Some((rest, result)) = text.trim_ascii_end().rsplit_once(char::is_whitespace)
+        && matches!(result, "1-0" | "0-1" | "1/2-1/2" | "0.5-0.5" | "*")
+    {
+        text = rest;
+    }
+    let mut opening = None;
     let mut line = String::new();
     let mut key = None;
     if game.board != game::initial().board {
         write!(line, "{}\t", game.board).expect("writing to a string");
         key = Some(split_key(&game));
     }
-    let text = str::from_utf8(moves).map_err(|_| Skip::Moves)?;
+    let prefix = line.len();
     for (i, part) in text.split('{').enumerate() {
         let mut part = part;
         if i != 0 {
             (_, part) = part.split_once('}').ok_or(Skip::Moves)?;
         }
         for token in part.split_ascii_whitespace() {
-            let number = token.trim_end_matches('.');
-            if number != token && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
+            let mut token = token;
+            if form != Form::Lines
+                && let Some((number, rest)) = token.split_once('.')
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+            {
+                token = rest.strip_prefix("..").unwrap_or(rest);
+                if token.is_empty() {
+                    continue;
+                }
             }
             if game.events.len() == *PLIES.end() {
                 return Err(Skip::Length);
             }
-            let mv = resolve(&game, token).ok_or(Skip::Moves)?;
-            game::play(&mut game, mv).ok_or(Skip::Moves)?;
-            if game.events.len() == OPENING_PLIES && key.is_none() {
-                key = Some(split_key(&game));
+            let mv = match form {
+                Form::Pgn | Form::San => resolve(&game, token),
+                Form::Lines => game::parse_uci(&game, token),
             }
+            .ok_or(Skip::Moves)?;
+            game::play(&mut game, mv).ok_or(Skip::Moves)?;
             if game.events.len() > 1 {
                 line.push(' ');
             }
             write!(line, "{}", mv.uci()).expect("writing to a string");
+            if game.events.len() == OPENING_PLIES && key.is_none() {
+                key = Some(split_key(&game));
+                if cut {
+                    opening = Some((game.board.to_string(), line.len()));
+                }
+            }
         }
     }
     if !PLIES.contains(&game.events.len()) {
         return Err(Skip::Length);
     }
-    return Ok((line, set_of(&key.unwrap_or_else(|| split_key(&game)))));
+    if form == Form::Lines && &line[prefix..] != text {
+        return Err(Skip::Moves);
+    }
+    let identity = fnv(line.as_bytes());
+    if cut {
+        if game.events.len() < OPENING_PLIES.strict_add(*PLIES.start()) {
+            return Err(Skip::Length);
+        }
+        let (fen, end) = opening.expect("cut games start without FEN and reach ply ten");
+        line = format!("{fen}\t{}", &line[end.strict_add(1)..]);
+    }
+    return Ok((
+        identity,
+        line,
+        set_of(&key.unwrap_or_else(|| split_key(&game))),
+    ));
 }
 
-pub(crate) fn read_games(input: &mut impl BufRead) -> io::Result<([Vec<String>; 3], String)> {
+pub(crate) fn read_keys(path: &Path) -> io::Result<Vec<u64>> {
+    let file = File::open(path)?;
+    let bytes = file.metadata()?.len();
+    if !bytes.is_multiple_of(8) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let count = bytes / 8;
+    if count > SEEN_KEYS {
+        return Err(ErrorKind::OutOfMemory.into());
+    }
+    let mut input = BufReader::new(file);
+    let mut keys = Vec::new();
+    keys.try_reserve(usize::try_from(count).expect("key limit fits in usize"))?;
+    for _ in 0..count {
+        let mut key = [0; 8];
+        input.read_exact(&mut key)?;
+        keys.push(u64::from_le_bytes(key));
+    }
+    if !input.fill_buf()?.is_empty() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    keys.sort_unstable();
+    return Ok(keys);
+}
+
+pub(crate) fn read_games(
+    input: &mut impl BufRead,
+    form: Form,
+    prior: &[u64],
+    cut: bool,
+) -> io::Result<([Vec<String>; 3], String, Vec<u64>)> {
     let mut lines = Vec::new();
     let (mut header, mut moves) = (Vec::new(), Vec::new());
     let (mut frames, mut variant, mut starts, mut illegal, mut length) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
-    while read_frame(input, &mut header, &mut moves)? {
+    let mut seen = 0u64;
+    while match form {
+        Form::Pgn => read_frame(input, &mut header, &mut moves)?,
+        Form::Lines | Form::San => read_line(input, &mut moves, FRAME_BYTES)?,
+    } {
+        if cut
+            && ((form == Form::Lines && moves.contains(&b'\t'))
+                || header
+                    .split(|&b| b == b'\n')
+                    .any(|tag| tag.starts_with(b"[FEN")))
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         frames = frames.strict_add(1);
-        match start(&header).and_then(|game| replay(game, &moves)) {
+        match replay(&header, &moves, form, cut) {
             Err(Skip::Variant) => variant = variant.strict_add(1),
             Err(Skip::Start) => starts = starts.strict_add(1),
             Err(Skip::Moves) => illegal = illegal.strict_add(1),
             Err(Skip::Length) => length = length.strict_add(1),
-            Ok((line, set)) => {
+            Ok((identity, line, set)) => {
+                let emitted = if cut { fnv(line.as_bytes()) } else { identity };
+                if prior.binary_search(&identity).is_ok()
+                    || (cut && prior.binary_search(&emitted).is_ok())
+                {
+                    seen = seen.strict_add(1);
+                    continue;
+                }
                 if lines.len() == GAMES {
                     return Err(ErrorKind::OutOfMemory.into());
                 }
                 lines.try_reserve(1)?;
-                lines.push((fnv(line.as_bytes()), line, set));
+                lines.push((emitted, line, set, identity));
             }
         }
     }
     if frames == 0 {
         return Err(ErrorKind::UnexpectedEof.into());
     }
+    if form != Form::Pgn && lines.is_empty() && seen == 0 {
+        return Err(ErrorKind::InvalidData.into());
+    }
     let count = lines.len();
+    if cut {
+        lines.sort_unstable_by_key(|row| row.3);
+        lines.dedup_by_key(|row| row.3);
+    }
     lines.sort_unstable();
-    lines.dedup();
+    lines.dedup_by_key(|row| row.0);
     let duplicates = count.strict_sub(lines.len());
     let mut sets = Set::ALL.map(|_| Vec::new());
     let [train, validation, test] = &mut sets;
-    for (_, line, set) in lines {
+    let mut keys = Vec::new();
+    keys.try_reserve(if cut {
+        lines.len().strict_mul(2)
+    } else {
+        lines.len()
+    })?;
+    for (emitted, line, set, identity) in lines {
+        keys.push(emitted);
+        if cut {
+            keys.push(identity);
+        }
         let output = match set {
             Set::Train => &mut *train,
             Set::Validation => &mut *validation,
@@ -213,10 +331,14 @@ pub(crate) fn read_games(input: &mut impl BufRead) -> io::Result<([Vec<String>; 
         output.try_reserve(1)?;
         output.push(line);
     }
+    if cut {
+        keys.sort_unstable();
+        keys.dedup();
+    }
     let funnel = format!(
-        "frames {frames} skipped_variant {variant} skipped_start {starts} skipped_moves {illegal} skipped_length {length} duplicates {duplicates}"
+        "frames {frames} skipped_variant {variant} skipped_start {starts} skipped_moves {illegal} skipped_length {length} duplicates {duplicates} seen {seen}"
     );
-    return Ok((sets, funnel));
+    return Ok((sets, funnel, keys));
 }
 
 #[cfg(test)]
@@ -237,7 +359,8 @@ mod tests {
             [Variant \"normal\"]\n\n1. e4 e5 *\n\n\
             [FEN \"{initial}\"]\n\n1. e4 e5 1-0\n"
         );
-        let ([train, validation, test], funnel) = read_games(&mut input.as_bytes()).unwrap();
+        let ([train, validation, test], funnel, _) =
+            read_games(&mut input.as_bytes(), Form::Pgn, &[], false).unwrap();
         assert_eq!(
             train,
             [
@@ -249,7 +372,7 @@ mod tests {
         assert!(validation.is_empty() && test.is_empty());
         assert_eq!(
             funnel,
-            "frames 8 skipped_variant 1 skipped_start 1 skipped_moves 1 skipped_length 1 duplicates 1"
+            "frames 8 skipped_variant 1 skipped_start 1 skipped_moves 1 skipped_length 1 duplicates 1 seen 0"
         );
     }
 
@@ -267,9 +390,90 @@ mod tests {
             ),
             (long.as_str(), ErrorKind::InvalidData),
         ] {
-            let error = read_games(&mut input.as_bytes()).unwrap_err();
+            let error = read_games(&mut input.as_bytes(), Form::Pgn, &[], false).unwrap_err();
             assert_eq!(error.kind(), kind, "{input:?}");
         }
+    }
+
+    const OPEN: &str = "g1f3 g8f6 f3g1 f6g8 g1f3 g8f6 f3g1 f6g8 c2c4 e7e5";
+    const REST: &str = "b1c3 g8f6 g2g3 d7d5 c4d5 f6d5 f1g2 d5b6 g1f3 b8c6 e1g1 f8e7 \
+        d2d3 e8g8 c1e3 c8e6 a1c1 f7f5 d1d2 d8d7";
+
+    #[test]
+    fn line_forms() {
+        let long = "e2e4 ".repeat(800);
+        let lines = format!(
+            "{long}\ne2e4 e7e5\na2a5 a7a6\n5k2/8/8/8/8/8/8/4K2R w K - 0 1\te1h1 f8e7\nd2d4 d7d5\n"
+        );
+        let pgn = "[Event \"x\"]\n\n1. e4 e5 *\n\n[Event \"y\"]\n\n1. d4 d5 *\n";
+        let (expected, _, _) = read_games(&mut pgn.as_bytes(), Form::Pgn, &[], false).unwrap();
+        assert_eq!(expected.iter().map(Vec::len).sum::<usize>(), 2);
+        for (form, input) in [
+            (Form::San, "1.e4 e5 0.5-0.5\n1. d4 d5\n"),
+            (Form::Lines, lines.as_str()),
+        ] {
+            let (sets, funnel, _) = read_games(&mut input.as_bytes(), form, &[], false).unwrap();
+            assert_eq!(sets, expected, "{input}");
+            if form == Form::Lines {
+                assert!(
+                    funnel.contains("skipped_moves 2 skipped_length 1"),
+                    "{funnel}"
+                );
+            }
+            let error = read_games(&mut &b"<html>\n"[..], form, &[], false).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{input}");
+        }
+    }
+
+    #[test]
+    fn cut_and_key() {
+        let fen = "rnbqkbnr/pppp1ppp/8/4p3/2P5/8/PP1PPPPP/RNBQKBNR w KQkq e6 0 6";
+        let full = format!("{OPEN} {REST}");
+        let cut = format!("{fen}\t{REST}");
+        for (input, trim, expected) in [
+            (format!("{full}\n"), false, &full),
+            (format!("{OPEN} b1c3\n{full}\n"), true, &cut),
+        ] {
+            let ([_, validation, _], report, _) =
+                read_games(&mut input.as_bytes(), Form::Lines, &[], trim).unwrap();
+            assert_eq!(validation, [expected.as_str()], "{input}");
+            if trim {
+                assert!(report.contains("skipped_length 1"), "{report}");
+            }
+        }
+        let input = format!("{cut}\n");
+        let error = read_games(&mut input.as_bytes(), Form::Lines, &[], true).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn seen_and_keys() {
+        let input = format!("{OPEN} {REST}\n");
+        for cut in [true, false] {
+            let (_, _, keys) = read_games(&mut input.as_bytes(), Form::Lines, &[], cut).unwrap();
+            assert_eq!(keys.len(), if cut { 2 } else { 1 }, "{cut}");
+            assert!(keys.array_windows().all(|[a, b]| a < b), "{cut}");
+            let (sets, report, next) =
+                read_games(&mut input.as_bytes(), Form::Lines, &keys, !cut).unwrap();
+            assert!(sets.iter().all(Vec::is_empty) && next.is_empty(), "{cut}");
+            assert!(report.ends_with("seen 1"), "{report}");
+        }
+        let input = format!("{input}b1c3 b8c6 c3b1 c6b8 g1f3 g8f6 f3g1 f6g8 c2c4 e7e5 {REST}\n");
+        let ([_, validation, _], _, keys) =
+            read_games(&mut input.as_bytes(), Form::Lines, &[], true).unwrap();
+        assert_eq!(validation.len(), 1);
+        assert_eq!(keys.len(), 2);
+    }
+
+    #[test]
+    fn seen_file() {
+        let path = std::env::temp_dir().join(format!("seen_file-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("keys");
+        io::Write::write_all(&mut File::create_new(&file).unwrap(), b"short").unwrap();
+        let error = read_keys(&file).unwrap_err();
+        std::fs::remove_dir_all(path).unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 
     #[test]
@@ -298,7 +502,8 @@ mod tests {
         // Two knight cycles before c4 e5 give the same key at ply ten.
         let input = "[Event \"short\"]\n\n1. a4 f6 *\n\n\
             [Event \"long\"]\n\n1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8 5. c4 e5 6. Nc3 *\n";
-        let ([train, validation, test], _) = read_games(&mut input.as_bytes()).unwrap();
+        let ([train, validation, test], _, _) =
+            read_games(&mut input.as_bytes(), Form::Pgn, &[], false).unwrap();
         assert!(train.is_empty());
         assert_eq!(
             validation,
