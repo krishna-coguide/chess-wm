@@ -834,8 +834,8 @@ EOF
 ```
 
 **Before a restore, rollback or production start after drills or probes,**
-stop training, both timers and both copy jobs before switching `run`,
-`run.list` or `env`. Keep prior run history intact. Resolve any `.bad`
+stop training, both timers, `calypso-xl-upload.path` and both copy jobs
+before switching `run`, `run.list` or `env`. Keep prior run history intact. Resolve any `.bad`
 markers, then start with fresh, empty `/data/calypso-xl/data/` and its `heldout/`
 (root, mode 0700). A cached file beyond the new pair would escape the
 startup hash check. Once the new run is in place, let prefetch stage from
@@ -865,7 +865,11 @@ and `s3:ListBucket` for the run prefix. Disable versioning or expire old
 versions, and expire incomplete multipart uploads. Only the upload service
 writes this prefix. It never deletes objects.
 
-Two timers run every ten minutes, even with training stopped. Prefetch
+Two timers run every ten minutes, even with training stopped. A new save
+also starts an upload at once: saves appear by rename, and
+`calypso-xl-upload.path` watches `run/saves`. The upload timer retries
+failed copies, uploads a save sealed while another upload ran, and
+refreshes `status`. Prefetch
 waits for `env` and `run.list`. Add one approved stage at a time: write
 `run.list.new` with the unchanged old text followed by the stage block,
 then `mv run.list.new run.list`. Keep a private copy for recovery.
@@ -917,8 +921,9 @@ Resume the same prefix only at its verified tip, never over newer history.
 `run` copy just the chosen verified save (no `.uploaded` marker), using a
 local state or an archived `kept/<attempt>/state` for a day.
 Set a new `PREFIX` and the approved `MULTIPLIER`. For either recovery,
-start `calypso-xl-prefetch.timer` and `calypso-xl-upload.timer` with
-`systemctl start`, check space and staging, then resume as above.
+start `calypso-xl-prefetch.timer`, `calypso-xl-upload.timer` and
+`calypso-xl-upload.path` with `systemctl start`, check space and
+staging, then resume as above.
 
 ## Skills
 
