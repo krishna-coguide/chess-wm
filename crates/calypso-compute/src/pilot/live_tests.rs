@@ -315,12 +315,25 @@ fn check_update(d: &mut Dispatch) {
     assert_eq!(state.step, 2);
 }
 
-fn check_training(d: &mut Dispatch) {
+fn initial_training(d: &mut Dispatch) -> Training {
     let layout = layout(d.size);
     let offsets = d.upload(layout.offsets.clone()).unwrap();
     let n = layout.values;
     let master = d.read_initial(&layout, &offsets, SEED).unwrap();
-    let mut model = d.read_model(&layout, &master).unwrap();
+    return Training {
+        second: d.zeros(n.strict_sub(layout.adam)).unwrap(),
+        first: d.zeros(n).unwrap(),
+        layout,
+        offsets,
+        master,
+        step: 0,
+    };
+}
+
+fn check_training(d: &mut Dispatch) {
+    let mut state = initial_training(d);
+    let layout = &state.layout;
+    let mut model = d.read_model(layout, &state.master).unwrap();
     let batch = || {
         let mut input = "e2e4 e7e5 g1f3 b8c6\nd2d4 d7d5\n".as_bytes();
         read_batch(&mut input, &mut None, 2, BATCH_ROOTS)
@@ -331,10 +344,10 @@ fn check_training(d: &mut Dispatch) {
     // terminal check or read intermediate results while an update is pending.
     let saved = d.forward(&model, batch(), d.size.shape().4).unwrap();
     d.loss(&saved.logits, &saved.targets).unwrap();
-    let slab = d.zeros(n).unwrap();
+    let slab = d.zeros(layout.values).unwrap();
     d.sync_writes().unwrap();
-    let grad = d.gradients(&layout, &slab).unwrap();
-    let calls = d.reverse(&layout, &model, &grad, saved, 1, 6).unwrap();
+    let grad = d.gradients(layout, &slab).unwrap();
+    let calls = d.reverse(layout, &model, &grad, saved, 1, 6).unwrap();
     d.merge_tied(&slab, &grad, &calls).unwrap();
     d.read_totals().unwrap();
     // Read each logical group independently of the physical merge spans.
@@ -361,15 +374,7 @@ fn check_training(d: &mut Dispatch) {
         }
     }
     drop((grad, calls, slab));
-    let mut before = d.read_values(&master).unwrap();
-    let mut state = Training {
-        second: d.zeros(n.strict_sub(layout.adam)).unwrap(),
-        first: d.zeros(n).unwrap(),
-        layout,
-        offsets,
-        master,
-        step: 0,
-    };
+    let mut before = d.read_values(&state.master).unwrap();
     for &expected in steps {
         let (next, depth, mean) = d.train_step(&mut state, model, batch()).unwrap();
         model = next;
@@ -473,5 +478,75 @@ fn step() {
         if d.size == Size::Pilot {
             check_update(d);
         }
+    });
+}
+
+#[test]
+#[ignore = "requires an SM120 GPU"]
+fn xl_update_timing() {
+    use std::fmt::Write;
+    use std::time::SystemTime;
+
+    const WARMUP: u32 = 2;
+    const TIMED: u32 = 10;
+    const ROOTS: u32 = 1024;
+
+    // As in whole_game_batches, the knights return together only every 40 plies.
+    let mut game = String::from("f2f3 d7d5 g2g4 e7e5");
+    let white = "b1a3 a3c4 c4e3 e3g2 g2f4 f4d3 d3f2 f2e4 e4c3 c3b1";
+    let black = "b8a6 a6c5 c5d7 d7b8";
+    let pairs = white.split(' ').cycle().zip(black.split(' ').cycle());
+    for (w, b) in pairs.take(62) {
+        write!(game, " {w} {b}").unwrap();
+    }
+    game.push('\n');
+    let games = game.repeat(8);
+    check(|d| {
+        if d.size == Size::Pilot {
+            return;
+        }
+        let mut state = initial_training(d);
+        let mut model = d.read_model(&state.layout, &state.master).unwrap();
+        let mut passes = 0.0;
+        let mut updates = 0.0;
+        let mut min = f64::MAX;
+        let mut max = 0.0f64;
+        for attempt in 1..=WARMUP.strict_add(TIMED) {
+            let batch = read_batch(&mut games.as_bytes(), &mut None, 8, BATCH_ROOTS)
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.targets.len(), usize::try_from(ROOTS).unwrap());
+            let start = SystemTime::now();
+            let (gradient, depth, loss, _) = d
+                .read_accumulation(&state, &model, vec![batch], attempt)
+                .unwrap()
+                .expect("XL update vetoed");
+            let split = SystemTime::now();
+            drop(model);
+            model = d.read_update(&mut state, gradient, 1.0, 1.0).unwrap();
+            let end = SystemTime::now();
+            assert!(loss.is_finite(), "attempt {attempt}");
+            if attempt <= WARMUP {
+                continue;
+            }
+            let passes_ms = 1000.0 * split.duration_since(start).unwrap().as_secs_f64();
+            let update_ms = 1000.0 * end.duration_since(split).unwrap().as_secs_f64();
+            let total_ms = passes_ms + update_ms;
+            passes += passes_ms;
+            updates += update_ms;
+            min = min.min(total_ms);
+            max = max.max(total_ms);
+            println!(
+                "attempt={attempt} visits={depth} loss={loss} passes_ms={passes_ms:.3} update_ms={update_ms:.3} total_ms={total_ms:.3}"
+            );
+        }
+        let passes_ms = passes / f64::from(TIMED);
+        let update_ms = updates / f64::from(TIMED);
+        let mean = passes_ms + update_ms;
+        let moves_s = 1000.0 * f64::from(ROOTS) / mean;
+        let projected = 8000.0 * f64::from(ROOTS) / (8.0 * passes_ms + update_ms);
+        println!(
+            "XL roots={ROOTS} mean_ms={mean:.3} min_ms={min:.3} max_ms={max:.3} moves/s={moves_s:.1} mean_passes_ms={passes_ms:.3} mean_update_ms={update_ms:.3} projected_8_pass_moves/s={projected:.1}"
+        );
     });
 }
