@@ -31,9 +31,10 @@ pub(crate) struct Dispatch {
     pub(crate) clips: u64,
 }
 
-// Statuses below SHARED slots take aligned views of one zeroed slab that
-// folds once at the next sync, gaps included. Larger ones fold alone.
-const SLAB: usize = 1 << 20;
+// Statuses below SHARED slots take aligned views of one zeroed slab. At the
+// next sync each slot becomes a 0/1 flag, so the single fold of the slab,
+// gaps included, stays far below 2^30. Larger statuses fold alone.
+const SLAB: usize = 1 << 18;
 const SHARED: usize = 1 << 16;
 
 // Keep sixteen allocation sizes per doubling for reuse across uneven passes.
@@ -246,6 +247,12 @@ impl Dispatch {
     fn seal(&mut self, slab: Option<(TensorHandle, usize)>) -> io::Result<()> {
         if let Some((slab, used)) = slab {
             let values = self.view::<u32>(&slab, 0, used)?;
+            flag::launch(
+                &self.client,
+                grid(used.div_ceil(UNITS))?,
+                CubeDim::new_1d(threads(UNITS)),
+                arg(&values),
+            );
             self.statuses.push((values, None));
         }
         return Ok(());
@@ -420,6 +427,12 @@ fn draws(
 #[cube(launch, no_contraction)]
 fn clear(values: &mut [u32]) {
     values[ABSOLUTE_POS] = 0u32;
+}
+
+#[cube(launch, no_contraction)]
+fn flag(values: &mut [u32]) {
+    let i = ABSOLUTE_POS;
+    values[i] = select(values[i] == 0, 0u32, 1u32);
 }
 
 #[cube(launch, no_contraction)]
@@ -650,15 +663,35 @@ impl Dispatch {
         w: &Projection,
         rows: usize,
     ) -> io::Result<TensorHandle> {
-        w.check(x, rows)?;
-        let out = self.empty::<f32>(rows.strict_mul(w.o))?;
-        if let Some((_, scale, [weight, _])) = &w.native {
-            let (outer, pack) = self.pack_rows(x, rows / 64, false, None)?;
-            self.product(&pack, &outer, weight, scale, &out, w.i, w.o, 0)?;
-        } else {
-            self.wide(w, x, &w.weight, &out, false, false)?;
+        let mut out = self.project_shared(x, &[w], rows)?;
+        let only = out.pop().ok_or(ErrorKind::InvalidData)?;
+        return Ok(only);
+    }
+
+    // Products of one X pack its rows once.
+    pub(crate) fn project_shared(
+        &mut self,
+        x: &TensorHandle,
+        products: &[&Projection],
+        rows: usize,
+    ) -> io::Result<Vec<TensorHandle>> {
+        let mut packed = None;
+        let mut result = Vec::new();
+        for &w in products {
+            w.check(x, rows)?;
+            let out = self.empty::<f32>(rows.strict_mul(w.o))?;
+            if let Some((_, scale, [weight, _])) = &w.native {
+                if packed.is_none() {
+                    packed = Some(self.pack_rows(x, rows / 64, false, None)?);
+                }
+                let (outer, pack) = packed.as_ref().expect("X is packed");
+                self.product(pack, outer, weight, scale, &out, w.i, w.o, 0)?;
+            } else {
+                self.wide(w, x, &w.weight, &out, false, false)?;
+            }
+            result.push(out);
         }
-        return Ok(out);
+        return Ok(result);
     }
 
     pub(crate) fn project_backward(
@@ -1021,7 +1054,7 @@ mod tests {
     #[test]
     fn lowers_zero_to_sm120() {
         use crate::test_support::{BUFFER, compile, setup};
-        use BufferIOAttr::WriteOnly;
+        use BufferIOAttr::{ReadWrite, WriteOnly};
 
         let (settings, device, target) = setup(threads(UNITS));
         let kernel = zero::Zero::new(settings, device, target, BUFFER);
@@ -1029,6 +1062,9 @@ mod tests {
         let (settings, device, target) = setup(threads(UNITS));
         let kernel = clear::Clear::new(settings, device, target, BUFFER);
         compile(define_kernel(&kernel).unwrap(), &[WriteOnly]);
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = flag::Flag::new(settings, device, target, BUFFER);
+        compile(define_kernel(&kernel).unwrap(), &[ReadWrite]);
     }
 
     #[test]

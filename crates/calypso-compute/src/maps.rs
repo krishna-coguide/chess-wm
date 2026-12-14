@@ -1,5 +1,6 @@
 use crate::attention::{board_scores, softmax};
-use crate::expansion::{invalid, narrow, widen};
+use crate::expansion::{count, invalid, narrow, widen};
+use crate::rows::cube_sum;
 use crate::{KEYS, center};
 use cubecl::prelude::*;
 
@@ -230,22 +231,17 @@ fn through_tanh(dy: f32, t: f32) -> f32 {
 // Save the direct score term separately. The route bias only receives
 // feedback through softmax, not through the fresh score write.
 #[cube]
-fn write_row(b: &[f32], t: &[f32], h: &mut [f32], l: &mut [f32], gc: &mut [f32]) -> u32 {
-    for k in 0..KEYS {
-        let value = h[k] + b[k] * 0.5;
-        let g = through_tanh(value, t[k]) * 0.5;
-        h[k] = value;
-        l[k] = g * 0.5;
-        gc[k] = g;
-    }
-    center(gc);
-    let mut failed = false;
-    for k in 0..KEYS {
-        failed = failed || invalid(h[k]) || invalid(l[k]) || invalid(gc[k]);
-    }
-    return select(failed, 1u32, 0u32);
+fn write_value(h: f32, b: f32) -> f32 {
+    return h + b * 0.5;
 }
 
+#[cube]
+fn write_gradient(value: f32, t: f32) -> f32 {
+    return through_tanh(value, t) * 0.5;
+}
+
+// One unit per key walks the cube's KEYS rows, so every access is coalesced.
+// The row mean of G folds its keys in order, as center does.
 #[cube(launch, no_contraction)]
 pub(crate) fn write_backward(
     b: &[f32],
@@ -259,22 +255,26 @@ pub(crate) fn write_backward(
     #[comptime] width: usize,
     #[comptime] bank: usize,
 ) {
-    let u = ABSOLUTE_POS;
-    if u < bad.len() {
-        let start = u * KEYS;
-        let end = start + KEYS;
-        let j = full(start, width, bank);
-        bad[u] = write_row(
-            &b[j..j + KEYS],
-            &t[start..end],
-            &mut h[j..j + KEYS],
-            &mut l[start..end],
-            &mut gc[start..end],
-        );
-        // attn_keys accumulates both Rᵀ dU and Lᵀ U onto prior values.
-        for i in start..end {
+    let key = ABSOLUTE_POS % KEYS;
+    for row in 0..KEYS {
+        let u = CUBE_POS * KEYS + row;
+        if u < bad.len() {
+            let i = u * KEYS + key;
+            let j = full(i, width, bank);
+            let value = write_value(h[j], b[j]);
+            let g = write_gradient(value, t[i]);
+            h[j] = value;
+            l[i] = g * 0.5;
+            let centered = g - cube_sum(g, KEYS) / 64.0;
+            gc[i] = centered;
+            // attn_keys accumulates both Rᵀ dU and Lᵀ U onto prior values.
             df[i] = 0.0;
             drp[i] = 0.0;
+            let failed = invalid(value) || invalid(g * 0.5) || invalid(centered);
+            let total = count(select(failed, 1u32, 0u32), KEYS, KEYS);
+            if key == 0 {
+                bad[u] = select(total == 0, 0u32, 1u32);
+            }
         }
     }
 }
@@ -430,7 +430,7 @@ mod tests {
             compile(
                 define_kernel(&kernel).unwrap(),
                 &[
-                    ReadOnly, ReadOnly, ReadWrite, ReadWrite, ReadWrite, WriteOnly, WriteOnly,
+                    ReadOnly, ReadOnly, ReadWrite, WriteOnly, WriteOnly, WriteOnly, WriteOnly,
                     WriteOnly,
                 ],
             );
@@ -483,26 +483,19 @@ mod tests {
 
     #[test]
     fn feedback_through_write() {
-        let mut b = [0.0; KEYS];
-        let mut t = [0.0; KEYS];
-        let mut h = [0.0; KEYS];
-        let mut l = [0.0; KEYS];
-        let mut gc = [0.0; KEYS];
         // At h = 2, G equals the tanh derivative. Allow a few unit-scale
         // FP32 roundings including tanh(.5), not a BF16 carry rounding.
         for (value, g) in [(0.0, 1.0f32), (0.462_117_16, 0.786_447_7), (-1.0, 0.0)] {
-            b[63] = 2.0;
-            h[63] = 1.0;
-            t[63] = value;
-            assert_eq!(write_row(&b, &t, &mut h, &mut l, &mut gc), 0, "{value}");
-            assert_eq!(h[63].to_bits(), 2.0f32.to_bits(), "{value}");
-            assert!((l[63] - g * 0.5).abs() <= 2e-6, "{value}");
+            let h = write_value(1.0, 2.0);
+            assert_eq!(h.to_bits(), 2.0f32.to_bits(), "{value}");
+            let mut gc = [0.0; KEYS];
+            gc[63] = write_gradient(h, value);
+            assert!((gc[63] * 0.5 - g * 0.5).abs() <= 2e-6, "{value}");
+            center(&mut gc);
             assert!((gc[63] - g * 63.0 / 64.0).abs() <= 2e-6, "{value}");
             assert!((gc[0] + g / 64.0).abs() <= 2e-6, "{value}");
         }
-        b[63] = f32::MAX;
-        h[63] = f32::MAX;
-        assert_eq!(write_row(&b, &t, &mut h, &mut l, &mut gc), 1);
+        assert!(invalid(write_value(f32::MAX, f32::MAX)));
     }
 
     #[test]
