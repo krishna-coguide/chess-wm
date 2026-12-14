@@ -553,12 +553,30 @@ fn uci() {
 #[test]
 #[ignore = "requires an SM120 GPU"]
 fn xl_update_timing() {
+    time_xl_updates(1024);
+}
+
+#[test]
+#[ignore = "requires an SM120 GPU"]
+fn xl_update_timing_2048() {
+    time_xl_updates(2048);
+}
+
+#[test]
+#[ignore = "requires an SM120 GPU"]
+fn xl_update_timing_4096() {
+    time_xl_updates(4096);
+}
+
+// One pass of `roots` real moves per update on the training path. The
+// projection is a real 8,192-move update: 8,192 / roots passes, one update.
+fn time_xl_updates(roots: u32) {
+    use cubecl::MemoryScope;
     use std::fmt::Write;
     use std::time::SystemTime;
 
     const WARMUP: u32 = 2;
     const TIMED: u32 = 10;
-    const ROOTS: u32 = 1024;
 
     // As in whole_game_batches, the knights return together only every 40 plies.
     let mut game = String::from("f2f3 d7d5 g2g4 e7e5");
@@ -569,7 +587,9 @@ fn xl_update_timing() {
         write!(game, " {w} {b}").unwrap();
     }
     game.push('\n');
-    let games = game.repeat(8);
+    // Each game has 128 plies.
+    let count = usize::try_from(roots / 128).unwrap();
+    let games = game.repeat(count);
     check(|d| {
         if d.size == Size::Pilot {
             return;
@@ -580,11 +600,13 @@ fn xl_update_timing() {
         let mut updates = 0.0;
         let mut min = f64::MAX;
         let mut max = 0.0f64;
+        // Fast (one visit) and main attempts: summed passes_ms and count.
+        let mut by_visits = [(0.0, 0u32); 2];
         for attempt in 1..=WARMUP.strict_add(TIMED) {
-            let batch = read_batch(&mut games.as_bytes(), &mut None, 8, BATCH_ROOTS)
+            let batch = read_batch(&mut games.as_bytes(), &mut None, count, BATCH_ROOTS)
                 .unwrap()
                 .unwrap();
-            assert_eq!(batch.targets.len(), usize::try_from(ROOTS).unwrap());
+            assert_eq!(batch.targets.len(), usize::try_from(roots).unwrap());
             let start = SystemTime::now();
             let (gradient, depth, loss, _) = d
                 .read_accumulation(&state, &model, vec![batch], attempt)
@@ -605,17 +627,31 @@ fn xl_update_timing() {
             updates += update_ms;
             min = min.min(total_ms);
             max = max.max(total_ms);
+            let visits = &mut by_visits[usize::from(depth > 1)];
+            visits.0 += passes_ms;
+            visits.1 = visits.1.strict_add(1);
             println!(
                 "attempt={attempt} visits={depth} loss={loss} passes_ms={passes_ms:.3} update_ms={update_ms:.3} total_ms={total_ms:.3}"
             );
         }
+        let usage = d.client.memory_report(MemoryScope::CurrentStream).usage();
         let passes_ms = passes / f64::from(TIMED);
         let update_ms = updates / f64::from(TIMED);
         let mean = passes_ms + update_ms;
-        let moves_s = 1000.0 * f64::from(ROOTS) / mean;
-        let projected = 8000.0 * f64::from(ROOTS) / (8.0 * passes_ms + update_ms);
+        let moves_s = 1000.0 * f64::from(roots) / mean;
+        let pass_count = 8192 / roots;
+        let projected = 8_192_000.0 / (f64::from(pass_count) * passes_ms + update_ms);
         println!(
-            "XL roots={ROOTS} mean_ms={mean:.3} min_ms={min:.3} max_ms={max:.3} moves/s={moves_s:.1} mean_passes_ms={passes_ms:.3} mean_update_ms={update_ms:.3} projected_8_pass_moves/s={projected:.1}"
+            "XL roots={roots} mean_ms={mean:.3} min_ms={min:.3} max_ms={max:.3} moves/s={moves_s:.1} mean_passes_ms={passes_ms:.3} mean_update_ms={update_ms:.3} projected_{pass_count}_pass_moves/s={projected:.1}"
+        );
+        let [(fast, fast_n), (main, main_n)] = by_visits;
+        assert!(fast_n >= 3 && main_n >= 3, "{fast_n} fast, {main_n} main");
+        println!(
+            "XL roots={roots} fast_passes_ms={:.3} fast_attempts={fast_n} main_passes_ms={:.3} main_attempts={main_n} in_use_bytes={} reserved_bytes={}",
+            fast / f64::from(fast_n),
+            main / f64::from(main_n),
+            usage.in_use_bytes,
+            usage.reserved_bytes
         );
     });
 }
