@@ -126,7 +126,7 @@ pub(crate) fn write_backward(
             l[i] = g * 0.5;
             let centered = g - cube_sum(g, KEYS) / 64.0;
             gc[i] = centered;
-            // attn_keys accumulates both Rᵀ dU and Lᵀ U onto prior values.
+            // attn_transport_backward adds Rᵀ dU and Lᵀ U onto these zeros.
             df[i] = 0.0;
             drp[i] = 0.0;
             let failed = invalid(value) || invalid(g * 0.5) || invalid(centered);

@@ -4,6 +4,8 @@ use cubecl::prelude::*;
 
 #[cfg(feature = "cuda")]
 pub(crate) mod square;
+#[cfg(feature = "cuda")]
+pub(crate) mod transport;
 
 pub(crate) const CHANNELS: usize = 64;
 const OFFSETS: usize = 225;
