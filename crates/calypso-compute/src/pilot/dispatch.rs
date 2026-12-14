@@ -685,18 +685,19 @@ impl Dispatch {
         return Ok((outer, pack));
     }
 
+    // Returns the FP32 product of `len` values only if `then` keeps it.
     fn product(
         &mut self,
         left: &Pack,
         left_scale: &TensorHandle,
         right: &Pack,
         right_scale: &TensorHandle,
-        out: &TensorHandle,
+        len: usize,
         depth: usize,
         n: usize,
         rows: usize,
         then: Then,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<TensorHandle>> {
         let boards = left_scale.shape()[0];
         let pair = self.empty::<f32>(boards.strict_mul(2))?;
         let units = CubeDim::new_1d(threads(UNITS));
@@ -708,7 +709,6 @@ impl Dispatch {
             arg(right_scale),
             arg(&pair),
         );
-        let len = out.shape()[0];
         let invalid = self.bad(len / 1024)?;
         // Input and output gradients take 256x128 tiles over K128 stages.
         let shared = self.client.properties().hardware.max_shared_memory_size;
@@ -729,6 +729,11 @@ impl Dispatch {
             ]
             .map(arg);
             let fast = depth < 2048;
+            let out = if then.keeps() {
+                Some(self.empty::<f32>(len)?)
+            } else {
+                None
+            };
             match then {
                 Then::Keep => ff_tiled::launch(
                     &self.client,
@@ -739,7 +744,7 @@ impl Dispatch {
                     b,
                     sb,
                     pair,
-                    arg(out),
+                    arg(out.as_ref().expect("Keep keeps the product")),
                     arg(&invalid),
                     depth,
                     n,
@@ -796,7 +801,7 @@ impl Dispatch {
                         b,
                         sb,
                         pair,
-                        arg(out),
+                        arg(out.as_ref().expect("Gelu keeps Z")),
                         arg(activation),
                         arg(&invalid),
                         arg(&flags),
@@ -834,8 +839,9 @@ impl Dispatch {
                     self.settle(&maxima, &failures, scans, n)?;
                 }
             }
-            return Ok(());
+            return Ok(out);
         }
+        let out = self.empty::<f32>(len)?;
         ff_product::launch(
             &self.client,
             grid(len / 4096)?,
@@ -845,13 +851,14 @@ impl Dispatch {
             arg(&right.codes),
             arg(&right.scales),
             arg(&pair),
-            arg(out),
+            arg(&out),
             arg(&invalid),
             depth,
             n,
             rows,
         );
-        return self.then(out, then);
+        self.then(&out, then)?;
+        return Ok(then.keeps().then_some(out));
     }
 
     // Per-board partial maxima and failures of the tiled producers' scans.
@@ -1008,20 +1015,20 @@ impl Dispatch {
         let mut result = Vec::new();
         for &(w, then) in products {
             w.check(x, rows)?;
-            let out = self.empty::<f32>(rows.strict_mul(w.o))?;
-            if let Some((_, scale, [weight, _])) = &w.native {
+            let len = rows.strict_mul(w.o);
+            let out = if let Some((_, scale, [weight, _])) = &w.native {
                 if packed.is_none() {
                     packed = Some(self.pack_rows(x, rows / 64, false, None, scan.take())?);
                 }
                 let (outer, pack) = packed.as_ref().expect("X is packed");
-                self.product(pack, outer, weight, scale, &out, w.i, w.o, 0, then)?;
+                self.product(pack, outer, weight, scale, len, w.i, w.o, 0, then)?
             } else {
+                let out = self.empty::<f32>(len)?;
                 self.wide(w, x, &w.weight, &out, false, false)?;
                 self.then(&out, then)?;
-            }
-            if then.keeps() {
-                result.push(out);
-            }
+                then.keeps().then_some(out)
+            };
+            result.extend(out);
         }
         return Ok(result);
     }
@@ -1145,14 +1152,14 @@ impl Dispatch {
         scan: Option<Scan>,
         then: Then,
     ) -> io::Result<Option<TensorHandle>> {
-        let dx = self.empty::<f32>(rows.strict_mul(w.i))?;
+        let len = rows.strict_mul(w.i);
         if let (Some((_, scale, [_, transpose])), Some(draw)) = (&w.native, draw) {
             let (sg, pg) = self.pack_rows(g, rows / 64, false, Some(draw), scan)?;
-            self.product(&pg, &sg, transpose, scale, &dx, w.o, w.i, 0, then)?;
-        } else {
-            self.wide(w, g, &w.weight, &dx, true, false)?;
-            self.then(&dx, then)?;
+            return self.product(&pg, &sg, transpose, scale, len, w.o, w.i, 0, then);
         }
+        let dx = self.empty::<f32>(len)?;
+        self.wide(w, g, &w.weight, &dx, true, false)?;
+        self.then(&dx, then)?;
         return Ok(then.keeps().then_some(dx));
     }
 
@@ -1186,8 +1193,9 @@ impl Dispatch {
             *rotated = Some(self.pack_rows(x, boards, true, None, x_scan)?);
         }
         let (sx, px) = rotated.as_ref().expect("X is packed");
-        let parts = self.empty::<f32>(len.strict_mul(boards.min(SPLITS)))?;
-        self.product(&pg, &sg, px, sx, &parts, 64, i, o, Then::Keep)?;
+        let splits = len.strict_mul(boards.min(SPLITS));
+        let parts = self.product(&pg, &sg, px, sx, splits, 64, i, o, Then::Keep)?;
+        let parts = parts.ok_or(ErrorKind::InvalidData)?;
         let bad = self.bad(len / 32)?;
         ff_merge::launch(
             &self.client,
