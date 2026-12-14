@@ -1,4 +1,6 @@
-use crate::expansion::{PLANE, UNITS, count, invalid, narrow, widen};
+use crate::expansion::{
+    GROUP, PLANE, REDUCE, TILE, UNITS, count, invalid, narrow, screen, settle, widen,
+};
 use cubecl::prelude::*;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
@@ -275,6 +277,199 @@ pub(crate) fn ff_add(left: &[f32], right: &[f32], out: &mut [f32], bad: &mut [u3
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_cast(input: &[f32], out: &mut [u16], bad: &mut [u32]) {
     store(input[ABSOLUTE_POS], false, out, bad);
+}
+
+// Keep what was stored, so the scans see exactly the packed BF16 values.
+#[cube]
+fn keep(
+    value: f32,
+    rejected: bool,
+    out: &mut [u16],
+    i: usize,
+    values: &mut [f32],
+    j: usize,
+) -> bool {
+    let failed = write_bf16(value, rejected, out, i);
+    values[j] = select(failed, 0.0, widen(narrow(value)));
+    return failed;
+}
+
+// Plain first: only the rotated screen rotates the group in place.
+#[cube]
+fn tally(values: &mut [f32], maxima: &mut [f32], failures: &mut [u32], #[comptime] rotated: bool) {
+    let (top, failed) = screen(values, false);
+    maxima[0] = maxima[0].max(top);
+    failures[0] += failed;
+    if comptime!(rotated) {
+        let (top, failed) = screen(values, true);
+        maxima[1] = maxima[1].max(top);
+        failures[1] += failed;
+    }
+}
+
+// One cube per board stores its 16-row column groups and scans the stored
+// values as `ff_scan` would, for the plain and rotated packs of a gradient.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_cast_scanned(
+    input: &[f32],
+    out: &mut [u16],
+    bad: &mut [u32],
+    g: &mut [f32],
+    g_bad: &mut [u32],
+    rotated: &mut [f32],
+    rotated_bad: &mut [u32],
+) {
+    let width = out.len() / g.len() / TILE;
+    let unit = ABSOLUTE_POS % REDUCE;
+    let mut maxima = Array::<f32>::new(2usize);
+    let mut failures = Array::<u32>::new(2usize);
+    maxima[0] = 0.0;
+    maxima[1] = 0.0;
+    failures[0] = 0u32;
+    failures[1] = 0u32;
+    let mut failed = false;
+    for step in 0..4 * width / REDUCE {
+        let h = step * REDUCE + unit;
+        let start = (CUBE_POS * TILE + h / width * GROUP) * width + h % width;
+        let mut values = Array::<f32>::new(GROUP);
+        for j in 0..GROUP {
+            let i = start + j * width;
+            failed = keep(input[i], false, out, i, values.as_mut_slice(), j) || failed;
+        }
+        tally(
+            values.as_mut_slice(),
+            maxima.as_mut_slice(),
+            failures.as_mut_slice(),
+            true,
+        );
+    }
+    report(failed, bad, REDUCE);
+    settle(maxima[0], failures[0], g, g_bad, CUBE_POS, REDUCE);
+    settle(
+        maxima[1],
+        failures[1],
+        rotated,
+        rotated_bad,
+        CUBE_POS,
+        REDUCE,
+    );
+}
+
+// The forward activation of one board with the plain scan of its pack.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_gelu_scanned(
+    z: &[f32],
+    out: &mut [u16],
+    bad: &mut [u32],
+    g: &mut [f32],
+    g_bad: &mut [u32],
+) {
+    let width = out.len() / g.len() / TILE;
+    let unit = ABSOLUTE_POS % REDUCE;
+    let mut maxima = Array::<f32>::new(1usize);
+    let mut failures = Array::<u32>::new(1usize);
+    maxima[0] = 0.0;
+    failures[0] = 0u32;
+    let mut failed = false;
+    for step in 0..4 * width / REDUCE {
+        let h = step * REDUCE + unit;
+        let start = (CUBE_POS * TILE + h / width * GROUP) * width + h % width;
+        let mut values = Array::<f32>::new(GROUP);
+        for j in 0..GROUP {
+            let i = start + j * width;
+            let x = z[i];
+            let e = Erf::erf(x.clamp(-TAIL, TAIL) * FRAC_1_SQRT_2);
+            failed = keep(gelu(x, e), invalid(x), out, i, values.as_mut_slice(), j) || failed;
+        }
+        tally(
+            values.as_mut_slice(),
+            maxima.as_mut_slice(),
+            failures.as_mut_slice(),
+            false,
+        );
+    }
+    report(failed, bad, REDUCE);
+    settle(maxima[0], failures[0], g, g_bad, CUBE_POS, REDUCE);
+}
+
+// One board of `ff_gelu_backward` with the rotated scan of the rebuilt
+// activation and both scans of the gradient.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_gelu_backward_scanned(
+    z: &[f32],
+    g: &[f32],
+    activation: &mut [u16],
+    out: &mut [u16],
+    bad: &mut [u32],
+    a_rotated: &mut [f32],
+    a_bad: &mut [u32],
+    plain: &mut [f32],
+    plain_bad: &mut [u32],
+    rotated: &mut [f32],
+    rotated_bad: &mut [u32],
+) {
+    let width = out.len() / plain.len() / TILE;
+    let unit = ABSOLUTE_POS % REDUCE;
+    let mut forward = 0.0f32;
+    let mut forward_failures = 0u32;
+    let mut maxima = Array::<f32>::new(2usize);
+    let mut failures = Array::<u32>::new(2usize);
+    maxima[0] = 0.0;
+    maxima[1] = 0.0;
+    failures[0] = 0u32;
+    failures[1] = 0u32;
+    let mut failed = false;
+    for step in 0..4 * width / REDUCE {
+        let h = step * REDUCE + unit;
+        let start = (CUBE_POS * TILE + h / width * GROUP) * width + h % width;
+        let mut a = Array::<f32>::new(GROUP);
+        let mut d = Array::<f32>::new(GROUP);
+        for j in 0..GROUP {
+            let i = start + j * width;
+            let x = z[i];
+            let dy = g[i];
+            let t = x.clamp(-TAIL, TAIL);
+            let e = Erf::erf(t * FRAC_1_SQRT_2);
+            let b = ((-0.5f32 * t) * t).exp();
+            let up = keep(gelu(x, e), invalid(x), activation, i, a.as_mut_slice(), j);
+            let down = keep(
+                gelu_backward(x, dy, e, b),
+                invalid(x) || invalid(dy),
+                out,
+                i,
+                d.as_mut_slice(),
+                j,
+            );
+            failed = up || down || failed;
+        }
+        let (top, rejected) = screen(a.as_mut_slice(), true);
+        forward = forward.max(top);
+        forward_failures += rejected;
+        tally(
+            d.as_mut_slice(),
+            maxima.as_mut_slice(),
+            failures.as_mut_slice(),
+            true,
+        );
+    }
+    report(failed, bad, REDUCE);
+    settle(
+        forward,
+        forward_failures,
+        a_rotated,
+        a_bad,
+        CUBE_POS,
+        REDUCE,
+    );
+    settle(maxima[0], failures[0], plain, plain_bad, CUBE_POS, REDUCE);
+    settle(
+        maxima[1],
+        failures[1],
+        rotated,
+        rotated_bad,
+        CUBE_POS,
+        REDUCE,
+    );
 }
 
 #[cfg(test)]
