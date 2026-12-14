@@ -311,9 +311,10 @@ fn norm_backward(
     report(failed, bad, UNITS);
 }
 
-// ff_norm_backward and ff_gain in one pass: cube l reverses rows l, l + UNITS,
-// ... in order with unchanged row math, and keeps ff_gain's lane sums for its
-// `steps` channels per unit, so dx, g and the partials are bit-identical.
+// ff_norm_backward and the gain partials in one pass: of GAIN_LANES cubes,
+// cube l reverses rows l, l + GAIN_LANES, ... with unchanged row math, so dx
+// and g are bit-identical, and sums each of its `steps` channels per unit over
+// those rows in order.
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_norm_gain(
     x: &[u16],
@@ -386,15 +387,15 @@ fn norm_gain(
         sums[step] = 0.0;
     }
     let mut failed = false;
-    // DEPTH rows at a time keep enough loads in flight for 128 cubes. Each
-    // row's math is unchanged, and the gain sums still add rows in order.
+    // DEPTH rows at a time keep more loads in flight.
+    let lanes = CUBE_COUNT;
     let mut first = CUBE_POS;
     while first < rows {
         let mut dy = Array::<f32>::new(DEPTH * steps);
         let mut means = Array::<f32>::new(DEPTH);
         #[unroll]
         for k in 0..DEPTH {
-            let row = first + k * UNITS;
+            let row = first + k * lanes;
             let mut dot = 0.0f32;
             if row < rows {
                 let start = row * width;
@@ -414,7 +415,7 @@ fn norm_gain(
         }
         #[unroll]
         for k in 0..DEPTH {
-            let row = first + k * UNITS;
+            let row = first + k * lanes;
             if row < rows {
                 let start = row * width;
                 let a = inv[row];
@@ -439,7 +440,7 @@ fn norm_gain(
                 }
             }
         }
-        first += DEPTH * UNITS;
+        first += DEPTH * lanes;
     }
     #[unroll]
     for step in 0..steps {
@@ -449,6 +450,9 @@ fn norm_gain(
 }
 
 const DEPTH: usize = 4;
+
+// A fixed count, so every run sums dgain in the same order.
+pub(crate) const GAIN_LANES: usize = 512;
 
 // Lane l sums rows l, l + UNITS, ... of one channel, in row order. Adjacent
 // units read adjacent channels of one row: unit u of cube b serves lane
@@ -507,10 +511,18 @@ fn gain_partials(
     partials[lane * width + c] = dot;
 }
 
-// One cube per channel folds its lane sums in lane order.
+// One cube per channel folds its lane sums: unit u adds lanes u, u + UNITS,
+// ... in order, then the units sum as a cube.
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_gain_total(partials: &[f32], dgain: &mut [f32], bad: &mut [u32]) {
-    let dot = partials[ABSOLUTE_POS % UNITS * dgain.len() + CUBE_POS];
+    let width = dgain.len();
+    let mut lane = ABSOLUTE_POS % UNITS;
+    let mut dot = partials[lane * width + CUBE_POS];
+    lane += UNITS;
+    while lane < partials.len() / width {
+        dot += partials[lane * width + CUBE_POS];
+        lane += UNITS;
+    }
     let total = cube_sum(dot, UNITS);
     if UNIT_POS == 0 {
         dgain[CUBE_POS] = total;

@@ -6,7 +6,7 @@ use crate::expansion::{
     ff_tiled_gelu, ff_tiled_reverse, ff_tiled_skip, ff_totals, ff_weights,
 };
 use crate::rows::{
-    ff_add, ff_cast, ff_cast_scanned, ff_gain_total, ff_gelu, ff_gelu_backward,
+    GAIN_LANES, ff_add, ff_cast, ff_cast_scanned, ff_gain_total, ff_gelu, ff_gelu_backward,
     ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm, ff_norm_backward, ff_norm_backward_narrow,
     ff_norm_gain, ff_norm_gain_narrow, ff_norm_scanned, ff_skip,
 };
@@ -1395,10 +1395,10 @@ impl Dispatch {
             );
             return Ok(dx);
         };
-        // One cube per ff_gain lane reverses its rows and keeps the lane sums.
+        // GAIN_LANES cubes each reverse every GAIN_LANES-th row and sum its gain.
         self.write(dgain);
-        let partials = self.empty::<f32>(UNITS.strict_mul(width))?;
-        let bad = self.bad(UNITS)?;
+        let partials = self.empty::<f32>(GAIN_LANES.strict_mul(width))?;
+        let bad = self.bad(GAIN_LANES)?;
         let launch = if narrow {
             ff_norm_gain_narrow::launch
         } else {
@@ -1406,7 +1406,7 @@ impl Dispatch {
         };
         launch(
             &self.client,
-            grid(UNITS)?,
+            grid(GAIN_LANES)?,
             units,
             input::<u16>(x, n)?,
             arg(gain),
