@@ -402,7 +402,6 @@ impl Dispatch {
         )?;
         let (source, inv) = self.norm(&past, &model.history_gain, m)?;
         let (combined, cross) = read(self, &model.cross, board, Some(&source))?;
-        self.sync_writes()?;
         let ff = Feed {
             middle,
             inv: ff_inv,
@@ -432,7 +431,6 @@ impl Dispatch {
     ) -> io::Result<(TensorHandle, TensorHandle)> {
         let g = self.cast(incoming)?;
         let dz = self.down_backward(&ff.z, &w.down, &g, &grad.down, step, visit)?;
-        self.sync_writes()?;
         let (norm, _) = self.norm(&ff.middle, &w.gain, ff.inv.shape()[0])?;
         let dn = self.project_backward(&norm, &w.up, &dz, &grad.up, step, visit)?;
         let g = self.empty::<u16>(incoming.shape()[0])?;
@@ -445,7 +443,6 @@ impl Dispatch {
             Some(&grad.gain),
             Some(&g),
         )?;
-        self.sync_writes()?;
         return Ok((direct, g));
     }
 
@@ -564,7 +561,6 @@ impl Dispatch {
         };
         let parts = dn.iter().collect::<Vec<_>>();
         let dx = self.join_backward(x, gain, inv, &parts, direct, Some(dgain), None)?;
-        self.sync_writes()?;
         return Ok(dx);
     }
 
@@ -659,7 +655,6 @@ impl Dispatch {
         self.read(heads, ds, &read.k, &dq, true)?;
         self.keys(heads, ds, &read.q, &dk, true)?;
         self.keys(heads, &board.a, &feedback.dy, &dv, false)?;
-        self.sync_writes()?;
         return self.self_backward(
             &w.read,
             &grad.read,

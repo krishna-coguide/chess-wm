@@ -1066,7 +1066,6 @@ impl Dispatch {
         let activation = self.gelu(&z)?;
         let update = self.project(&activation, down, rows)?;
         let out = self.skip(x, &update)?;
-        self.sync_writes()?;
         return Ok((out, inv, z));
     }
 }
