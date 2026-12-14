@@ -1,4 +1,5 @@
 use crate::expansion::{count, invalid};
+use crate::rows::report;
 use cubecl::prelude::barrier::{Barrier, copy_async, copy_async_checked};
 use cubecl::prelude::*;
 
@@ -147,14 +148,20 @@ fn cell(slot: usize, #[comptime] n: usize, #[comptime] k: usize) -> usize {
 // column, so each pair is one aligned eight-byte word. dW tiles are whole;
 // only forward and dX rows can tail.
 #[cube]
-fn store(sums: &[Vector<f32, Const<2>>], out: &mut [f32], slot: usize, #[comptime] n: usize) {
+fn store(
+    sums: &[Vector<f32, Const<2>>],
+    out: &mut [f32],
+    offset: usize,
+    slot: usize,
+    #[comptime] n: usize,
+) {
     let len = out.len();
     let pairs = out.as_vectorized_mut().with_vector_size_mut::<Const<2>>();
     #[unroll]
     for piece in 0..4usize {
         #[unroll]
         for half in 0..2usize {
-            let at = cell(slot, n, 4 * piece + 2 * half);
+            let at = offset + cell(slot, n, 4 * piece + 2 * half);
             if at < len {
                 pairs[at / 2] = sums[2 * piece + half];
             }
@@ -264,6 +271,8 @@ const DEPTH: usize = 32;
 // Square 64 or 128 cube tiles over K32 panels with S >= 2 slots. Rows of
 // the forward and dX products may tail; dW needs whole tiles. The FP32
 // sums are the direct kernel's ascending K16 recurrence, bit for bit.
+// A split dW gives each of `splits` equal depth slices its own cubes and
+// partial product at out[slice]; ff_wide_sum adds them in slice order.
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_wide_staged(
     left: &[u16],
@@ -276,6 +285,7 @@ pub(crate) fn ff_wide_staged(
     #[comptime] dw: bool,
     #[comptime] size: usize,
     #[comptime] stages: usize,
+    #[comptime] splits: usize,
 ) {
     let define!(Bf) = comptime!(ElemType::Float(cubecl::ir::FloatKind::BF16));
     let def = cmma::MmaDefinition::<Bf, Bf, f32>::new(16usize, 8usize, 16usize);
@@ -283,8 +293,15 @@ pub(crate) fn ff_wide_staged(
     let (width, n) = comptime!(if reverse { (o, i) } else { (i, o) });
     let m = left.len() / width;
     let rows = if comptime!(dw) { o.runtime() } else { m };
-    let depth = if comptime!(dw) { m } else { width.runtime() };
-    let top = CUBE_POS / (n / size) * size;
+    let depth = if comptime!(dw) {
+        m / splits
+    } else {
+        width.runtime()
+    };
+    let tiles = rows.div_ceil(size) * (n / size);
+    let slice = CUBE_POS / tiles;
+    let base = slice * depth;
+    let top = CUBE_POS % tiles / (n / size) * size;
     let left_col = CUBE_POS % (n / size) * size;
     let (down, across) = comptime!(blocking(size));
     let plane = ABSOLUTE_POS % UNITS / 32;
@@ -309,7 +326,7 @@ pub(crate) fn ff_wide_staged(
         if next < steps {
             let dst = next % stages * span;
             let mid = dst + size * DEPTH;
-            let k = next * DEPTH;
+            let k = base + next * DEPTH;
             let a = &mut stage[dst..mid];
             panel(left, a, top, k, width, size, dw);
             let b = &mut stage[mid..dst + span];
@@ -399,12 +416,25 @@ pub(crate) fn ff_wide_staged(
     for p in 0..comptime!(down * across) {
         let slot = subplane(first, p, across, n);
         let dots = sums.as_slice();
-        store(&dots[8 * p..8 * p + 8], out, slot, n);
+        store(&dots[8 * p..8 * p + 8], out, slice * rows * n, slot, n);
         let total = fold(select(final_check(&sums, comptime!(8 * p)), 1u32, 0u32));
         if lane == 0 && slot < planes {
-            bad[slot] = total;
+            bad[slice * planes + slot] = total;
         }
     }
+}
+
+// The split dW partials of one cell, added in slice order.
+#[cube(launch, no_contraction)]
+pub(crate) fn ff_wide_sum(parts: &[f32], out: &mut [f32], bad: &mut [u32]) {
+    let i = ABSOLUTE_POS;
+    let n = out.len();
+    let mut sum = parts[i];
+    for s in 1..parts.len() / n {
+        sum += parts[s * n + i];
+    }
+    out[i] = sum;
+    report(invalid(sum), bad, UNITS);
 }
 
 // The direct product, one plane per 16x32 tile, is the bit-exact
@@ -518,21 +548,24 @@ mod tests {
         }
     }
 
-    // The trainer's staged forms: 128 squares forward and dX, 64 squares dW.
-    const STAGED: [(usize, usize, bool, bool, usize, usize); 6] = [
-        (256, 256, false, false, 128, 3),
-        (256, 256, true, false, 128, 3),
-        (256, 256, false, true, 64, 2),
-        (1024, 2048, false, false, 128, 3),
-        (2048, 1024, true, false, 128, 3),
-        (1024, 2048, false, true, 64, 2),
+    // The trainer's staged forms: 128 squares forward and dX, 64 squares dW,
+    // split into eight depth slices when the dW grid is small.
+    const STAGED: [(usize, usize, bool, bool, usize, usize, usize); 7] = [
+        (256, 256, false, false, 128, 3, 1),
+        (256, 256, true, false, 128, 3, 1),
+        (256, 256, false, true, 64, 2, 1),
+        (1024, 2048, false, false, 128, 3, 1),
+        (2048, 1024, true, false, 128, 3, 1),
+        (1024, 2048, false, true, 64, 2, 1),
+        (1024, 1024, false, true, 64, 2, 8),
     ];
 
-    fn staged(case: (usize, usize, bool, bool, usize, usize)) -> KernelDefinition {
-        let (i, o, dx, dw, size, stages) = case;
+    fn staged(case: (usize, usize, bool, bool, usize, usize, usize)) -> KernelDefinition {
+        let (i, o, dx, dw, size, stages, splits) = case;
         let (settings, device, target) = test_support::setup(128);
         let kernel = ff_wide_staged::FfWideStaged::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, i, o, dx, dw, size, stages,
+            splits,
         );
         return define_kernel(&kernel).unwrap();
     }

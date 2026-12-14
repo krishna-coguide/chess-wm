@@ -9,7 +9,7 @@ use crate::rows::{
     ff_add, ff_cast, ff_cast_scanned, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward,
     ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm, ff_norm_backward, ff_norm_scanned, ff_skip,
 };
-use crate::wide::ff_wide_staged;
+use crate::wide::{ff_wide_staged, ff_wide_sum};
 use cubecl::bytes::Bytes;
 use cubecl::features::{MmaConfig, ScaledMmaConfig};
 use cubecl::future::block_on;
@@ -919,6 +919,8 @@ impl Dispatch {
 
     // Whole 128-column tiles take the staged product (rows may tail); dW
     // takes whole 64x64 tiles. Every Pilot and XL projection qualifies.
+    // A dW with less than about 2048 cubes of 64x64 tiles splits its depth
+    // into up to sixteen slices, added in slice order by ff_wide_sum.
     pub(crate) fn wide(
         &mut self,
         w: &Projection,
@@ -937,14 +939,25 @@ impl Dispatch {
         } else {
             return Err(ErrorKind::InvalidInput.into());
         };
-        let bad = self.bad(rows.div_ceil(16).strict_mul(cols / 32))?;
+        let depth = left.shape()[0] / w.o;
+        let mut splits = 1;
+        while dw && splits < 16 && tiles * splits < 2048 && depth.is_multiple_of(64 * splits) {
+            splits *= 2;
+        }
+        let planes = rows.div_ceil(16).strict_mul(cols / 32);
+        let bad = self.bad(planes.strict_mul(splits))?;
+        let parts = if splits > 1 {
+            self.empty::<f32>(out.shape()[0].strict_mul(splits))?
+        } else {
+            out.clone()
+        };
         ff_wide_staged::launch(
             &self.client,
-            grid(tiles)?,
+            grid(tiles.strict_mul(splits))?,
             CubeDim::new_1d(128),
             arg(left),
             arg(right),
-            arg(out),
+            arg(&parts),
             arg(&bad),
             w.i,
             w.o,
@@ -952,7 +965,20 @@ impl Dispatch {
             dw,
             size,
             stages,
+            splits,
         );
+        if splits > 1 {
+            let n = out.shape()[0];
+            let bad = self.bad(n / 128)?;
+            ff_wide_sum::launch(
+                &self.client,
+                grid(n / 128)?,
+                CubeDim::new_1d(128),
+                arg(&parts),
+                arg(out),
+                arg(&bad),
+            );
+        }
         return Ok(());
     }
 

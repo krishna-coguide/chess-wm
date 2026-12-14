@@ -3,8 +3,8 @@ use crate::rows::{
     ff_cast, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
 };
 use crate::test_support::{self, Trial, arg, grid};
-use crate::wide::ff_wide_staged;
 use crate::wide::test_support::ff_wide;
+use crate::wide::{ff_wide_staged, ff_wide_sum};
 use cubecl::e2m1;
 use cubecl::features::ScaledMmaConfig;
 use cubecl::std::tensor::TensorHandle;
@@ -624,6 +624,120 @@ fn tiles_on_sm120() {
     });
 }
 
+// A split dW gives each depth slice the unsplit product of that slice, bit
+// for bit, and ff_wide_sum adds them in slice order. A NaN in one slice
+// reaches the summed status.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn split_wide_on_sm120() {
+    test_support::on_cuda(|client| {
+        let (i, o, m, splits) = (256usize, 128usize, 4096usize, 8usize);
+        let mut seed = 7u32;
+        let mut draw = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            0x3e80u16.strict_add(u16::try_from(seed >> 24).unwrap())
+        };
+        let g: Vec<u16> = (0..m * o).map(|_| draw()).collect();
+        let x: Vec<u16> = (0..m * i).map(|_| draw()).collect();
+        let cells = o * i;
+        let tiles = (o / 64) * (i / 64);
+        let planes = (o / 16) * (i / 32);
+        let dw = |trial: &mut Trial, g: &TensorHandle, x: &TensorHandle, splits: usize| {
+            let out = trial.upload(vec![f32::NAN; splits * cells]);
+            let bad = trial.upload(vec![u32::MAX; splits * planes]);
+            trial.wait();
+            ff_wide_staged::launch(
+                &client,
+                grid(splits * tiles),
+                CubeDim::new_1d(128),
+                arg(g),
+                arg(x),
+                arg(&out),
+                arg(&bad),
+                i,
+                o,
+                false,
+                true,
+                64usize,
+                2usize,
+                splits,
+            );
+            assert!(trial.read::<u32>(&bad).iter().all(|&v| v == 0));
+            trial.read::<f32>(&out)
+        };
+        for poison in [false, true] {
+            let mut g = g.clone();
+            if poison {
+                g[5 * (m / splits) * o + 3] = 0x7fc0;
+            }
+            let mut trial = Trial::new(client.clone());
+            let depth = m / splits;
+            let mut expected = Vec::new();
+            for s in 0..splits {
+                let gs = trial.upload(g[s * depth * o..(s + 1) * depth * o].to_vec());
+                let xs = trial.upload(x[s * depth * i..(s + 1) * depth * i].to_vec());
+                if poison && s == 5 {
+                    expected.extend(vec![f32::NAN; cells]);
+                    continue;
+                }
+                expected.extend(dw(&mut trial, &gs, &xs, 1));
+            }
+            let (gh, xh) = (trial.upload(g.clone()), trial.upload(x.clone()));
+            let out = trial.upload(vec![f32::NAN; splits * cells]);
+            let bad = trial.upload(vec![u32::MAX; splits * planes]);
+            let total = trial.upload(vec![f32::NAN; cells]);
+            let summed = trial.upload(vec![u32::MAX; cells / 128]);
+            trial.wait();
+            ff_wide_staged::launch(
+                &client,
+                grid(splits * tiles),
+                CubeDim::new_1d(128),
+                arg(&gh),
+                arg(&xh),
+                arg(&out),
+                arg(&bad),
+                i,
+                o,
+                false,
+                true,
+                64usize,
+                2usize,
+                splits,
+            );
+            ff_wide_sum::launch(
+                &client,
+                grid(cells / 128),
+                CubeDim::new_1d(128),
+                arg(&out),
+                arg(&total),
+                arg(&summed),
+            );
+            let parts = trial.read::<f32>(&out);
+            let status = trial.read::<u32>(&bad);
+            let sums = trial.read::<f32>(&total);
+            let flags = trial.read::<u32>(&summed);
+            if poison {
+                assert!(status[5 * planes..6 * planes].iter().any(|&v| v > 0));
+                assert!(flags.iter().any(|&v| v > 0));
+                assert!(status[..5 * planes].iter().all(|&v| v == 0));
+                continue;
+            }
+            for (j, (p, q)) in parts.iter().zip(&expected).enumerate() {
+                assert_eq!(p.to_bits(), q.to_bits(), "part cell {j}");
+            }
+            assert!(status.iter().all(|&v| v == 0) && flags.iter().all(|&v| v == 0));
+            for c in 0..cells {
+                let mut sum = expected[c];
+                for s in 1..splits {
+                    sum += expected[s * cells + c];
+                }
+                assert_eq!(sums[c].to_bits(), sum.to_bits(), "sum cell {c}");
+            }
+            println!("split dW i={i} o={o} m={m} splits={splits} poison={poison}: ok");
+        }
+    });
+}
+
 struct Pack {
     codes: TensorHandle,
     scales: TensorHandle,
@@ -977,6 +1091,7 @@ fn pilot_time(client: Client) {
             dw,
             size,
             stages,
+            1usize,
         );
         out
     };
@@ -1452,6 +1567,7 @@ fn staged_wide_on_sm120() {
                     dw,
                     staged.1,
                     staged.2,
+                    1usize,
                 );
                 trial.wait();
                 let [r0, r1] = [&y0, &y1].map(|y| trial.read::<f32>(y));
