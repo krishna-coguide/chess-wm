@@ -407,8 +407,15 @@ impl Dispatch {
         let uw = self.cast(&projected)?;
         let cells = roots.strict_mul(MOVE_COUNT);
         let logits = self.empty::<f32>(cells)?;
-        let (grid, units, bad) = self.owners(cells)?;
-        policy::scores::launch(&self.client, grid, units, arg(&uw), arg(&logits), arg(&bad));
+        let bad = self.bad(roots)?;
+        policy::scores::launch(
+            &self.client,
+            dispatch::grid(roots)?,
+            CubeDim::new_1d(128),
+            arg(&uw),
+            arg(&logits),
+            arg(&bad),
+        );
         return Ok(Forward {
             events,
             bounds,
@@ -438,11 +445,11 @@ impl Dispatch {
         self.sync_writes()?;
         self.write(logits);
         let losses = self.empty::<f32>(roots)?;
-        let (grid, units, bad) = self.owners(roots)?;
+        let bad = self.bad(roots)?;
         policy::loss::launch(
             &self.client,
-            grid,
-            units,
+            dispatch::grid(roots)?,
+            CubeDim::new_1d(128),
             arg(targets),
             input::<f32>(logits, roots.strict_mul(MOVE_COUNT))?,
             arg(&losses),
@@ -503,30 +510,20 @@ impl Dispatch {
         uw: &TensorHandle,
         roots: u32,
     ) -> io::Result<TensorHandle> {
-        let cells = p.shape()[0];
-        let g = self.empty::<u16>(cells)?;
-        let (grid, units, bad) = self.owners(cells)?;
-        policy::error::launch(
-            &self.client,
-            grid,
-            units,
-            arg(targets),
-            arg(p),
-            arg(&g),
-            arg(&bad),
-            roots,
-        );
-        let n = uw.shape()[0];
-        let duw = self.empty::<f32>(n)?;
-        let (grid, units, bad) = self.owners(n)?;
+        let boards = targets.shape()[0];
+        input::<f32>(p, boards.strict_mul(MOVE_COUNT))?;
+        let duw = self.empty::<f32>(uw.shape()[0])?;
+        let bad = self.bad(boards)?;
         policy::policy_backward::launch(
             &self.client,
-            grid,
-            units,
+            dispatch::grid(boards)?,
+            CubeDim::new_1d(128),
+            arg(targets),
+            arg(p),
             arg(uw),
-            arg(&g),
             arg(&duw),
             arg(&bad),
+            roots,
         );
         self.sync_writes()?;
         return Ok(duw);

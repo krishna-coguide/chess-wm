@@ -6,10 +6,12 @@ use crate::expansion::{
     ff_tiled_gelu, ff_tiled_reverse, ff_tiled_skip, ff_totals, ff_weights,
 };
 use crate::rows::{
-    ff_add, ff_cast, ff_cast_scanned, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward,
-    ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm, ff_norm_backward, ff_norm_scanned, ff_skip,
+    ff_add, ff_cast, ff_cast_scanned, ff_gain, ff_gain_total, ff_gelu_backward_scanned,
+    ff_gelu_scanned, ff_norm, ff_norm_backward, ff_norm_scanned, ff_skip,
 };
-use crate::wide::ff_wide_staged;
+use crate::wide::{
+    ff_wide_cast, ff_wide_gelu, ff_wide_reverse, ff_wide_skip, ff_wide_staged, ff_wide_sum,
+};
 use cubecl::bytes::Bytes;
 use cubecl::features::{MmaConfig, ScaledMmaConfig};
 use cubecl::future::block_on;
@@ -430,6 +432,30 @@ impl Then<'_> {
     // Whether the FP32 product is a result.
     fn keeps(self) -> bool {
         return matches!(self, Then::Keep | Then::Gelu(..));
+    }
+}
+
+// What a staged wide product stores: its FP32 values, their BF16 copy,
+// BF16 X plus them, FP32 Z with its BF16 activation, or from dA and the
+// saved Z the rebuilt activation and dZ.
+#[derive(Clone, Copy)]
+pub(crate) enum Wide<'a> {
+    Keep(&'a TensorHandle),
+    Cast(&'a TensorHandle),
+    Skip(&'a TensorHandle, &'a TensorHandle),
+    Gelu(&'a TensorHandle, &'a TensorHandle),
+    Reverse(&'a TensorHandle, &'a TensorHandle, &'a TensorHandle),
+}
+
+impl<'a> Wide<'a> {
+    // The epilogue for what becomes of a product kept in `out`.
+    fn after(then: Then<'a>, out: &'a TensorHandle) -> io::Result<Self> {
+        return match then {
+            Then::Keep => Ok(Wide::Keep(out)),
+            Then::Cast(bf16) => Ok(Wide::Cast(bf16)),
+            Then::Skip(x, bf16) => Ok(Wide::Skip(x, bf16)),
+            Then::Gelu(..) | Then::Reverse(..) => Err(ErrorKind::InvalidInput.into()),
+        };
     }
 }
 
@@ -946,17 +972,24 @@ impl Dispatch {
 
     // Whole 128-column tiles take the staged product (rows may tail); dW
     // takes whole 64x64 tiles. Every Pilot and XL projection qualifies.
+    // A dW with less than about 2048 cubes of 64x64 tiles splits its depth
+    // into up to sixteen slices, added in slice order by ff_wide_sum.
     pub(crate) fn wide(
         &mut self,
         w: &Projection,
         left: &TensorHandle,
         right: &TensorHandle,
-        out: &TensorHandle,
+        store: Wide,
         dx: bool,
         dw: bool,
     ) -> io::Result<()> {
         let cols = if dx || dw { w.i } else { w.o };
-        let rows = out.shape()[0] / cols;
+        let target = match store {
+            Wide::Keep(out) | Wide::Cast(out) | Wide::Skip(_, out) | Wide::Gelu(out, _) => out,
+            Wide::Reverse(_, _, dz) => dz,
+        };
+        let cells = target.shape()[0];
+        let rows = cells / cols;
         let (tiles, size, stages) = if dw && rows.is_multiple_of(64) && cols.is_multiple_of(64) {
             ((rows / 64).strict_mul(cols / 64), 64, 2)
         } else if !dw && cols.is_multiple_of(128) {
@@ -964,14 +997,92 @@ impl Dispatch {
         } else {
             return Err(ErrorKind::InvalidInput.into());
         };
-        let bad = self.bad(rows.div_ceil(16).strict_mul(cols / 32))?;
+        let planes = rows.div_ceil(16).strict_mul(cols / 32);
+        let units = CubeDim::new_1d(128);
+        let [a, b] = [left, right].map(arg);
+        let Wide::Keep(out) = store else {
+            if dw {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let bad = self.bad(planes)?;
+            let flags = self.bad(planes)?;
+            let tiles = grid(tiles)?;
+            match store {
+                Wide::Cast(out) => ff_wide_cast::launch(
+                    &self.client,
+                    tiles,
+                    units,
+                    a,
+                    b,
+                    arg(out),
+                    arg(&bad),
+                    arg(&flags),
+                    w.i,
+                    w.o,
+                    dx,
+                ),
+                Wide::Skip(x, out) => ff_wide_skip::launch(
+                    &self.client,
+                    tiles,
+                    units,
+                    a,
+                    b,
+                    input::<u16>(x, cells)?,
+                    arg(out),
+                    arg(&bad),
+                    arg(&flags),
+                    w.i,
+                    w.o,
+                ),
+                Wide::Gelu(z, activation) => ff_wide_gelu::launch(
+                    &self.client,
+                    tiles,
+                    units,
+                    a,
+                    b,
+                    arg(z),
+                    input::<u16>(activation, cells)?,
+                    arg(&bad),
+                    arg(&flags),
+                    w.i,
+                    w.o,
+                ),
+                Wide::Reverse(z, activation, dz) => ff_wide_reverse::launch(
+                    &self.client,
+                    tiles,
+                    units,
+                    a,
+                    b,
+                    input::<f32>(z, cells)?,
+                    input::<u16>(activation, cells)?,
+                    arg(dz),
+                    arg(&bad),
+                    arg(&flags),
+                    w.i,
+                    w.o,
+                ),
+                Wide::Keep(_) => {}
+            }
+            return Ok(());
+        };
+        let depth = left.shape()[0] / w.o;
+        let mut splits = 1;
+        while dw && splits < 16 && tiles * splits < 2048 && depth.is_multiple_of(64 * splits) {
+            splits *= 2;
+        }
+        let bad = self.bad(planes.strict_mul(splits))?;
+        let parts = if splits > 1 {
+            self.empty::<f32>(cells.strict_mul(splits))?
+        } else {
+            out.clone()
+        };
         ff_wide_staged::launch(
             &self.client,
-            grid(tiles)?,
-            CubeDim::new_1d(128),
-            arg(left),
-            arg(right),
-            arg(out),
+            grid(tiles.strict_mul(splits))?,
+            units,
+            a,
+            b,
+            arg(&parts),
             arg(&bad),
             w.i,
             w.o,
@@ -979,7 +1090,19 @@ impl Dispatch {
             dw,
             size,
             stages,
+            splits,
         );
+        if splits > 1 {
+            let bad = self.bad(cells / 128)?;
+            ff_wide_sum::launch(
+                &self.client,
+                grid(cells / 128)?,
+                units,
+                arg(&parts),
+                arg(out),
+                arg(&bad),
+            );
+        }
         return Ok(());
     }
 
@@ -1015,8 +1138,7 @@ impl Dispatch {
                 let (outer, pack) = packed.as_ref().expect("X is packed");
                 self.product(pack, outer, weight, scale, &out, w.i, w.o, 0, then)?;
             } else {
-                self.wide(w, x, &w.weight, &out, false, false)?;
-                self.then(&out, then)?;
+                self.wide(w, x, &w.weight, Wide::after(then, &out)?, false, false)?;
             }
             if then.keeps() {
                 result.push(out);
@@ -1083,19 +1205,8 @@ impl Dispatch {
         if w.native.is_none() {
             let g = self.cast(incoming)?;
             let draw = self.draw(w, &g, dw, rows, step, visit)?;
-            let da = self.input_backward(w, &g, rows, draw.as_ref(), None, Then::Keep)?;
-            let da = da.ok_or(ErrorKind::InvalidData)?;
-            let bad = self.bad(n / UNITS)?;
-            ff_gelu_backward::launch(
-                &self.client,
-                grid(n / UNITS)?,
-                CubeDim::new_1d(threads(UNITS)),
-                input::<f32>(z, n)?,
-                input::<f32>(&da, n)?,
-                arg(&activation),
-                arg(&dz),
-                arg(&bad),
-            );
+            let reverse = Wide::Reverse(z, &activation, &dz);
+            self.wide(w, &g, &w.weight, reverse, true, false)?;
             w.check(&activation, rows)?;
             let rotation = (&mut None, None, None);
             self.weight_backward(&activation, w, &g, dw, draw.as_ref(), rotation)?;
@@ -1149,8 +1260,7 @@ impl Dispatch {
             let (sg, pg) = self.pack_rows(g, rows / 64, false, Some(draw), scan)?;
             self.product(&pg, &sg, transpose, scale, &dx, w.o, w.i, 0, then)?;
         } else {
-            self.wide(w, g, &w.weight, &dx, true, false)?;
-            self.then(&dx, then)?;
+            self.wide(w, g, &w.weight, Wide::after(then, &dx)?, true, false)?;
         }
         return Ok(then.keeps().then_some(dx));
     }
@@ -1175,7 +1285,7 @@ impl Dispatch {
         let len = i.strict_mul(o);
         self.write(dw);
         let Some(draw) = draw else {
-            return self.wide(w, g, x, dw, false, true);
+            return self.wide(w, g, x, Wide::Keep(dw), false, true);
         };
         let boards = x.shape()[0] / i / 64;
         // dW has a different reduction axis. Rotate both original BF16
@@ -1291,21 +1401,6 @@ impl Dispatch {
             arg(&scans[1].1),
         );
         return Ok((out, scans));
-    }
-
-    pub(crate) fn gelu(&mut self, z: &TensorHandle) -> io::Result<TensorHandle> {
-        let n = z.shape()[0];
-        let activation = self.empty::<u16>(n)?;
-        let bad = self.bad(n / UNITS)?;
-        ff_gelu::launch(
-            &self.client,
-            grid(n / UNITS)?,
-            CubeDim::new_1d(threads(UNITS)),
-            arg(z),
-            arg(&activation),
-            arg(&bad),
-        );
-        return Ok(activation);
     }
 
     pub(crate) fn norm_backward(
@@ -1454,8 +1549,11 @@ impl Dispatch {
             let z = z.pop().ok_or(ErrorKind::InvalidData)?;
             (z, activation, Some(scan))
         } else {
-            let z = self.project(&normalized, up, rows)?;
-            let activation = self.gelu(&z)?;
+            up.check(&normalized, rows)?;
+            let z = self.empty::<f32>(rows.strict_mul(up.o))?;
+            let activation = self.empty::<u16>(rows.strict_mul(up.o))?;
+            let gelu = Wide::Gelu(&z, &activation);
+            self.wide(up, &normalized, &up.weight, gelu, false, false)?;
             (z, activation, None)
         };
         let out = self.empty::<u16>(x.shape()[0])?;
