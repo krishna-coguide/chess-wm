@@ -91,8 +91,7 @@ pub fn read_write_uci(
             ["go", ..] => {
                 let (game, record) = position.take().ok_or(ErrorKind::InvalidInput)?;
                 let scores = d.read_scores(&model, record)?;
-                // Report and release the pool each move: engines share the card.
-                memory(true)?;
+                memory(false)?;
                 // Scores are checked finite, so None means no legal move.
                 match game::choose(&game, &scores) {
                     Some(mv) => writeln!(output, "bestmove {mv}")?,

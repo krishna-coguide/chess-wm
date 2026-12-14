@@ -213,9 +213,8 @@ pub(super) fn read_masters(path: &Path) -> io::Result<Vec<f32>> {
     let room = bytes.saturating_sub(values(Size::Xl).strict_mul(size_of::<f32>()));
     let mut input = BufReader::new(file);
     read_header(&mut input, room)?;
-    let mut masters = read_payload(&mut input, Size::Xl)?;
-    masters.truncate(layout(Size::Xl).values);
-    return Ok(masters);
+    let values = read_payload(&mut input, Size::Xl)?;
+    return Ok(values[..layout(Size::Xl).values].to_vec());
 }
 
 #[cfg(test)]

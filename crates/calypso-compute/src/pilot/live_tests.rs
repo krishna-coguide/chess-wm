@@ -510,18 +510,14 @@ fn uci() {
         let mut input = String::from("uci\nisready\nucinewgame\n");
         let mut expected = String::from("id name Calypso XL\nid author chess-wm\nuciok\nreadyok\n");
         let (rows, _) = rows.as_chunks::<MOVE_COUNT>();
-        for (t, (row, text)) in (0..).zip(rows.iter().zip(line.split_whitespace())) {
-            let played = line.split_whitespace().take(t).collect::<Vec<_>>();
-            writeln!(
-                input,
-                "position startpos moves {}\ngo wtime 1 btime 1",
-                played.join(" ")
-            )
-            .unwrap();
+        let mut played = String::new();
+        for (row, text) in rows.iter().zip(line.split_whitespace()) {
+            writeln!(input, "position startpos moves{played}\ngo wtime 1 btime 1").unwrap();
             let mv = game::choose(&game, row).unwrap();
             writeln!(expected, "bestmove {mv}").unwrap();
             let next = game::parse_uci(&game, text).unwrap();
             game::play(&mut game, next).unwrap();
+            write!(played, " {text}").unwrap();
         }
         input.push_str("quit\n");
         let mut output = Vec::new();

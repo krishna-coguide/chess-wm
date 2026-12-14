@@ -351,7 +351,9 @@ control its `UCI_Elo` is calibrated at (anchored to CCRL 40/4, see the
 Calypso gets a day plus a minute per move and never needs it. Concurrency
 defaults to 6 games. The result lines (wins, draws, losses, points and Elo
 difference with a 95% interval) go to stdout, the games to `match.pgn`
-and engine traffic with each Calypso move's CUDA pool size to `match.log`.
+and all engine traffic to `match.log` (about 0.5 GB per 400 games).
+Calypso uses CUDA device 0: run matches on a card the training run does
+not use.
 
 Ladder: 20 pairs at `UCI_Elo` 1500, 2000 and 2500 with the ladder book.
 When the 2500 score is at least 40%, play 200 pairs at 2500 with the
@@ -365,11 +367,11 @@ both hashes:
 curl -fLO https://github.com/official-stockfish/books/raw/37751b08db745aa02babfa74056dd1168b9da803/8moves_v3.pgn.zip
 echo '7e1e9dd118b4bb97d8a8b5b8a790c86e21f8509d59a27d2883767d94477be02e  8moves_v3.pgn.zip' | sha256sum -c
 unzip -p 8moves_v3.pgn.zip | tr -d '\r' > book.pgn
-awk -v RS= -v ORS='\n\n' 'NR % 100 == 1 && NR <= 2000' book.pgn > ladder.pgn
-awk -v RS= -v ORS='\n\n' 'NR % 100 == 51 && NR <= 20000' book.pgn > confirm.pgn
+awk -v RS= -v ORS='\n\n' 'NR % 2 { tags = $0; next } { n = NR / 2 } n % 100 == 1 && n <= 2000 { print tags; print }' book.pgn > ladder.pgn
+awk -v RS= -v ORS='\n\n' 'NR % 2 { tags = $0; next } { n = NR / 2 } n % 100 == 51 && n <= 20000 { print tags; print }' book.pgn > confirm.pgn
 sha256sum -c <<'EOF'
-fbc777dd2ac6440835c0e5a4443192bb611c5af3b32092ea5cee06db57bbdbb7  ladder.pgn
-2564577e950ea615ef536576a2c1027a72932e03e1402d0b8e449b90899d5cef  confirm.pgn
+46c2adb480d1146d58c2f8b2ee3324524fa546ae7b8218a80d2fc217bbd86670  ladder.pgn
+88329c5c03b982a2a8426979b30d921472ea4872f1e7da7953514a01da7dfa4d  confirm.pgn
 EOF
 ```
 
