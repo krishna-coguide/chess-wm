@@ -284,28 +284,50 @@ pub(crate) fn attn_backward(layout: &[u32], a: &[f32], z: &mut [f32], bad: &mut 
     }
 }
 
+// Partial stripes have the dS layout [stripe, query, head, key]. Adjacent
+// units read adjacent keys; successive reads skip a full set of stripes.
 #[cube]
-fn displacement(ds: &[f32], heads: usize, cell: usize, prior: f32) -> f32 {
-    let head = cell / OFFSETS;
-    let offset = cell % OFFSETS;
-    let mut sum = prior;
-    for row in 0..ds.len() / (heads * KEYS) {
-        let square = row % KEYS;
-        let rank = square / 8 + offset / 15;
-        let file = square % 8 + offset % 15;
-        if rank >= 7 && file >= 7 && rank < 15 && file < 15 {
-            let key = (rank - 7) * 8 + (file - 7);
-            sum += ds[(row * heads + head) * KEYS + key];
-        }
+fn stripe_sum(values: &[f32], first: usize, stride: usize) -> f32 {
+    let mut sum = 0.0f32;
+    let mut i = first;
+    while i < values.len() {
+        sum += values[i];
+        i += stride;
     }
     return sum;
 }
 
 #[cube(launch, no_contraction)]
-pub(crate) fn attn_displacement(ds: &[f32], grad: &mut [f32], bad: &mut [u32]) {
+pub(crate) fn attn_shift_parts(ds: &[f32], parts: &mut [f32]) {
     let cell = ABSOLUTE_POS;
-    if cell < bad.len() {
-        let sum = displacement(ds, grad.len() / OFFSETS, cell, grad[cell]);
+    parts[cell] = stripe_sum(ds, cell, parts.len());
+}
+
+#[cube]
+fn shift_square(parts: &[f32], heads: usize, cell: usize, square: usize) -> f32 {
+    let offset = cell % OFFSETS;
+    let rank = square / 8 + offset / 15;
+    let file = square % 8 + offset % 15;
+    let mut sum = 0.0f32;
+    if rank >= 7 && file >= 7 && rank < 15 && file < 15 {
+        let key = (rank - 7) * 8 + (file - 7);
+        let first = (square * heads + cell / OFFSETS) * KEYS + key;
+        sum = stripe_sum(parts, first, KEYS * heads * KEYS);
+    }
+    return sum;
+}
+
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_shift(parts: &[f32], grad: &mut [f32], bad: &mut [u32]) {
+    let cell = CUBE_POS;
+    let square = ABSOLUTE_POS % KEYS;
+    let mut slots = Shared::<[f32]>::new_slice(KEYS);
+    slots[square] = shift_square(parts, grad.len() / OFFSETS, cell, square);
+    sync_cube();
+    if square == 0 {
+        // Only adds separate each partial from this check: NaN and infinity
+        // cannot disappear. Add earlier calls once, after all 64 squares.
+        let sum = grad[cell] + stripe_sum(slots.as_slice(), 0usize, 1usize);
         grad[cell] = sum;
         bad[cell] = select(invalid(sum), 1u32, 0u32);
     }
@@ -459,14 +481,64 @@ mod tests {
         ds[63] = 1.0;
         let uniform = [1.0 / 64.0; KEYS];
         assert_eq!(feedback(&uniform, &mut ds[0..KEYS], KEYS), 0);
+        // One board is one stripe: attn_shift's fold over squares.
+        let shift = |ds: &[f32], cell| {
+            let sums: Vec<_> = (0..KEYS)
+                .map(|square| shift_square(ds, 4, cell, square))
+                .collect();
+            stripe_sum(&sums, 0, 1)
+        };
         for (offset, expected) in [(224, 63.0f32), (112, -1.0), (0, 0.0)] {
-            let sum = displacement(&ds, 4, offset, 0.0);
+            let sum = shift(&ds, offset);
             assert_eq!(sum.to_bits(), (expected / 4096.0).to_bits(), "{offset}");
         }
         // f3 -> e5 in head one, with a previous contribution to the same cell.
         ds[(21 * 4 + 1) * KEYS + 36] = z[1];
-        let sum = displacement(&ds, 4, 366, delta);
+        let sum = delta + shift(&ds, 366);
         assert_eq!(sum.to_bits(), (2.0 * delta).to_bits());
+    }
+
+    #[test]
+    fn parallel_shifts() {
+        // The two stripes span 33 and 32 boards. In head one, f3 -> e5 and
+        // a2 -> a4 have different files; g3 -> f5 shares the first offset.
+        const BOARD: usize = KEYS * 4 * KEYS;
+        let mut ds = vec![0.0; 65 * BOARD];
+        let first = (21 * 4 + 1) * KEYS + 36;
+        ds[first] = 16_777_216.0;
+        ds[BOARD + first] = 1.0;
+        ds[64 * BOARD + first] = -16_777_216.0;
+        ds[(22 * 4 + 1) * KEYS + 37] = 2.0;
+        ds[(8 * 4 + 1) * KEYS + 24] = -4.0;
+        ds[63] = f32::INFINITY;
+        let parts: Vec<_> = (0..2 * BOARD)
+            .map(|i| stripe_sum(&ds, i, 2 * BOARD))
+            .collect();
+        // Opposite powers cancel in stripe zero before adding stripe one's 1.
+        for (cell, expected) in [(366, 3.0f32), (367, -4.0), (141, 0.0), (224, f32::INFINITY)] {
+            let sums: Vec<_> = (0..KEYS)
+                .map(|square| shift_square(&parts, 4, cell, square))
+                .collect();
+            let total = stripe_sum(&sums, 0, 1);
+            assert_eq!(total.to_bits(), expected.to_bits(), "{cell}");
+        }
+        for definition in shifts() {
+            let errors = definition.body.pop_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    fn shifts() -> [KernelDefinition; 2] {
+        use crate::test_support::{BUFFER, setup};
+
+        let (settings, device, target) = setup(256);
+        let parts = attn_shift_parts::AttnShiftParts::new(settings, device, target, BUFFER, BUFFER);
+        let (settings, device, target) = setup(64);
+        let shift = attn_shift::AttnShift::new(settings, device, target, BUFFER, BUFFER, BUFFER);
+        return [
+            define_kernel(&parts).unwrap(),
+            define_kernel(&shift).unwrap(),
+        ];
     }
 
     #[test]
@@ -525,15 +597,11 @@ mod tests {
             &[ReadOnly, ReadOnly, ReadWrite, WriteOnly],
         );
 
-        let (settings, device, target) = setup(64);
-        let displacement = attn_displacement::AttnDisplacement::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER,
-        );
-        println!("attn_displacement units=64");
-        compile(
-            define_kernel(&displacement).unwrap(),
-            &[ReadOnly, ReadWrite, WriteOnly],
-        );
+        let [parts, shift] = shifts();
+        println!("attn_shift_parts units=256");
+        compile(parts, &[ReadOnly, WriteOnly]);
+        println!("attn_shift units=64");
+        compile(shift, &[ReadOnly, ReadWrite, WriteOnly]);
     }
 
     #[cfg(feature = "cuda")]
