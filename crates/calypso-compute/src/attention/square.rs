@@ -363,6 +363,50 @@ fn add_f32(values: &mut Array<f32>, extra: &[f32], target: usize) {
     }
 }
 
+// The prepare map: tanh of the centered shifted scores. A row sum past FP32
+// range would saturate the map, so the centered scores are probed.
+#[cube]
+fn centered_tanh(a: &Array<f32>, t: &mut Array<f32>) -> f32 {
+    let mut probe = 0.0f32;
+    #[unroll]
+    for row in 0..2usize {
+        let mut total = 0.0f32;
+        #[unroll]
+        for j in 0..16usize {
+            total += a[row * 16 + j];
+        }
+        let mean = sum(total) / 64.0;
+        #[unroll]
+        for j in 0..16usize {
+            let i = row * 16 + j;
+            let centered = a[i] - mean;
+            probe += centered * 0.0;
+            t[i] = centered.tanh();
+        }
+    }
+    return probe;
+}
+
+// The map gradient H through tanh, centered per row.
+#[cube]
+fn through_map(t: &mut Array<f32>, h: &[f32], base: usize, width: usize) {
+    #[unroll]
+    for row in 0..2usize {
+        let mut total = 0.0f32;
+        #[unroll]
+        for j in 0..16usize {
+            let i = row * 16 + j;
+            t[i] = h[base + rest(width, i)] * (1.0 - t[i] * t[i]);
+            total += t[i];
+        }
+        let mean = sum(total) / 64.0;
+        #[unroll]
+        for j in 0..16usize {
+            t[row * 16 + j] -= mean;
+        }
+    }
+}
+
 // Each cube's in-order board sum of FP32 dS, in the dS layout
 // [stripe, query, head, key] for attn_shift.
 #[cube]
@@ -593,6 +637,54 @@ pub(crate) fn attn_square_route(
     report(invalid(probe), bad, UNITS);
 }
 
+// The prepare block: every head also writes its BF16 map. Backward replays
+// the map from the scores instead of a saved FP32 copy.
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_square_prepare(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    shift: &[f32],
+    map: &mut [u16],
+    y: &mut [u16],
+    bad: &mut [u32],
+) {
+    let heads = shift.len() / OFFSETS;
+    let width = heads * CHANNELS;
+    let head = CUBE_POS % heads;
+    let stripes = CUBE_COUNT / heads;
+    let boards = y.len() / (KEYS * width);
+    let mut stage = Shared::<[u16]>::new_aligned_slice(3 * PADDED, 16usize);
+    let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
+    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    table(shift, head, slots.as_mut_slice());
+    let mut probe = 0.0f32;
+    let mut board = CUBE_POS / heads;
+    while board < boards {
+        let first = board * KEYS * width + head * CHANNELS;
+        let base = row_base(first, width);
+        let mut a = Array::<f32>::new(32usize);
+        probe += scores(
+            q,
+            k,
+            v,
+            first,
+            width,
+            stage.as_mut_slice(),
+            &landed,
+            slots.as_slice(),
+            &mut a,
+        );
+        let mut t = Array::<f32>::new(32usize);
+        probe += centered_tanh(&a, &mut t);
+        probe += store_bf16(&t, map, base, width);
+        probe += softmax_rows(&mut a);
+        probe += read(&a, stage.as_slice(), &landed, y, base, width);
+        board += stripes;
+    }
+    report(invalid(probe), bad, UNITS);
+}
+
 // Panels Q, K, V. Shifted scores of one board; V keeps landing meanwhile.
 #[cube]
 fn scores(
@@ -707,6 +799,79 @@ pub(crate) fn attn_square_backward(
             row_base(first, width),
             width,
         );
+        board += stripes;
+    }
+    let base = row_base(stripe * KEYS * width + head * CHANNELS, width);
+    probe += store_parts(&total, parts, base, width);
+    report(invalid(probe), bad, UNITS);
+}
+
+// As attn_square_backward for the prepare block. Every head adds the map
+// gradient H through its replayed map after the softmax reverse.
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_square_prepare_backward(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    shift: &[f32],
+    h: &[f32],
+    dy: &[u16],
+    dq: &mut [u16],
+    dk: &mut [u16],
+    dv: &mut [u16],
+    parts: &mut [f32],
+    bad: &mut [u32],
+) {
+    let heads = shift.len() / OFFSETS;
+    let width = heads * CHANNELS;
+    let head = CUBE_POS % heads;
+    let stripe = CUBE_POS / heads;
+    let stripes = CUBE_COUNT / heads;
+    let boards = dq.len() / (KEYS * width);
+    let mut stage = Shared::<[u16]>::new_aligned_slice(4 * PADDED, 16usize);
+    let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
+    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    table(shift, head, slots.as_mut_slice());
+    let mut probe = 0.0f32;
+    let mut total = Array::<f32>::new(32usize);
+    #[unroll]
+    for i in 0..32usize {
+        total[i] = 0.0;
+    }
+    let mut board = stripe;
+    while board < boards {
+        let first = board * KEYS * width + head * CHANNELS;
+        load_reverse(q, k, dy, v, first, width, stage.as_mut_slice(), &landed);
+        let mut z = Array::<f32>::new(32usize);
+        tile(
+            &stage[2 * PADDED..3 * PADDED],
+            &stage[3 * PADDED..4 * PADDED],
+            &mut z,
+            false,
+            false,
+        );
+        let mut a = Array::<f32>::new(32usize);
+        tile(
+            &stage[0..PADDED],
+            &stage[PADDED..2 * PADDED],
+            &mut a,
+            false,
+            false,
+        );
+        probe += shift_rows(&mut a, slots.as_slice());
+        let base = row_base(first, width);
+        let mut g = Array::<f32>::new(32usize);
+        // Forward already probed the centered scores.
+        centered_tanh(&a, &mut g);
+        through_map(&mut g, h, base, width);
+        probe += softmax_rows(&mut a);
+        correct(&a, &mut z);
+        #[unroll]
+        for i in 0..32usize {
+            z[i] += g[i];
+            total[i] += z[i];
+        }
+        probe += products(&a, &z, stage.as_mut_slice(), dq, dk, dv, base, width);
         board += stripes;
     }
     let base = row_base(stripe * KEYS * width + head * CHANNELS, width);
@@ -899,35 +1064,45 @@ mod tests {
     use crate::test_support::{self, BUFFER};
 
     // Every kernel as launched: 128 units, four planes, bank 1.
-    fn kernels() -> [KernelDefinition; 6] {
-        let (settings, device, target) = test_support::setup(128);
+    fn kernels() -> [KernelDefinition; 8] {
+        let setup = || test_support::setup(128);
+        let (settings, device, target) = setup();
         let forward = attn_square::AttnSquare::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
         );
-        let (settings, device, target) = test_support::setup(128);
+        let (settings, device, target) = setup();
         let backward = attn_square_backward::AttnSquareBackward::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
             BUFFER, BUFFER, BUFFER,
         );
-        let (settings, device, target) = test_support::setup(128);
+        let (settings, device, target) = setup();
         let map = attn_square_map::AttnSquareMap::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
             BUFFER, 1,
         );
-        let (settings, device, target) = test_support::setup(128);
+        let (settings, device, target) = setup();
         let map_backward = attn_square_map_backward::AttnSquareMapBackward::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
             BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1,
         );
-        let (settings, device, target) = test_support::setup(128);
+        let (settings, device, target) = setup();
         let route = attn_square_route::AttnSquareRoute::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
             BUFFER, BUFFER, BUFFER, 1,
         );
-        let (settings, device, target) = test_support::setup(128);
+        let (settings, device, target) = setup();
         let route_backward = attn_square_route_backward::AttnSquareRouteBackward::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
             BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1,
+        );
+        let (settings, device, target) = setup();
+        let prepare = attn_square_prepare::AttnSquarePrepare::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        let (settings, device, target) = setup();
+        let prepare_backward = attn_square_prepare_backward::AttnSquarePrepareBackward::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+            BUFFER, BUFFER, BUFFER, BUFFER,
         );
         return [
             define_kernel(&forward).unwrap(),
@@ -936,6 +1111,8 @@ mod tests {
             define_kernel(&map_backward).unwrap(),
             define_kernel(&route).unwrap(),
             define_kernel(&route_backward).unwrap(),
+            define_kernel(&prepare).unwrap(),
+            define_kernel(&prepare_backward).unwrap(),
         ];
     }
 
@@ -970,9 +1147,18 @@ mod tests {
     fn lowers_board_products_to_sm120() {
         use BufferIOAttr::{ReadOnly, WriteOnly};
 
-        let [forward, backward, map, map_backward, route, route_backward] = kernels();
-        let read = [ReadOnly; 4];
-        let reverse = [WriteOnly; 5];
+        let [
+            forward,
+            backward,
+            map,
+            map_backward,
+            route,
+            route_backward,
+            prepare,
+            prepare_backward,
+        ] = kernels();
+        let read = [ReadOnly, ReadOnly, ReadOnly, ReadOnly];
+        let reverse = [WriteOnly, WriteOnly, WriteOnly, WriteOnly, WriteOnly];
         for (name, kernel, access) in [
             (
                 "attn_square",
@@ -1003,6 +1189,16 @@ mod tests {
                 "attn_square_route_backward bank=1",
                 route_backward,
                 [read.as_slice(), &[ReadOnly; 4], &reverse, &[WriteOnly]].concat(),
+            ),
+            (
+                "attn_square_prepare",
+                prepare,
+                [read.as_slice(), &[WriteOnly; 3]].concat(),
+            ),
+            (
+                "attn_square_prepare_backward",
+                prepare_backward,
+                [read.as_slice(), &[ReadOnly; 2], &reverse].concat(),
             ),
         ] {
             println!("{name}");

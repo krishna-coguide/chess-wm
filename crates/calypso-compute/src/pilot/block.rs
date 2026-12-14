@@ -3,11 +3,11 @@ use super::model::{Block, Model, Read};
 use crate::KEYS;
 use crate::attention::square::{
     attn_square, attn_square_backward, attn_square_map, attn_square_map_backward,
-    attn_square_route, attn_square_route_backward,
+    attn_square_prepare, attn_square_prepare_backward, attn_square_route,
+    attn_square_route_backward,
 };
 use crate::attention::{
     CHANNELS, attn_backward, attn_dot, attn_history, attn_keys, attn_read, attn_shift,
-    attn_shift_parts,
 };
 use crate::grouped::{ff_cross, ff_cross_dx, ff_time, ff_time_dx};
 use crate::maps::WIDTH;
@@ -68,14 +68,22 @@ pub(crate) struct Feed {
     pub(crate) z: TensorHandle,
 }
 
-// How backward gets A.
+// How backward replays A from Q, K and the shift.
 pub(crate) enum Scores {
-    // Ordinary: replayed from Q, K and the shift.
-    Fused,
-    // Use and route: replayed with the saved compact copy of the map's bank.
+    Ordinary,
+    // Use and route: with the saved compact copy of the map's bank.
     Map(TensorHandle, usize),
-    // Prepare.
-    Saved(TensorHandle),
+    // Also replays the map it wrote.
+    Prepare,
+}
+
+// Map feedback that joins a board's dS.
+pub(crate) enum MapFeedback<'a> {
+    // Transport's X before and the direct score feedback GC after the
+    // route's softmax reverse.
+    Route([&'a TensorHandle; 2]),
+    // The map gradient H, through the prepare block's map.
+    Prepare(&'a TensorHandle),
 }
 
 pub(crate) struct Board {
@@ -84,26 +92,23 @@ pub(crate) struct Board {
     pub(crate) scores: Scores,
 }
 
-// Z exactly when the board saved A.
 pub(crate) struct Feedback {
     direct: TensorHandle,
     dy: TensorHandle,
-    pub(crate) z: Option<TensorHandle>,
 }
 
-impl Feedback {
-    pub(crate) fn scores(&self) -> io::Result<&TensorHandle> {
-        return self.z.as_ref().ok_or(io::ErrorKind::InvalidInput.into());
-    }
+// The flash backward kernel and its extra operands: for a map bank its saved
+// map, the bank, its dS out and a route's X and GC.
+enum Replay<'a> {
+    Ordinary,
+    Map(
+        &'a TensorHandle,
+        usize,
+        &'a TensorHandle,
+        Option<[&'a TensorHandle; 2]>,
+    ),
+    Prepare(&'a TensorHandle),
 }
-
-// Saved bank map, bank, dS out and a route's transport X and score GC.
-type MapReverse<'a> = (
-    &'a TensorHandle,
-    usize,
-    &'a TensorHandle,
-    Option<[&'a TensorHandle; 2]>,
-);
 
 // Flash board cubes walk about sixteen boards of one head each.
 fn squares(boards: usize, width: usize) -> (usize, usize) {
@@ -633,10 +638,8 @@ impl Dispatch {
         );
     }
 
-    // The route adds its map term to Z before the ordinary softmax reverse.
     pub(crate) fn board_feedback(
         &mut self,
-        heads: &TensorHandle,
         w: &Block<Projection>,
         grad: &Block<TensorHandle>,
         board: &Board,
@@ -646,11 +649,7 @@ impl Dispatch {
     ) -> io::Result<Feedback> {
         let (direct, g) = self.feed_backward(w, grad, &board.ff, incoming, step, visit)?;
         let dy = self.output_backward(&w.read, &grad.read, &board.read, &g, step, visit)?;
-        let z = match board.scores {
-            Scores::Saved(_) => Some(self.dot(heads, &dy, &board.read.v, KEYS)?),
-            Scores::Fused | Scores::Map(..) => None,
-        };
-        return Ok(Feedback { direct, dy, z });
+        return Ok(Feedback { direct, dy });
     }
 
     // Y = softmax(Q Kᵀ / 8 + shift) V in BF16, without saved scores.
@@ -678,6 +677,36 @@ impl Dispatch {
             arg(&bad),
         );
         return Ok(y);
+    }
+
+    // As board_read for the prepare block, which also writes the BF16 map
+    // tanh(center(S)) for every head.
+    pub(crate) fn board_prepare(
+        &mut self,
+        shift: &TensorHandle,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        v: &TensorHandle,
+    ) -> io::Result<(TensorHandle, TensorHandle)> {
+        let n = q.shape()[0];
+        let (d, ..) = self.size.shape();
+        let (_, cubes) = squares(n / KEYS.strict_mul(d), d);
+        let y = self.empty::<u16>(n)?;
+        let map = self.empty::<u16>(n)?;
+        let bad = self.bad(cubes)?;
+        attn_square_prepare::launch(
+            &self.client,
+            grid(cubes)?,
+            CubeDim::new_1d(threads(128)),
+            input::<u16>(q, n)?,
+            input::<u16>(k, n)?,
+            input::<u16>(v, n)?,
+            arg(shift),
+            arg(&map),
+            arg(&y),
+            arg(&bad),
+        );
+        return Ok((y, map));
     }
 
     // As board_read with the map bias on one bank. Also returns that bank of
@@ -752,73 +781,34 @@ impl Dispatch {
         return Ok([y, saved, sc, a]);
     }
 
-    // Z now holds complete dS, including the direct score write. The shared
-    // displacement gathers it before any BF16 cast or factor of 1/8.
+    // dS here includes any map feedback. Each flash cube sums its boards'
+    // FP32 dS for the shared displacement before any BF16 cast or 1/8.
     pub(crate) fn board_backward(
         &mut self,
-        heads: &TensorHandle,
         w: &Block<Projection>,
         grad: &Block<TensorHandle>,
         board: &Board,
         feedback: &Feedback,
-        (shift, dshift): (&TensorHandle, &TensorHandle),
-        route: Option<[&TensorHandle; 2]>,
+        shifts: (&TensorHandle, &TensorHandle),
+        map: Option<MapFeedback<'_>>,
         step: u32,
         visit: usize,
     ) -> io::Result<(TensorHandle, Option<TensorHandle>)> {
         let read = &board.read;
-        let n = read.q.shape()[0];
-        let (d, ..) = self.size.shape();
-        let span = KEYS.strict_mul(d);
-        let cells = dshift.shape()[0];
-        let mut ds = None;
-        let (dq, dk, dv) = match &board.scores {
-            Scores::Fused => self.square_backward(read, &feedback.dy, shift, dshift, None)?,
-            Scores::Map(saved, bank) => {
-                let out = self.empty::<f32>(saved.shape()[0])?;
-                let products = self.square_backward(
-                    read,
-                    &feedback.dy,
-                    shift,
-                    dshift,
-                    Some((saved, *bank, &out, route)),
-                )?;
-                ds = Some(out);
-                products
-            }
-            Scores::Saved(a) => {
-                let ds = feedback.scores()?;
-                let dk = self.zeros(n)?;
-                let dv = self.zeros(n)?;
-                // S = ceil(boards / 64) strided stripes: stripe s sums boards
-                // s, s+S, ... in order. One cube per shift cell then adds
-                // stripes, then squares.
-                self.sync_writes()?;
-                let parts = self.empty::<f32>((n / span).div_ceil(KEYS).strict_mul(span))?;
-                let bad = self.bad(cells)?;
-                self.write(dshift);
-                attn_shift_parts::launch(
-                    &self.client,
-                    grid(parts.shape()[0] / UNITS)?,
-                    CubeDim::new_1d(threads(UNITS)),
-                    input::<f32>(ds, n)?,
-                    arg(&parts),
-                );
-                attn_shift::launch(
-                    &self.client,
-                    grid(cells)?,
-                    CubeDim::new_1d(threads(KEYS)),
-                    arg(&parts),
-                    arg(dshift),
-                    arg(&bad),
-                );
-                let dq = self.empty::<f32>(n)?;
-                self.read(heads, ds, &read.k, &dq, true)?;
-                self.keys(heads, ds, &read.q, &dk, true)?;
-                self.keys(heads, a, &feedback.dy, &dv, false)?;
-                (self.cast(&dq)?, self.cast(&dk)?, self.cast(&dv)?)
-            }
+        let ds = match &board.scores {
+            Scores::Map(saved, _) => Some(self.empty::<f32>(saved.shape()[0])?),
+            Scores::Ordinary | Scores::Prepare => None,
         };
+        let replay = match (&board.scores, map, &ds) {
+            (Scores::Ordinary, None, _) => Replay::Ordinary,
+            (Scores::Map(saved, bank), None, Some(out)) => Replay::Map(saved, *bank, out, None),
+            (Scores::Map(saved, bank), Some(MapFeedback::Route(route)), Some(out)) => {
+                Replay::Map(saved, *bank, out, Some(route))
+            }
+            (Scores::Prepare, Some(MapFeedback::Prepare(h)), _) => Replay::Prepare(h),
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        let (dq, dk, dv) = self.square_backward(read, &feedback.dy, shifts, replay)?;
         let dx = self.self_backward(
             &w.read,
             &grad.read,
@@ -834,16 +824,13 @@ impl Dispatch {
     }
 
     // BF16 dQ, dK and dV. Each cube leaves its board sum of dS in stripe
-    // parts; the shift gradient adds them like attn_shift_parts stripes.
-    // A map bank replays its saved bias and writes its FP32 dS; a route bank
-    // adds X before and GC after the softmax reverse.
+    // parts; attn_shift adds stripes, then squares.
     fn square_backward(
         &mut self,
         read: &SavedRead,
         dy: &TensorHandle,
-        shift: &TensorHandle,
-        dshift: &TensorHandle,
-        map: Option<MapReverse<'_>>,
+        (shift, dshift): (&TensorHandle, &TensorHandle),
+        replay: Replay<'_>,
     ) -> io::Result<(TensorHandle, TensorHandle, TensorHandle)> {
         let n = read.q.shape()[0];
         let (d, ..) = self.size.shape();
@@ -857,8 +844,8 @@ impl Dispatch {
         let (q, k, v) = (&read.q, &read.k, &read.v);
         let [q, k, v, dy] = [q, k, v, dy].map(|x| input::<u16>(x, n));
         let units = CubeDim::new_1d(threads(128));
-        match map {
-            None => attn_square_backward::launch(
+        match replay {
+            Replay::Ordinary => attn_square_backward::launch(
                 &self.client,
                 grid(cubes)?,
                 units,
@@ -873,7 +860,7 @@ impl Dispatch {
                 arg(&parts),
                 arg(&bad),
             ),
-            Some((saved, bank, ds, None)) => attn_square_map_backward::launch(
+            Replay::Map(saved, bank, ds, None) => attn_square_map_backward::launch(
                 &self.client,
                 grid(cubes)?,
                 units,
@@ -891,7 +878,7 @@ impl Dispatch {
                 arg(&bad),
                 bank,
             ),
-            Some((saved, bank, ds, Some([x, gc]))) => attn_square_route_backward::launch(
+            Replay::Map(saved, bank, ds, Some([x, gc])) => attn_square_route_backward::launch(
                 &self.client,
                 grid(cubes)?,
                 units,
@@ -910,6 +897,22 @@ impl Dispatch {
                 arg(ds),
                 arg(&bad),
                 bank,
+            ),
+            Replay::Prepare(h) => attn_square_prepare_backward::launch(
+                &self.client,
+                grid(cubes)?,
+                units,
+                q?,
+                k?,
+                v?,
+                arg(shift),
+                arg(h),
+                dy?,
+                arg(&dq),
+                arg(&dk),
+                arg(&dv),
+                arg(&parts),
+                arg(&bad),
             ),
         }
         let cells = dshift.shape()[0];
