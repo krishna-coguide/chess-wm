@@ -2,8 +2,8 @@ use super::BATCH_ROOTS;
 use super::model::Size;
 use crate::expansion::{
     GROUP, REDUCE, SPLITS, TILED_SHARED, UNITS, ff_factors, ff_gradients, ff_inputs, ff_merge,
-    ff_product, ff_scan, ff_settle, ff_tiled, ff_tiled_cast, ff_tiled_gelu, ff_tiled_reverse,
-    ff_tiled_skip, ff_totals, ff_weights,
+    ff_product, ff_scan, ff_scan_parts, ff_settle, ff_settle_parts, ff_tiled, ff_tiled_cast,
+    ff_tiled_gelu, ff_tiled_reverse, ff_tiled_skip, ff_totals, ff_weights,
 };
 use crate::rows::{
     ff_add, ff_cast, ff_cast_scanned, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward,
@@ -536,6 +536,33 @@ impl Dispatch {
         return Ok((outer, bad));
     }
 
+    // Partial peaks of whole groups, then one cube settles the matrix.
+    fn scan_matrix(&mut self, weight: &TensorHandle) -> io::Result<Scan> {
+        let parts = weight.shape()[0] / (16 * REDUCE);
+        let peaks = self.empty::<f32>(parts)?;
+        let failures = self.empty::<u32>(parts)?;
+        let units = CubeDim::new_1d(threads(REDUCE));
+        ff_scan_parts::launch(
+            &self.client,
+            grid(parts)?,
+            units,
+            arg(weight),
+            arg(&peaks),
+            arg(&failures),
+        );
+        let (outer, bad) = self.board_scan(1)?;
+        ff_settle_parts::launch(
+            &self.client,
+            grid(1)?,
+            units,
+            arg(&peaks),
+            arg(&failures),
+            arg(&outer),
+            arg(&bad),
+        );
+        return Ok((outer, bad));
+    }
+
     // Producers that scan what they store fill these instead of `ff_scan`.
     pub(crate) fn board_scan(&mut self, boards: usize) -> io::Result<Scan> {
         return Ok((self.empty::<f32>(boards)?, self.bad(boards)?));
@@ -578,7 +605,7 @@ impl Dispatch {
         let n = i.strict_mul(o);
         let source = input::<u16>(&weight, n)?;
         let packed = if let Some(matrix) = native {
-            let (outer, bad) = self.scan(&weight, 1, false)?;
+            let (outer, bad) = self.scan_matrix(&weight)?;
             let forward = self.pack(n)?;
             let transpose = self.pack(n)?;
             let counts = self.counts(n, 256)?;
