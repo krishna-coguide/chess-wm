@@ -640,7 +640,7 @@ the last sealed cursor before resuming.
 private directory and list for probes. The caller verifies every file first.
 
 ```text
-train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...]
+train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...] [env=<file>]
 ```
 
 Use a positive, finite rate multiplier. Set the physical pass limit to
@@ -665,8 +665,8 @@ Wd / (W1 + ... + WK), exactly and fixed per attempt. A fresh run requires
 it; a resume without it keeps the saved weights. Each save records them;
 the start line shows the requested and saved weights and the status line
 the ones in use. At a plateau (held-out loss flat over about six hourly
-saves, or two flat Elo checks) the lead moves one step deeper at a restart
-from a save (50/20/15/15, then 35/20/20/25, 25/20/25/30, 15/15/30/40 and
+saves, or two flat Elo checks) the lead moves one step deeper at a save
+(50/20/15/15, then 35/20/20/25, 25/20/25/30, 15/15/30/40 and
 so on), keeps some one-visit weight, and holds while four visits do not
 beat one on held-out loss. This follows recurrent networks trained at random depths with recall of
 their input, which then improve with more iterations at test time
@@ -686,7 +686,7 @@ filled; it never skips ahead or repeats a game. Weights and stages follow the
 resume without them keeps the saved weights, the start line shows the
 requested and saved weights and the status line the ones in use. The
 lead starts at `S1:9,S2:1` and, at the same kind of plateau as for
-depths, moves weight to the next harder pool at a restart from a save.
+depths, moves weight to the next harder pool at a save.
 
 **When to finish.** Use every staged training game at most once. The target is about 50% of the points over a few
 hundred games against Stockfish with `UCI_LimitStrength` enabled and
@@ -855,13 +855,20 @@ Write `env` privately (root, mode 0600), one `NAME=value` per line:
 - `MULTIPLIER`: approved rate multiplier (1 for the first measurement).
   `PASS_ROOTS` and `UPDATE_MOVES`: approved sizes, fixed on resume.
 - `DEPTHS`: approved depth weights such as `50,20,15,15`, passed as
-  `depths=`; required for a fresh run. To change them, wait for the next
-  save (`saved_unix_ms` in `status` changes), stop as below, edit
-  `DEPTHS` and start again. A stop does not seal a save: work after the
-  last save is lost. The start line logs the old and new weights.
+  `depths=`; required for a fresh run. To change them, edit `DEPTHS`: the
+  service passes `env=` with this file, and the trainer re-reads
+  `DEPTHS=` and `POOLS=` at each save, without a restart. The save records
+  valid new weights and the run draws with them from the next attempt,
+  exactly as a resume from that save would; the save log line shows old and
+  new. An invalid or missing value keeps the old weights and logs one line,
+  but the same invalid value makes the next restart exit 65 and pause, so
+  check the save log line after editing `env`. Write values unquoted. A restart applies them too; the start line logs
+  the old and new weights.
 - `POOLS`: approved pool weights such as `S1:9,S2:1`, passed as `pools=`;
   required for a fresh run and for the first resume from a version 2 or 3
   save. Change them the same way as `DEPTHS`. Prefetch reads it too.
+  Without `env=` (decay copies, drills, probes) weights change only at a
+  restart.
 - `CAP_GB`: reserve on `/data` in whole GiB, at least 10. Download only with that
   much plus 4 GiB free, over 100 GiB free and under 90% used.
 

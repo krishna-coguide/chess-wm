@@ -158,6 +158,18 @@ fn upcoming(list: &List, cursors: &[Cursor], stage: u64) -> Option<usize> {
     return (after..list.files.len()).find(|&i| list.files[i].stage == stage);
 }
 
+// The update a resume from the committed cursors starts with.
+fn fresh(p: &Progress) -> Pools {
+    return Pools {
+        shares: p.pools.iter().map(|&(_, w)| w).collect(),
+        next: p.cursors.clone(),
+        open: Vec::new(),
+        games: Vec::new(),
+        moves: 0,
+        files: Vec::new(),
+    };
+}
+
 // Fills the update with whole games until the next drawn game would pass
 // `limit` real moves (Full). Game n of the attempt comes from the pool drawn
 // in lane n + 1 (pilot.rs::draw), so the same cursors give the same games.
@@ -473,8 +485,11 @@ fn weighted(pools: Vec<(u64, u32)>) -> Option<Vec<(u64, u32)>> {
 /// four, the last nonzero). A fresh run needs them; a resume without them
 /// keeps the saved weights. Each game comes from a pool drawn by `pools`
 /// weights: (stage, weight) pairs, needed when no weights are saved, else
-/// kept as saved. The caller owns the working directory, device,
-/// Unix millisecond clock, one-minute wait, memory checks and startup report.
+/// kept as saved. At each save `reread` may give new depth and pool weights
+/// (None: no source; an invalid or missing value keeps the old one): the save
+/// records them and the run continues as a resume from it would. The caller
+/// owns the working directory, device, Unix millisecond clock, one-minute
+/// wait, memory checks and startup report.
 pub fn read_write_run(
     client: &Client,
     path: &Path,
@@ -487,6 +502,7 @@ pub fn read_write_run(
     pools: Option<Vec<(u64, u32)>>,
     clock: impl Fn() -> u64,
     wait: impl Fn(),
+    reread: impl Fn() -> Option<(Option<Vec<u32>>, Option<Vec<(u64, u32)>>)>,
     memory: impl Fn(bool) -> io::Result<()>,
     report: impl Fn(String),
 ) -> io::Result<String> {
@@ -532,11 +548,11 @@ pub fn read_write_run(
     };
     let shown = |w: &[u32]| w.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
     let previous_depths = saved.as_deref().map_or_else(String::new, shown);
-    let depths = depths.or(saved).ok_or(ErrorKind::InvalidInput)?;
+    let mut depths = depths.or(saved).ok_or(ErrorKind::InvalidInput)?;
     if !drawable(&depths) {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let weights = shown(&depths);
+    let mut weights = shown(&depths);
     let listed = |pools: &[(u64, u32)]| {
         let pools = pools.iter().map(|(stage, w)| format!("S{stage}:{w}"));
         pools.collect::<Vec<_>>().join(",")
@@ -545,7 +561,7 @@ pub fn read_write_run(
     let unweighted = p.pools.is_empty();
     let pools = pools.unwrap_or_else(|| std::mem::take(&mut p.pools));
     p.pools = weighted(pools).ok_or(ErrorKind::InvalidInput)?;
-    let mix = listed(&p.pools);
+    let mut mix = listed(&p.pools);
     let mut list = parse_list(&mut p, text)?;
     if !p.cursors.iter().all(|c| {
         let f = list.files.get(c.file);
@@ -570,14 +586,7 @@ pub fn read_write_run(
         state.layout.values
     ));
     memory(true)?;
-    let mut pools = Pools {
-        shares: p.pools.iter().map(|&(_, w)| w).collect(),
-        next: p.cursors.clone(),
-        open: Vec::new(),
-        games: Vec::new(),
-        moves: 0,
-        files: Vec::new(),
-    };
+    let mut pools = fresh(&p);
     let mut rows = Vec::new();
     let mut live = write_live(rows_since_save)?;
     let mut work_ms = 0.0;
@@ -742,6 +751,24 @@ pub fn read_write_run(
             } else {
                 String::new()
             };
+            let mut change = String::new();
+            if let Some((new_depths, new_pools)) = reread() {
+                let new_depths = new_depths.filter(|w| drawable(w));
+                let new_pools = new_pools.and_then(weighted);
+                if new_depths.is_none() || new_pools.is_none() {
+                    report(String::from("reweigh kept invalid or missing weights"));
+                }
+                let new_depths = new_depths.unwrap_or_else(|| depths.clone());
+                let new_pools = new_pools.unwrap_or_else(|| p.pools.clone());
+                if (&new_depths, &new_pools) != (&depths, &p.pools) {
+                    let (now_depths, now_mix) = (shown(&new_depths), listed(&new_pools));
+                    change = format!(" depths={weights}->{now_depths} pools={mix}->{now_mix}");
+                    (depths, p.pools, weights, mix) = (new_depths, new_pools, now_depths, now_mix);
+                    // Games drawn with the old weights past the committed
+                    // cursors are read again, as a resume from this save does.
+                    pools = fresh(&p);
+                }
+            }
             p.streak = streak(&previous, &scores, p.streak)?;
             previous = scores;
             fs::create_dir(staging)?;
@@ -782,7 +809,7 @@ pub fn read_write_run(
             live = write_live(rows_since_save)?;
             let mean = work_ms / f64::from(u32::try_from(n).expect("attempt count fits"));
             report(format!(
-                "saved attempt={attempt} mean_ms_per_update={mean:.3}{gap}"
+                "saved attempt={attempt} mean_ms_per_update={mean:.3}{gap}{change}"
             ));
             work_ms = 0.0;
             timer = now;
@@ -992,20 +1019,14 @@ mod tests {
         let list_text =
             "heldout S1 a\nS1 train-0000.uci 5 10\nheldout S2 a\nS2 train-0000.uci 3 6\n";
         write("run.list", list_text);
-        let start = |cursors: &[Cursor]| {
+        let even = [(1, 1), (2, 1)];
+        let start = |cursors: &[Cursor], weights: &[(u64, u32)]| {
             let p = Progress {
-                pools: vec![(1, 1), (2, 1)],
+                pools: weights.to_vec(),
                 cursors: cursors.to_vec(),
                 ..Progress::default()
             };
-            let pools = Pools {
-                shares: vec![1, 1],
-                next: p.cursors.clone(),
-                open: Vec::new(),
-                games: Vec::new(),
-                moves: 0,
-                files: Vec::new(),
-            };
+            let pools = fresh(&p);
             (p, pools, List::default())
         };
         // Fills and commits updates until one does not fill.
@@ -1026,7 +1047,7 @@ mod tests {
                 fill => return fill,
             }
         };
-        let (mut first, mut attempt, mut seen) = (start(&[]), 1, Vec::new());
+        let (mut first, mut attempt, mut seen) = (start(&[], &even), 1, Vec::new());
         assert!(matches!(
             run(&mut first, &mut attempt, &mut seen),
             Fill::Dry
@@ -1052,7 +1073,7 @@ mod tests {
             Fill::Done
         ));
 
-        let (mut again, mut resumed, mut tail) = (start(&cursors), at, Vec::new());
+        let (mut again, mut resumed, mut tail) = (start(&cursors, &even), at, Vec::new());
         assert!(matches!(
             run(&mut again, &mut resumed, &mut tail),
             Fill::Done
@@ -1064,6 +1085,30 @@ mod tests {
         assert_eq!(unique.len(), seen.len());
         // The update waiting at `end` is never committed.
         assert_eq!(seen.len(), 8);
+
+        // New weights at the save before a wait drop the partial update's
+        // games drawn with the old ones (here an S1 game, now unweighted): the
+        // run then reads what a resume from that save with them reads.
+        write("run.list", list_text);
+        let only = [(2, 1)];
+        let (mut changed, mut next, mut read) = (start(&[], &[(1, 1), (2, 3)]), 1, Vec::new());
+        assert!(matches!(run(&mut changed, &mut next, &mut read), Fill::Dry));
+        let (saved, at, before) = (changed.0.cursors.clone(), next, read.len());
+        assert!(!changed.1.games.is_empty());
+        changed.0.pools = only.to_vec();
+        changed.1 = fresh(&changed.0);
+        write(
+            "run.list",
+            &format!("{list_text}S2 train-0001.uci 2 4\nend\n"),
+        );
+        let (mut resumed, mut again, mut tail) = (start(&saved, &only), at, Vec::new());
+        for (state, attempt, games) in [
+            (&mut changed, &mut next, &mut read),
+            (&mut resumed, &mut again, &mut tail),
+        ] {
+            assert!(matches!(run(state, attempt, games), Fill::Done));
+        }
+        assert_eq!((&read[before..], next), (&tail[..], again));
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -42,7 +42,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
             (path, Some(reserved), Some(prior), None)
         }
         [cmd, action, path, data, rate, pass, update, rest @ ..]
-            if cmd == "xl" && action == "run" && rest.len() <= 3 =>
+            if cmd == "xl" && action == "run" && rest.len() <= 4 =>
         {
             let number = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).ok_or(bad);
             let rate = rate.to_str().ok_or(bad)?.parse::<f64>().map_err(|_| bad)?;
@@ -51,24 +51,26 @@ fn run(args: &[OsString]) -> io::Result<()> {
             let mut stop = RunLimit::Open;
             let mut depths = None;
             let mut pools = None;
+            let mut env_file = None;
             let weight = |w: &str| w.parse::<u32>().map_err(|_| bad);
             // `S<k>:<weight>`
-            let pool = |p: &str| {
+            let pool = move |p: &str| {
                 let (stage, w) = p.split_once(':').ok_or(bad)?;
                 let k = stage.strip_prefix('S').and_then(|k| k.parse::<u64>().ok());
                 let k = k.filter(|k| format!("S{k}") == stage).ok_or(bad)?;
                 Ok::<_, ErrorKind>((k, weight(w)?))
             };
+            let depths_of = move |list: &str| list.split(',').map(weight).collect::<Result<_, _>>();
+            let pools_of = move |list: &str| list.split(',').map(pool).collect::<Result<_, _>>();
             for arg in rest {
                 let text = arg.to_str().ok_or(bad)?;
                 let open = matches!(stop, RunLimit::Open);
                 match text.split_once('=') {
                     Some(("depths", weights)) if depths.is_none() => {
-                        depths = Some(weights.split(',').map(weight).collect::<Result<_, _>>()?);
+                        depths = Some(depths_of(weights)?);
                     }
-                    Some(("pools", list)) if pools.is_none() => {
-                        pools = Some(list.split(',').map(pool).collect::<Result<_, _>>()?);
-                    }
+                    Some(("pools", list)) if pools.is_none() => pools = Some(pools_of(list)?),
+                    Some(("env", file)) if env_file.is_none() => env_file = Some(file),
                     Some(("decay", d)) if open => stop = RunLimit::Decay(number(d)?),
                     None if open => stop = RunLimit::Stop(number(text)?),
                     _ => return Err(bad.into()),
@@ -83,11 +85,21 @@ fn run(args: &[OsString]) -> io::Result<()> {
             {
                 return Err(bad.into());
             }
+            // The service env file's DEPTHS= and POOLS= lines, read at each save.
+            let reread = move || {
+                let text = std::fs::read_to_string(env_file?).unwrap_or_default();
+                // The last line wins, as in systemd's EnvironmentFile.
+                let value = |name| text.lines().rev().find_map(|line| line.strip_prefix(name));
+                Some((
+                    value("DEPTHS=").and_then(|w| depths_of(w).ok()),
+                    value("POOLS=").and_then(|p| pools_of(p).ok()),
+                ))
+            };
             (
                 path,
                 Some(data),
                 None,
-                Some((rate, roots, moves, stop, depths, pools)),
+                Some((rate, roots, moves, stop, depths, pools, reread)),
             )
         }
         _ => return Err(bad.into()),
@@ -149,7 +161,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     memory,
                 );
             }
-            if let Some((rate, roots, moves, stop, depths, pools)) = xl {
+            if let Some((rate, roots, moves, stop, depths, pools, reread)) = xl {
                 return calypso_compute::read_write_run(
                     &client,
                     sample,
@@ -167,6 +179,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                         u64::try_from(now.as_millis()).expect("Unix milliseconds fit")
                     },
                     || std::thread::sleep(WAIT),
+                    reread,
                     memory,
                     |line| eprintln!("{line}"),
                 );
