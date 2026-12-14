@@ -145,7 +145,7 @@ fn check_bank(d: &mut Dispatch) {
         v[i - 6 * 1024] = 0x3f80;
     }
     let v = d.upload(v).unwrap();
-    let [_, _, sc, a] = d.board_route(&shift, &qk, &qk, &v, &e, 2).unwrap();
+    let [route_y, _, sc, a] = d.board_route(&shift, &qk, &qk, &v, &e, 2).unwrap();
     let next = d.route_map(&compact, &a, &sc, e, 2).unwrap();
     let (y, saved) = d.board_map(&shift, &qk, &qk, &v, &next.e, 2).unwrap();
     let h = d.upload(h).unwrap();
@@ -171,12 +171,14 @@ fn check_bank(d: &mut Dispatch) {
     }
     let p = d.read_values(&a).unwrap();
     assert!(p[bank] > p[bank.strict_add(1)]);
-    let y = u16::from_bytes(&d.client.read_one(y.handle).unwrap()).to_vec();
     let saved = u16::from_bytes(&d.client.read_one(saved.handle).unwrap()).to_vec();
     assert_eq!(saved[bank], 0x3f00);
-    assert!(y[active] > 0x3c80 && y[active] < 0x3f80, "{}", y[active]);
-    for i in others {
-        assert_eq!(y[i], 0x3c80, "{i}");
+    for y in [route_y, y] {
+        let y = u16::from_bytes(&d.client.read_one(y.handle).unwrap()).to_vec();
+        assert!(y[active] > 0x3c80 && y[active] < 0x3f80, "{}", y[active]);
+        for i in others {
+            assert_eq!(y[i], 0x3c80, "{i}");
+        }
     }
 }
 

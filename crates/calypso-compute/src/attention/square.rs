@@ -898,8 +898,8 @@ mod tests {
     use super::*;
     use crate::test_support::{self, BUFFER};
 
-    // All four kernels as launched: 128 units, four planes, bank 1.
-    fn kernels() -> [KernelDefinition; 4] {
+    // Every kernel as launched: 128 units, four planes, bank 1.
+    fn kernels() -> [KernelDefinition; 6] {
         let (settings, device, target) = test_support::setup(128);
         let forward = attn_square::AttnSquare::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
@@ -919,11 +919,23 @@ mod tests {
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
             BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1,
         );
+        let (settings, device, target) = test_support::setup(128);
+        let route = attn_square_route::AttnSquareRoute::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+            BUFFER, BUFFER, BUFFER, 1,
+        );
+        let (settings, device, target) = test_support::setup(128);
+        let route_backward = attn_square_route_backward::AttnSquareRouteBackward::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+            BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1,
+        );
         return [
             define_kernel(&forward).unwrap(),
             define_kernel(&backward).unwrap(),
             define_kernel(&map).unwrap(),
             define_kernel(&map_backward).unwrap(),
+            define_kernel(&route).unwrap(),
+            define_kernel(&route_backward).unwrap(),
         ];
     }
 
@@ -958,35 +970,43 @@ mod tests {
     fn lowers_board_products_to_sm120() {
         use BufferIOAttr::{ReadOnly, WriteOnly};
 
-        let [forward, backward, map, map_backward] = kernels();
-        let read = [ReadOnly, ReadOnly, ReadOnly, ReadOnly];
-        let reverse = [WriteOnly, WriteOnly, WriteOnly, WriteOnly, WriteOnly];
-        println!("attn_square");
-        test_support::compile(
-            forward,
-            &[read.as_slice(), &[WriteOnly, WriteOnly]].concat(),
-        );
-        println!("attn_square_backward");
-        test_support::compile(backward, &[read.as_slice(), &[ReadOnly], &reverse].concat());
-        println!("attn_square_map bank=1");
-        test_support::compile(
-            map,
-            &[
-                read.as_slice(),
-                &[ReadOnly, WriteOnly, WriteOnly, WriteOnly],
-            ]
-            .concat(),
-        );
-        println!("attn_square_map_backward bank=1");
-        test_support::compile(
-            map_backward,
-            &[
-                read.as_slice(),
-                &[ReadOnly, ReadOnly],
-                &reverse,
-                &[WriteOnly],
-            ]
-            .concat(),
-        );
+        let [forward, backward, map, map_backward, route, route_backward] = kernels();
+        let read = [ReadOnly; 4];
+        let reverse = [WriteOnly; 5];
+        for (name, kernel, access) in [
+            (
+                "attn_square",
+                forward,
+                [read.as_slice(), &[WriteOnly; 2]].concat(),
+            ),
+            (
+                "attn_square_backward",
+                backward,
+                [read.as_slice(), &[ReadOnly], &reverse].concat(),
+            ),
+            (
+                "attn_square_map bank=1",
+                map,
+                [read.as_slice(), &[ReadOnly], &[WriteOnly; 3]].concat(),
+            ),
+            (
+                "attn_square_map_backward bank=1",
+                map_backward,
+                [read.as_slice(), &[ReadOnly; 2], &reverse, &[WriteOnly]].concat(),
+            ),
+            (
+                "attn_square_route bank=1",
+                route,
+                [read.as_slice(), &[ReadOnly], &[WriteOnly; 5]].concat(),
+            ),
+            (
+                "attn_square_route_backward bank=1",
+                route_backward,
+                [read.as_slice(), &[ReadOnly; 4], &reverse, &[WriteOnly]].concat(),
+            ),
+        ] {
+            println!("{name}");
+            test_support::compile(kernel, &access);
+        }
     }
 }
