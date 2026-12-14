@@ -308,8 +308,9 @@ resident, repeat with `--offline --rebuild`; require identical output and no fet
 A cache hit alone proves nothing about local builds. Device checks need separate approval.
 
 The build installs `libexec/calypso-compute-tests` under the printed path.
-Run it with `--list`. For `scores_live_tests::centers_on_sm120` and both
-expansion names below, run `--exact NAME` separately and require one
+Its wrapper sets `CUDA_PATH` to the same pinned input for runtime compilation.
+Run it with `--list`. For `scores_live_tests::centers_on_sm120` and each
+`expansion::live_tests` name below, run `--exact NAME` separately and require one
 ignored test, not zero matches. This confirms preparation, not GPU execution.
 
 Only with separate approval, verify the reviewed build and its full Nix closure
@@ -327,6 +328,10 @@ verified `sm_120a` products, matching results, one test passed, drain and
 shutdown, clean exit and device release before `expansion::live_tests::xl_on_sm120`.
 Check XL the same way. Stop on failure or missing evidence. Neither trial
 establishes production safety or speed.
+
+With separate approval, check `expansion::live_tests::feedforward_on_sm120`
+the same way. Require both the native down projection and the two-row
+Pilot time case, including all gradients and status checks.
 
 ## Testing and validation
 

@@ -423,6 +423,13 @@ Require the `mxf4nvf4` instructions in each product's `sm_120a` PTX, successful
 driver JIT and matching results on the verified card. A pass covers only
 these cases, not quantization accuracy on games or throughput.
 
+`feedforward_on_sm120` applies the same checks to the Pilot native down
+projection (512 → 256). Then it runs the two-row Pilot time case end to end:
+128 → 256 → 128 with opposite signs, a nonuniform gain and sparse weights.
+It checks the BF16 boundaries, FP32 products, both weight gradients, gain
+and input feedback, including the unrounded direct path. Each stage has
+separate status. See the [approved-device procedure](../../AGENTS.md#development-environment).
+
 Before launch the application must validate exclusive contiguous FP32 scratch
 `[B,h,64,64]`: B > 0 roots, h = 4 / 16 heads initially or four on a route.
 Copy S (with displacement, no map bias) for SC or map feedback G for GC; keep both originals.
