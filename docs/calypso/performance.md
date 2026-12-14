@@ -411,7 +411,8 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
 3. Keep direct FP32 feedback and cast a copy for both O gradients. Cast O's
    input gradient to BF16 dY. Replay A from saved Q,K. `attn_dot` on dY,V
    gives Z. `attn_backward` uses FP32 A and Z for the [row correction](#one-slot-versus-many-queries),
-   replacing Z with dS. `attn_displacement` sums unscaled FP32 board dS.
+   replacing Z with dS. `attn_shift_parts` sums unscaled FP32 board dS into
+   ceil(boards/64) strided stripes; `attn_shift` adds stripes, then squares, in order.
 4. `attn_read` takes dS,K for dQ. `attn_keys` takes A,dY for dV and dS,Q
    for dK. Both round coefficients to BF16 for products with FP32 sums;
    set `scaled` only for dQ,dK to divide the new subtotal by eight.
