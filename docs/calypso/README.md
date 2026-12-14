@@ -4,8 +4,9 @@
 [learning goals] --> [one decision] --> [training cost]
 ```
 
-Calypso Pilot and Calypso XL are two proposed sizes of a chess player,
-not working models with measured strength or speed.
+[Calypso Pilot](../../README.md#pilot-training) has a short training check.
+Calypso XL is the proposed larger player. Neither has established playing
+strength or training speed.
 
 - [Learning](learning.md): What can a game teach? When would predicting
   an opponent's reply help win points?
