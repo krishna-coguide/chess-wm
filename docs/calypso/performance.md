@@ -888,6 +888,7 @@ speeds up by s, total speedup is at most `1/(1−f+f/s)` with the rest
 fixed (Amdahl’s law).
 Halving 6% saves only 3%. Look for critical-path gaps, memory traffic,
 bank conflicts, idle warps and spills, not just matrix utilization.
+See [kernel methods](kernel-methods.md) for changes to try on SM120.
 [Nsight Compute 2026.4.1, Workload Durations](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html) warns that profiling
 can serialize launches, lock clocks and flush caches. Rank without it.
 
