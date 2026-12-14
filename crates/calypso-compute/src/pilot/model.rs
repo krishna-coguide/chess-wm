@@ -1,7 +1,7 @@
-use super::dispatch::{Dispatch, Projection, arg, grid, input, threads};
+use super::dispatch::{Dispatch, Projection, Then, arg, grid, input, threads};
 use crate::expansion::{UNITS, invalid, philox};
 use crate::policy::WIDTH;
-use crate::rows::{ff_cast, store};
+use crate::rows::store;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use std::io::{self, ErrorKind};
@@ -369,20 +369,8 @@ impl Dispatch {
     }
 
     pub(crate) fn cast(&mut self, values: &TensorHandle) -> io::Result<TensorHandle> {
-        let n = values.shape()[0];
-        if !n.is_multiple_of(UNITS) {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let out = self.empty::<u16>(n)?;
-        let bad = self.bad(n / UNITS)?;
-        ff_cast::launch(
-            &self.client,
-            grid(n / UNITS)?,
-            CubeDim::new_1d(threads(UNITS)),
-            input::<f32>(values, n)?,
-            arg(&out),
-            arg(&bad),
-        );
+        let out = self.empty::<u16>(values.shape()[0])?;
+        self.then(values, Then::Cast(&out))?;
         return Ok(out);
     }
 
