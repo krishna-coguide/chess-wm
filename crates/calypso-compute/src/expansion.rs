@@ -573,29 +573,44 @@ fn prefix(p: f32, word: u32) -> f32 {
     return ((p - u) * 8_388_608.0).clamp(0.0, 1.0);
 }
 
+// `philox` on 32-bit words: each product is one 32x32->64 multiply.
+#[cube]
+fn philox32(words: &mut [u32], key_lo: u32, key_hi: u32) {
+    let mut k = key_lo;
+    let mut l = key_hi;
+    for round in 0..10u32 {
+        let p = u64::cast_from(words[0]) * 0xd251_1f53u64;
+        let q = u64::cast_from(words[2]) * 0xcd9e_8d57u64;
+        words[0] = u32::cast_from(q >> 32) ^ words[1] ^ k;
+        words[1] = u32::cast_from(q);
+        words[2] = u32::cast_from(p >> 32) ^ words[3] ^ l;
+        words[3] = u32::cast_from(p);
+        if round < 9 {
+            k = u32::cast_from((u64::cast_from(k) + 0x9e37_79b9u64) & WORD);
+            l = u32::cast_from((u64::cast_from(l) + 0xbb67_ae85u64) & WORD);
+        }
+    }
+}
+
 #[cube]
 fn sample(p: &mut [f32], group: usize, width: usize, draw: &[u32], #[comptime] rotated: bool) {
     let board = group / (width * 4);
     let start = group % (width * 4) * GROUP;
-    let mut words = Array::<u64>::new(4usize);
+    let mut words = Array::<u32>::new(4usize);
     for quartet in 0..4usize {
         let slot = u32::cast_from(start + quartet * 4);
         let base = tag(u32::cast_from(width), slot, draw[3], draw[4], rotated);
         // Seven 23-bit digits resolve even the smallest subnormal p. 0 and 1 absorb.
         for digit in 0..7u32 {
-            words[0] = u64::cast_from(base | (digit << 23));
-            words[1] = u64::cast_from(draw[2]);
-            words[2] = u64::cast_from(draw[5 + 2 * board]);
-            words[3] = u64::cast_from(draw[6 + 2 * board]);
-            philox(
-                words.as_mut_slice(),
-                u64::cast_from(draw[0]),
-                u64::cast_from(draw[1]),
-            );
+            words[0] = base | (digit << 23);
+            words[1] = draw[2];
+            words[2] = draw[5 + 2 * board];
+            words[3] = draw[6 + 2 * board];
+            philox32(words.as_mut_slice(), draw[0], draw[1]);
             let mut pending = false;
             for j in 0..4usize {
                 let i = quartet * 4 + j;
-                let next = prefix(p[i], u32::cast_from(words[j] & WORD));
+                let next = prefix(p[i], words[j]);
                 p[i] = next;
                 pending = pending || (next > 0.0 && next < 1.0);
             }
