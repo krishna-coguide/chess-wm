@@ -526,6 +526,10 @@ AdamW pass (0.001) over all other weights. Each of Muon's five
 Newton-Schulz steps forms its three products on tensor cores from BF16
 operands with FP32 sums, one launch per shape, and rounds X to BF16
 between steps, as [Muon's reference iteration](https://kellerjordan.github.io/posts/muon/) does. Neither uses weight decay.
+The shapes share one write check at the end of the update, not one each.
+Each shape writes only its own weights, so no write lands twice. The cost is
+peak memory: the Newton-Schulz scratch of all six shapes stays live until
+that check.
 Rebuild working weights and packs before checking the complete update.
 The [checkpoint](../../crates/calypso-compute/src/pilot/checkpoint.rs)
 uses a 24-byte header and 24,711,216 bytes of FP32 masters and optimizer
