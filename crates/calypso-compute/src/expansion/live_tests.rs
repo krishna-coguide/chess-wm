@@ -29,11 +29,14 @@ fn feedforward_on_sm120() {
     });
 }
 
-// Producers that scan what they store must match `ff_scan` of their output.
+// Producers that scan what they store must match their plain kernels and
+// `ff_scan` of their output.
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn producer_scans_on_sm120() {
-    use crate::rows::{ff_cast_scanned, ff_gelu_backward_scanned, ff_gelu_scanned};
+    use crate::rows::{
+        ff_cast_scanned, ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm_scanned,
+    };
     test_support::on_cuda(|client| {
         const BOARDS: usize = 3;
         const WIDTH: usize = 256;
@@ -129,7 +132,57 @@ fn producer_scans_on_sm120() {
             arg(&back[2].0),
             arg(&back[2].1),
         );
+        let rows = BOARDS * TILE;
+        let source = trial.upload(bits(values(5)));
+        let gain = trial.upload(random(WIDTH, 6));
+        let [n0, n1, n2] = [(); 3].map(|()| trial.upload(half()));
+        let [i0, i1, i2] = [(); 3].map(|()| trial.upload(vec![f32::NAN; rows]));
+        let bn0 = trial.upload(vec![0u32; rows]);
+        let [bn1, bn2] = [(); 2].map(|()| trial.upload(vec![0u32; BOARDS]));
+        let norms = [scan(&mut trial), scan(&mut trial)];
         trial.wait();
+        ff_norm::launch(
+            &client,
+            grid(rows),
+            units,
+            arg(&source),
+            arg(&gain),
+            arg(&n0),
+            arg(&i0),
+            arg(&bn0),
+        );
+        for ((out, inv, flags), (outer, bad), rotated) in [
+            ((&n1, &i1, &bn1), &norms[0], false),
+            ((&n2, &i2, &bn2), &norms[1], true),
+        ] {
+            ff_norm_scanned::launch(
+                &client,
+                grid(BOARDS),
+                reduce,
+                arg(&source),
+                arg(&gain),
+                arg(out),
+                arg(inv),
+                arg(flags),
+                arg(outer),
+                arg(bad),
+                rotated,
+            );
+        }
+        trial.wait();
+        let old = trial
+            .read::<f32>(&i0)
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>();
+        for inv in [&i1, &i2] {
+            let new = trial
+                .read::<f32>(inv)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>();
+            assert_eq!(new, old, "inverse RMS");
+        }
         let checks = [
             (&c1, false, &cast[0]),
             (&c1, true, &cast[1]),
@@ -137,6 +190,8 @@ fn producer_scans_on_sm120() {
             (&a1, true, &back[0]),
             (&d1, false, &back[1]),
             (&d1, true, &back[2]),
+            (&n1, false, &norms[0]),
+            (&n2, true, &norms[1]),
         ];
         let expected = checks.map(|(source, rotated, _)| {
             let outer = trial.upload(vec![f32::NAN; BOARDS]);
@@ -158,11 +213,13 @@ fn producer_scans_on_sm120() {
             (&g1, &g0, &bg1, &bg0),
             (&a1, &a0, &bb1, &bb0),
             (&d1, &d0, &bb1, &bb0),
+            (&n1, &n0, &bn1, &bn0),
+            (&n2, &n0, &bn2, &bn0),
         ] {
             assert_eq!(trial.read::<u16>(stored), trial.read::<u16>(reference));
             let old = trial.read::<u32>(old_flags);
             let old = old
-                .chunks(TILE * WIDTH / UNITS)
+                .chunks(old.len() / BOARDS)
                 .map(|b| b.iter().any(|&c| c != 0));
             let new = trial.read::<u32>(flags).into_iter().map(|c| c != 0);
             assert!(old.eq(new), "failure flags");

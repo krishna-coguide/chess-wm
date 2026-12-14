@@ -6,7 +6,7 @@ use crate::expansion::{
 };
 use crate::rows::{
     ff_add, ff_cast_scanned, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward,
-    ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm, ff_norm_backward, ff_skip,
+    ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm, ff_norm_backward, ff_norm_scanned, ff_skip,
 };
 use crate::wide::ff_wide;
 use cubecl::bytes::Bytes;
@@ -375,6 +375,14 @@ struct Pack {
 // Per-board outer scales and failures, as `ff_scan` writes them.
 pub(crate) type Scan = (TensorHandle, TensorHandle);
 
+// The weight, G and dW of one product, with G's scans if any.
+pub(crate) type Backward<'a> = (
+    &'a Projection,
+    &'a TensorHandle,
+    &'a TensorHandle,
+    Option<&'a [Scan; 2]>,
+);
+
 // Keep both orientations of each eligible matrix until the next update.
 pub(crate) struct Projection {
     i: usize,
@@ -716,22 +724,19 @@ impl Dispatch {
         step: u32,
         visit: usize,
     ) -> io::Result<TensorHandle> {
-        let mut dx = self.shared_backward(x, &[(w, g, dw, None)], step, visit)?;
+        let mut dx = self.shared_backward(x, None, &[(w, g, dw, None)], step, visit)?;
         let only = dx.pop().ok_or(ErrorKind::InvalidData)?;
         return Ok(only);
     }
 
     // Products of one X pack its rotated rows for dW once. Returns each dX.
-    // A G may bring its producer's plain and rotated scans.
+    // X and each G may bring their producers' scans: rotated for X, plain
+    // and rotated for G.
     pub(crate) fn shared_backward(
         &mut self,
         x: &TensorHandle,
-        products: &[(
-            &Projection,
-            &TensorHandle,
-            &TensorHandle,
-            Option<&[Scan; 2]>,
-        )],
+        mut x_scan: Option<Scan>,
+        products: &[Backward<'_>],
         step: u32,
         visit: usize,
     ) -> io::Result<Vec<TensorHandle>> {
@@ -743,7 +748,7 @@ impl Dispatch {
             let draw = self.draw(w, g, dw, rows, step, visit)?;
             let [plain, turned] = scans.cloned().map_or([None, None], |s| s.map(Some));
             result.push(self.input_backward(w, g, rows, draw.as_ref(), plain)?);
-            let rotation = (&mut rotated, turned, None);
+            let rotation = (&mut rotated, turned, x_scan.take());
             self.weight_backward(x, w, g, dw, draw.as_ref(), rotation)?;
         }
         return Ok(result);
@@ -921,6 +926,47 @@ impl Dispatch {
             arg(&bad),
         );
         return Ok((out, inv));
+    }
+
+    // `norm` for the X of `w`, natively of whole boards with the scan of
+    // its pack: plain for Y and dX, rotated for dW.
+    pub(crate) fn norm_for(
+        &mut self,
+        x: &TensorHandle,
+        gain: &TensorHandle,
+        rows: usize,
+        w: &Projection,
+        rotated: bool,
+    ) -> io::Result<(TensorHandle, TensorHandle, Option<Scan>)> {
+        if w.native.is_none() {
+            let (out, inv) = self.norm(x, gain, rows)?;
+            return Ok((out, inv, None));
+        }
+        let width = gain.shape()[0];
+        let (d, h, ..) = self.size.shape();
+        if ![d, h].contains(&width) || !rows.is_multiple_of(64) || rows > 64 * BATCH_ROOTS {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let n = rows.strict_mul(width);
+        let out = self.empty::<u16>(n)?;
+        let inv = self.empty::<f32>(rows)?;
+        let boards = rows / 64;
+        let bad = self.bad(boards)?;
+        let scan = self.board_scan(boards)?;
+        ff_norm_scanned::launch(
+            &self.client,
+            grid(boards)?,
+            CubeDim::new_1d(threads(REDUCE)),
+            input::<u16>(x, n)?,
+            input::<f32>(gain, width)?,
+            arg(&out),
+            arg(&inv),
+            arg(&bad),
+            arg(&scan.0),
+            arg(&scan.1),
+            rotated,
+        );
+        return Ok((out, inv, Some(scan)));
     }
 
     pub(crate) fn skip(
@@ -1146,8 +1192,9 @@ impl Dispatch {
         {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let (normalized, inv) = self.norm(x, gain, rows)?;
-        let z = self.project(&normalized, up, rows)?;
+        let (normalized, inv, scan) = self.norm_for(x, gain, rows, up, false)?;
+        let mut z = self.project_shared(&normalized, &[up], rows, scan)?;
+        let z = z.pop().ok_or(ErrorKind::InvalidData)?;
         let (activation, scan) = if down.native.is_some() {
             let (activation, scan) = self.gelu_scanned(&z, rows / 64)?;
             (activation, Some(scan))

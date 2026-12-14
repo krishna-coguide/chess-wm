@@ -432,9 +432,10 @@ impl Dispatch {
     ) -> io::Result<(TensorHandle, TensorHandle)> {
         let (dz, scans) = self.down_backward(&ff.z, &w.down, incoming, &grad.down, step, visit)?;
         self.sync_writes()?;
-        let (norm, _) = self.norm(&ff.middle, &w.gain, ff.inv.shape()[0])?;
+        let rows = ff.inv.shape()[0];
+        let (norm, _, scan) = self.norm_for(&ff.middle, &w.gain, rows, &w.up, true)?;
         let up = (&w.up, &dz, &grad.up, scans.as_ref());
-        let mut dn = self.shared_backward(&norm, &[up], step, visit)?;
+        let mut dn = self.shared_backward(&norm, scan, &[up], step, visit)?;
         let dn = dn.pop().ok_or(io::ErrorKind::InvalidData)?;
         let g = self.empty::<u16>(incoming.shape()[0])?;
         let direct = self.join_backward(
@@ -561,7 +562,7 @@ impl Dispatch {
                 .zip(&g)
                 .map(|(&(_, w, dw), g)| (w, g, dw, None))
                 .collect::<Vec<_>>();
-            self.shared_backward(&norm, &shared, step, visit)?
+            self.shared_backward(&norm, None, &shared, step, visit)?
         };
         let parts = dn.iter().collect::<Vec<_>>();
         let dx = self.join_backward(x, gain, inv, &parts, direct, Some(dgain), None)?;
