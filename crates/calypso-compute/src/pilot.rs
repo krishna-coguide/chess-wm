@@ -609,10 +609,10 @@ impl Dispatch {
         );
         let dr = self.empty::<f32>(n)?;
         let cubes = n / (KEYS * CHANNELS);
-        let bad = self.bad(cubes)?;
         self.sync_writes()?;
         self.write(&df);
         self.write(&drp);
+        let bad = self.bad(cubes)?;
         attn_transport_backward::launch(
             &self.client,
             dispatch::grid(cubes)?,

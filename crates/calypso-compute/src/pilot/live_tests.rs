@@ -258,6 +258,15 @@ fn check_maps(d: &mut Dispatch) {
             "{value}"
         );
     }
+    // A NaN route reaches only dF, which this reverse leaves to the map
+    // update: the fused transport product's own status must veto.
+    let poisoned = Transport {
+        r: d.upload(vec![f32::NAN; n]).unwrap(),
+        ..transport
+    };
+    let h = d.zeros(n).unwrap();
+    d.route_feedback(&b, &t, &h, &poisoned).unwrap();
+    assert!(d.read_totals().is_err());
 }
 
 fn check_update(d: &mut Dispatch) {
