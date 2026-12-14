@@ -721,12 +721,18 @@ split evenly over the available stage and source cells: the first
 `1472 / cells` games of each (all if fewer). Three consecutive rises in
 the move-weighted mean over cells scored on the same games in adjacent
 saves set `heldout-rising` in `status`. A new stage shrinks every share;
-a save with no comparable cell keeps the count.
+a save with no comparable cell keeps the count. The first 8 games of each
+cell are also checked at both depths for illegal choices: `illegal_mass`
+is the mean raw probability (softmax over all 20,480 scores, no mask) on
+moves illegal in that position, and `illegal_top` the share of decisions
+whose top raw score is illegal (a tie counts as legal).
 It also gives the committed game count, moves/s over up to 100 updates,
 the depth and pool weights, the last save's optimizer step and Unix time in
 milliseconds and, after a save in this process, `gap_main_fast`: the
 move-weighted mean held-out loss at four visits minus one (negative when
-the extra visits help). The save log line repeats it.
+the extra visits help), then `illegal_mass_main`, `illegal_mass_fast`,
+`illegal_top_main` and `illegal_top_fast` over all checked decisions at
+four visits and at one. The save log line repeats them.
 
 Save after an hour at an update boundary, before waiting and on a
 requested stop or completion, only after progress. Each save holds
@@ -740,12 +746,13 @@ day, and these CSVs:
 
 ```text
 loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped
-heldout.csv  attempt,stage,source,games,moves,loss_per_move,fast_loss_per_move,score_ms
+heldout.csv  attempt,stage,source,games,moves,loss_per_move,fast_loss_per_move,score_ms,illegal_mass,illegal_top,fast_illegal_mass,fast_illegal_top
 ```
 
 Losses are nats per move. Held-out rows score the same games at four
-visits and at one; `score_ms` covers both and `heldout-rising` reads four
-visits only. Each loss segment starts after the preceding save.
+visits and at one; `score_ms` covers both and the illegal-choice check,
+and `heldout-rising` reads four visits only. Saves before the check have
+no illegal columns. Each loss segment starts after the preceding save.
 In `loss.csv`, `stage` and `file` list each file the update read,
 space-separated in first-read order, the stage with its game count
 (`S1:50 S2:6` with `train-0003.uci train-0000.uci`).
@@ -773,7 +780,7 @@ never reads the copy.
 `state` against Stockfish on the GPU system, from a fresh directory:
 
 ```text
-match <state> <visits> <elo> <pairs> [<book> [<concurrency>]]
+match <state> <visits> <elo> <pairs> [<book> [<concurrency> [<tc>]]]
 ```
 
 Calypso plays at 1 to 4 visits, as `train uci <state> <visits>` does
@@ -785,12 +792,26 @@ for smoke tests only. Stockfish uses one thread, 16 MB hash,
 `UCI_LimitStrength` and `UCI_Elo` at 120 s plus 1 s per move, the time
 control its `UCI_Elo` is calibrated at (anchored to CCRL 40/4, see the
 [Stockfish UCI wiki](https://official-stockfish.github.io/docs/stockfish-wiki/UCI-Protocol-and-Stockfish-Commands.html)).
+`<tc>` replaces Stockfish's time control in fastchess form (default
+`120+1`). Routine checks use `10+0.1` with 10 pairs per depth, so their
+absolute numbers are approximate and only the trend counts; the
+calibrated `120+1` check is for the final decision.
 Calypso gets a day plus a minute per move and never needs it. Concurrency
 defaults to 6 games. The result lines (wins, draws, losses, points and Elo
 difference with a 95% interval) go to stdout, the games to `match.pgn`
 and all engine traffic to `match.log` (about 0.5 GB per 400 games).
 Calypso uses CUDA device 0: run matches on a card the training run does
 not use.
+
+The illegal-choice check of the [XL run](#xl-run) also works offline on
+any `state`, at 1 to 4 visits over the first `<games>` games of a UCI game
+file, in forwards of whole games up to 1,024 real moves:
+
+```text
+train xl legal <state> <games.uci> <depth> <games>
+```
+
+It prints `decisions`, `illegal_mass` and `illegal_top` to stdout.
 
 Ladder: 20 pairs at `UCI_Elo` 1500, 2000 and 2500 with the ladder book.
 When the 2500 score is at least 40%, play 200 pairs at 2500 with the

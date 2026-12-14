@@ -274,6 +274,7 @@ The raw scores should favor e1–c1 over e1–g1 in the first game and reverse
 in the second. A board-only guess cannot do that. Filtering out the illegal
 castle hides a wrong ranking. Neither castle need be best.
 Report raw illegal probability and illegal first choices separately.
+The [XL run](../../README.md#xl-run) reports both at each held-out save.
 A probe, a separate test trained to read rights from frozen internal states,
 can show information is available, not that the player used it.
 

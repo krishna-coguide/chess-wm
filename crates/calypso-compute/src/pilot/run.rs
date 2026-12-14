@@ -9,6 +9,9 @@ const BAD: ErrorKind = ErrorKind::InvalidData;
 // costs about 0.9 + d visits (XL 8.25 / 21.36 billion forward MACs at one /
 // four, docs/calypso/performance.md): 2,048 * 4.9 / (1.9 + 4.9) games.
 const SAMPLE: usize = 1_472;
+// The first games of each active cell, also checked for illegal choices at
+// four visits and at one: about 0.7 s per cell (docs/calypso/performance.md).
+const LEGAL: usize = 8;
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
 const WINDOW: usize = 100;
@@ -619,11 +622,13 @@ pub fn read_write_run(
                 halt = Some("stopped: bad file");
             }
             let mut scores = String::from(
-                "attempt,stage,source,games,moves,loss_per_move,fast_loss_per_move,score_ms\n",
+                "attempt,stage,source,games,moves,loss_per_move,fast_loss_per_move,score_ms,illegal_mass,illegal_top,fast_illegal_mass,fast_illegal_top\n",
             );
             // Move-weighted mean of four-visit minus one-visit loss over the
-            // same games.
+            // same games, and decisions, illegal probability and illegal top
+            // choices summed over cells at four visits and at one.
             let (mut sum, mut weight) = (0.0, 0.0);
+            let mut illegal = [(0.0, 0.0, 0.0); 2];
             let active = list
                 .cells
                 .iter()
@@ -638,19 +643,36 @@ pub fn read_write_run(
                         d.read_window(&model, &file, SAMPLE / active, roots, main)?;
                     let (_, _, _, fast_loss) =
                         d.read_window(&model, &file, SAMPLE / active, roots, 1)?;
+                    let mut shares = String::new();
+                    for (depth, totals) in [main, 1].into_iter().zip(&mut illegal) {
+                        let mut input = BufReader::new(File::open(&file)?);
+                        let (n, mass, top) =
+                            d.read_illegal(&model, &mut input, LEGAL, roots, depth)?;
+                        let (n, top) = (f64::from(n), f64::from(top));
+                        write!(shares, ",{},{}", mass / n, top / n).expect("string write");
+                        *totals = (totals.0 + n, totals.1 + mass, totals.2 + top);
+                    }
                     let ms = clock().saturating_sub(start);
                     sum += f64::from(moves) * (loss - fast_loss);
                     weight += f64::from(moves);
                     writeln!(
                         scores,
-                        "{attempt},S{stage},{source},{games},{moves},{loss},{fast_loss},{ms}"
+                        "{attempt},S{stage},{source},{games},{moves},{loss},{fast_loss},{ms}{shares}"
                     )
                     .expect("string write");
                 }
             }
             memory(true)?;
+            let [(n, mass, top), (fast_n, fast_mass, fast_top)] = illegal;
             gap = if weight > 0.0 {
-                format!(" gap_main_fast={:.4}", sum / weight)
+                format!(
+                    " gap_main_fast={:.4} illegal_mass_main={:.6} illegal_mass_fast={:.6} illegal_top_main={:.6} illegal_top_fast={:.6}",
+                    sum / weight,
+                    mass / n,
+                    fast_mass / fast_n,
+                    top / n,
+                    fast_top / fast_n
+                )
             } else {
                 String::new()
             };
