@@ -10,7 +10,8 @@ use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use std::io;
 
-const UNITS: usize = 64;
+// maps.rs stages one score row per unit: a cube has exactly KEYS units.
+const UNITS: usize = KEYS;
 
 // read_batch sorts intact games by length. Budget b·R·P ≤ 64M against
 // the longest game, then trim P to the visible prefixes of this slab.

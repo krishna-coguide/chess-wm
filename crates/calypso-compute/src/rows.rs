@@ -70,7 +70,12 @@ pub(crate) fn ff_gelu_backward(
     let e = Erf::erf(t * FRAC_1_SQRT_2);
     let b = ((-0.5f32 * t) * t).exp();
     let forward = write_bf16(gelu(x, e), invalid(x), activation, i);
-    let reverse = write_bf16(gelu_backward(x, dy, e, b), invalid(x) || invalid(dy), out, i);
+    let reverse = write_bf16(
+        gelu_backward(x, dy, e, b),
+        invalid(x) || invalid(dy),
+        out,
+        i,
+    );
     report(forward || reverse, bad, UNITS);
 }
 
@@ -412,7 +417,9 @@ mod tests {
                 settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
                 BUFFER, BUFFER, BUFFER, terms, residual, cast,
             );
-            println!("ff_norm_backward units={units} terms={terms} residual={residual} cast={cast}");
+            println!(
+                "ff_norm_backward units={units} terms={terms} residual={residual} cast={cast}"
+            );
             let used = |on: bool, attr| if on { attr } else { Dead };
             compile(
                 define_kernel(&kernel).unwrap(),
@@ -443,7 +450,8 @@ mod tests {
             );
         }
         let (settings, device, target) = setup(units);
-        let kernel = ff_gain_total::FfGainTotal::new(settings, device, target, BUFFER, BUFFER, BUFFER);
+        let kernel =
+            ff_gain_total::FfGainTotal::new(settings, device, target, BUFFER, BUFFER, BUFFER);
         println!("ff_gain_total units={units}");
         compile(
             define_kernel(&kernel).unwrap(),

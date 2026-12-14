@@ -1,7 +1,6 @@
 use super::*;
 use crate::rows::{
-    ff_cast, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward,
-    ff_skip,
+    ff_cast, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
 };
 use crate::test_support::{self, Trial, arg, grid};
 use crate::wide::ff_wide;
@@ -341,8 +340,8 @@ fn pilot_time(client: Client) {
     let direct = sparse(2 * C, &[(2, 1.0 + 1.0 / 1024.0), (C + 2, 3.0)]);
     let incoming = trial.upload(direct.clone());
 
-    let [norm, act, skip, g, dz, gd, rebuilt] = [2 * C, 2 * H, 2 * C, 2 * C, 2 * H, 2 * C, 2 * H]
-        .map(|n| trial.upload(vec![0x7fc0u16; n]));
+    let [norm, act, skip, g, dz, gd, rebuilt] =
+        [2 * C, 2 * H, 2 * C, 2 * C, 2 * H, 2 * C, 2 * H].map(|n| trial.upload(vec![0x7fc0u16; n]));
     let [inv, dg, indirect, dx, partials] =
         [2, C, 2 * C, 2 * C, 128 * C].map(|n| trial.upload(vec![f32::NAN; n]));
     let [bn, ba, bs, bg, bz, b_gain, b_norm, b_add] =
