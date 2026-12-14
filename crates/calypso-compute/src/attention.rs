@@ -2,6 +2,9 @@ use crate::KEYS;
 use crate::expansion::{invalid, narrow, widen};
 use cubecl::prelude::*;
 
+#[cfg(feature = "cuda")]
+pub(crate) mod square;
+
 pub(crate) const CHANNELS: usize = 64;
 const OFFSETS: usize = 225;
 
@@ -134,17 +137,6 @@ pub(crate) fn board_scores(row: &mut [f32], shift: &[f32], u: usize) {
         let file = 7 + key % 8 - query % 8;
         row[key] = row[key] / 8.0 + shift[head * OFFSETS + rank * 15 + file];
         key += 1;
-    }
-}
-
-#[cube(launch, no_contraction)]
-pub(crate) fn attn_board(shift: &[f32], raw: &mut [f32], bad: &mut [u32]) {
-    let u = ABSOLUTE_POS;
-    if u < bad.len() {
-        let start = u * KEYS;
-        board_scores(&mut raw[start..start + KEYS], shift, u);
-        let (status, _, _) = softmax(&mut raw[start..start + KEYS]);
-        bad[u] = status;
     }
 }
 
@@ -531,7 +523,7 @@ mod tests {
     fn shifts() -> [KernelDefinition; 2] {
         use crate::test_support::{BUFFER, setup};
 
-        let (settings, device, target) = setup(256);
+        let (settings, device, target) = setup(64);
         let parts = attn_shift_parts::AttnShiftParts::new(settings, device, target, BUFFER, BUFFER);
         let (settings, device, target) = setup(64);
         let shift = attn_shift::AttnShift::new(settings, device, target, BUFFER, BUFFER, BUFFER);
@@ -598,7 +590,7 @@ mod tests {
         );
 
         let [parts, shift] = shifts();
-        println!("attn_shift_parts units=256");
+        println!("attn_shift_parts units=64");
         compile(parts, &[ReadOnly, WriteOnly]);
         println!("attn_shift units=64");
         compile(shift, &[ReadOnly, ReadWrite, WriteOnly]);
@@ -620,16 +612,13 @@ mod tests {
             &[ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
         );
 
-        let normalize = [ReadOnly, ReadWrite, WriteOnly];
-        let (settings, device, target) = setup(64);
-        let board = attn_board::AttnBoard::new(settings, device, target, BUFFER, BUFFER, BUFFER);
-        println!("attn_board units=64");
-        compile(define_kernel(&board).unwrap(), &normalize);
-
         let (settings, device, target) = setup(64);
         let history =
             attn_history::AttnHistory::new(settings, device, target, BUFFER, BUFFER, BUFFER);
         println!("attn_history units=64");
-        compile(define_kernel(&history).unwrap(), &normalize);
+        compile(
+            define_kernel(&history).unwrap(),
+            &[ReadOnly, ReadWrite, WriteOnly],
+        );
     }
 }
