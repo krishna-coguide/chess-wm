@@ -1,6 +1,6 @@
+use crate::KEYS;
 use crate::expansion::{count, invalid, narrow, widen};
 use crate::rows::cube_sum;
-use crate::{KEYS, center};
 use cubecl::prelude::*;
 
 pub(crate) const WIDTH: usize = 4 * KEYS;
@@ -10,48 +10,6 @@ pub(crate) const WIDTH: usize = 4 * KEYS;
 #[cube]
 fn full(i: usize, width: usize, bank: usize) -> usize {
     return i / WIDTH * width + bank * WIDTH + i % WIDTH;
-}
-
-// Keep S for attention. Only the copy for the write is centered, before any bias.
-#[cube]
-fn fresh(scores: &mut [f32], sc: &mut [f32], target: usize) {
-    let row = &mut sc[target..target + KEYS];
-    // Slice copy leaves an unlowered pointer operation on the LLVM path.
-    let mut key = 0usize;
-    while key < KEYS {
-        row[key] = scores[key];
-        key += 1;
-    }
-    center(row);
-}
-
-// A cube of KEYS units owns KEYS consecutive score rows. They pass through
-// shared memory, so every global load and store is coalesced. A row stride
-// of KEYS + 1 words keeps the units' row walks free of bank conflicts.
-const STRIDE: usize = KEYS + 1;
-
-#[cube]
-fn load_rows(raw: &mut [f32], tile: &mut [f32]) {
-    let first = CUBE_POS * KEYS * KEYS;
-    for row in 0..KEYS {
-        let i = first + row * KEYS + ABSOLUTE_POS % KEYS;
-        if i < raw.len() {
-            tile[row * STRIDE + ABSOLUTE_POS % KEYS] = raw[i];
-        }
-    }
-    sync_cube();
-}
-
-#[cube]
-fn store_rows(tile: &[f32], raw: &mut [f32]) {
-    sync_cube();
-    let first = CUBE_POS * KEYS * KEYS;
-    for row in 0..KEYS {
-        let i = first + row * KEYS + ABSOLUTE_POS % KEYS;
-        if i < raw.len() {
-            raw[i] = tile[row * STRIDE + ABSOLUTE_POS % KEYS];
-        }
-    }
 }
 
 #[cube]
@@ -233,7 +191,7 @@ pub(crate) fn map_backward(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attention::board_scores;
+    use crate::center;
 
     #[test]
     fn lowers_maps_to_sm120() {
@@ -293,24 +251,6 @@ mod tests {
             define_kernel(&kernel).unwrap(),
             &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
         );
-    }
-
-    #[test]
-    fn centers_only_the_write_copy() {
-        let mut raw = [8.0; 2 * KEYS];
-        raw[127] = 24.0;
-        let mut sc = [0.0; 2 * KEYS];
-        board_scores(&mut raw[KEYS..], &[1.0; 225], 1);
-        fresh(&mut raw[KEYS..], &mut sc, KEYS);
-        // The second row has 63 twos and one four. Its mean is exactly 65/32.
-        for (i, score, centered) in [
-            (63, 8.0f32, 0.0f32),
-            (64, 2.0, -1.0 / 32.0),
-            (127, 4.0, 63.0 / 32.0),
-        ] {
-            assert_eq!(raw[i].to_bits(), score.to_bits(), "{i}");
-            assert_eq!(sc[i].to_bits(), centered.to_bits(), "{i}");
-        }
     }
 
     #[test]

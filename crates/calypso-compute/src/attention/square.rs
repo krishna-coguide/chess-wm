@@ -363,7 +363,7 @@ fn add_f32(values: &mut Array<f32>, extra: &[f32], target: usize) {
     }
 }
 
-// The prepare map: tanh of the fresh centered scores, as maps::prepare.
+// The prepare map: tanh of the centered shifted scores.
 #[cube]
 fn centered_tanh(a: &Array<f32>, t: &mut Array<f32>) {
     #[unroll]
@@ -382,7 +382,7 @@ fn centered_tanh(a: &Array<f32>, t: &mut Array<f32>) {
     }
 }
 
-// The map gradient H through tanh, centered per row, as maps::prepare_backward.
+// The map gradient H through tanh, centered per row.
 #[cube]
 fn through_map(t: &mut Array<f32>, h: &[f32], base: usize, width: usize) {
     #[unroll]
