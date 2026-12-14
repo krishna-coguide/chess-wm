@@ -3,7 +3,8 @@ use crate::rows::{
     ff_cast, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip,
 };
 use crate::test_support::{self, Trial, arg, grid};
-use crate::wide::ff_wide;
+use crate::wide::ff_wide_staged;
+use crate::wide::test_support::ff_wide;
 use cubecl::e2m1;
 use cubecl::features::ScaledMmaConfig;
 use cubecl::std::tensor::TensorHandle;
@@ -956,10 +957,16 @@ fn pilot_time(client: Client) {
         let out = trial.upload(vec![f32::NAN; rows.strict_mul(cols)]);
         let bad = trial.status(cubes, 1, 0);
         trial.wait();
-        ff_wide::launch(
+        // As Dispatch::wide: 64 squares for dW, 128 squares otherwise.
+        let (tiles, size, stages) = if dw {
+            ((rows / 64).strict_mul(cols / 64), 64, 2)
+        } else {
+            (rows.div_ceil(128).strict_mul(cols / 128), 128, 3)
+        };
+        ff_wide_staged::launch(
             &client,
-            grid(cubes),
-            CubeDim::new_1d(32),
+            grid(tiles),
+            CubeDim::new_1d(128),
             arg(left),
             arg(right),
             arg(&out),
@@ -968,6 +975,8 @@ fn pilot_time(client: Client) {
             o,
             dx,
             dw,
+            size,
+            stages,
         );
         out
     };
@@ -1309,4 +1318,169 @@ fn check_dots(
         }
     }
     assert_eq!(nonzero, [true; 2], "{name}");
+}
+
+// The trainer's staged shapes with row and depth tails, clean and with NaN,
+// Inf*0, Inf-Inf and FP32 overflow: outputs equal ff_wide bit for bit and
+// both flag exactly the planes whose operands or sums leave the finite range.
+#[test]
+#[ignore = "requires an SM120 GPU"]
+fn staged_wide_on_sm120() {
+    test_support::on_cuda(|client| {
+        let cases: [(usize, usize, bool, bool, usize); 16] = [
+            (256, 256, false, false, 17),
+            (256, 256, false, false, 2),
+            (256, 256, false, false, 300),
+            (1024, 2048, false, false, 200),
+            (1024, 384, false, false, 150),
+            (64, 1024, false, false, 77),
+            (256, 256, true, false, 2),
+            (256, 256, true, false, 300),
+            (2048, 1024, true, false, 130),
+            (1024, 384, true, false, 150),
+            (256, 256, false, true, 17),
+            (256, 256, false, true, 300),
+            (1024, 2048, false, true, 70),
+            (64, 1024, false, true, 333),
+            (1024, 384, false, true, 150),
+            (256, 128, false, true, 1),
+        ];
+        let mut seed = 0x1234_5678u32;
+        for (i, o, dx, dw, m) in cases {
+            let reverse = dx || dw;
+            let (width, n) = if reverse { (o, i) } else { (i, o) };
+            let rows = if dw { o } else { m };
+            let depth = if dw { m } else { width };
+            let cols = n;
+            let planes = rows.div_ceil(16).strict_mul(cols / 32);
+            let a_at = |r: usize, k: usize| {
+                if dw {
+                    k.strict_mul(width).strict_add(r)
+                } else {
+                    r.strict_mul(width).strict_add(k)
+                }
+            };
+            let b_at = |c: usize, k: usize| {
+                if reverse {
+                    k.strict_mul(i).strict_add(c)
+                } else {
+                    c.strict_mul(i).strict_add(k)
+                }
+            };
+            let right_len = if dw { m.strict_mul(i) } else { i.strict_mul(o) };
+            for poison in 0..5usize {
+                let mut draw = || {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    0x3e80u16.strict_add(u16::try_from(seed >> 24).unwrap())
+                };
+                let mut left: Vec<u16> = (0..m.strict_mul(width)).map(|_| draw()).collect();
+                let mut right: Vec<u16> = (0..right_len).map(|_| draw()).collect();
+                let mut flagged = vec![false; planes];
+                let row_band = |flagged: &mut Vec<bool>, r: usize| {
+                    for x in 0..cols / 32 {
+                        flagged[(r / 16).strict_mul(cols / 32).strict_add(x)] = true;
+                    }
+                };
+                match poison {
+                    1 => {
+                        left[a_at(0, depth.strict_sub(1))] = 0x7fc0;
+                        row_band(&mut flagged, 0);
+                    }
+                    2 => {
+                        let k = depth / 2;
+                        for r in 0..rows {
+                            left[a_at(r, k)] = 0;
+                        }
+                        right[b_at(cols.strict_sub(1), k)] = 0x7f80;
+                        for y in 0..rows.div_ceil(16) {
+                            flagged[y.strict_mul(cols / 32).strict_add(cols.strict_sub(1) / 32)] =
+                                true;
+                        }
+                    }
+                    3 if depth >= 2 => {
+                        left[a_at(rows.strict_sub(1), 0)] = 0x7f80;
+                        left[a_at(rows.strict_sub(1), 1)] = 0xff80;
+                        row_band(&mut flagged, rows.strict_sub(1));
+                    }
+                    4 if depth >= 2 => {
+                        let r = 33.min(rows.strict_sub(1));
+                        for k in 0..depth {
+                            left[a_at(r, k)] = 0x7f70;
+                        }
+                        row_band(&mut flagged, r);
+                    }
+                    _ => {}
+                }
+                let mut trial = Trial::new(client.clone());
+                let l = trial.upload(left);
+                let rt = trial.upload(right);
+                let [y0, y1] =
+                    [(); 2].map(|()| trial.upload(vec![f32::NAN; rows.strict_mul(cols)]));
+                let [b0, b1] = [(); 2].map(|()| trial.upload(vec![u32::MAX; planes]));
+                trial.wait();
+                ff_wide::launch(
+                    &client,
+                    grid(planes),
+                    CubeDim::new_1d(32),
+                    arg(&l),
+                    arg(&rt),
+                    arg(&y0),
+                    arg(&b0),
+                    i,
+                    o,
+                    dx,
+                    dw,
+                );
+                let staged = if dw {
+                    assert!(rows.is_multiple_of(64) && cols.is_multiple_of(64));
+                    (grid((rows / 64).strict_mul(cols / 64)), 64usize, 2usize)
+                } else {
+                    assert!(cols.is_multiple_of(128), "{cols}");
+                    (grid(rows.div_ceil(128).strict_mul(cols / 128)), 128, 3)
+                };
+                ff_wide_staged::launch(
+                    &client,
+                    staged.0,
+                    CubeDim::new_1d(128),
+                    arg(&l),
+                    arg(&rt),
+                    arg(&y1),
+                    arg(&b1),
+                    i,
+                    o,
+                    dx,
+                    dw,
+                    staged.1,
+                    staged.2,
+                );
+                trial.wait();
+                let [r0, r1] = [&y0, &y1].map(|y| trial.read::<f32>(y));
+                let [s0, s1] = [&b0, &b1].map(|b| trial.read::<u32>(b));
+                let mut nan = 0usize;
+                for (j, (p, q)) in r0.iter().zip(&r1).enumerate() {
+                    assert!(
+                        p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan()),
+                        "{i} {o} {dx} {dw} m={m} poison={poison} cell {j}: {p} vs {q}"
+                    );
+                    nan += usize::from(!p.is_finite());
+                }
+                if poison == 0 {
+                    assert_eq!(nan, 0);
+                }
+                for (name, s) in [("direct", &s0), ("staged", &s1)] {
+                    let got: Vec<bool> = s.iter().map(|&v| v != 0).collect();
+                    assert!(s.iter().all(|&v| v <= 32), "{name} count");
+                    assert_eq!(
+                        got, flagged,
+                        "{name} {i} {o} {dx} {dw} m={m} poison={poison} {s:?}"
+                    );
+                }
+                println!(
+                    "ok i={i} o={o} dx={dx} dw={dw} m={m} poison={poison} planes={planes} flagged={} nonfinite={nan} counts={:?}",
+                    flagged.iter().filter(|&&f| f).count(),
+                    s1.iter().filter(|&&v| v != 0).take(4).collect::<Vec<_>>()
+                );
+            }
+        }
+    });
 }
