@@ -304,16 +304,25 @@ resident, repeat with `--offline --rebuild`; require identical output and no fet
 A cache hit alone cannot prove a local build. Review licenses before redistribution.
 
 The build installs `libexec/calypso-compute-tests` under the printed path.
-Run it with `--exact scores_live_tests::centers_on_sm120` and require one
+Run it with `--list`. For `scores_live_tests::centers_on_sm120` and both
+expansion names below, run `--exact NAME` separately and require one
 ignored test, not zero matches. This confirms preparation, not GPU execution.
 
 Only with separate approval, verify the reviewed build and its full Nix closure
-on one isolated full RTX PRO 6000 Blackwell Server Edition. Enable just that
-ignored test in two fresh processes under external deadlines. In each run,
+on one isolated full RTX PRO 6000 Blackwell Server Edition. Enable just the
+score test in two fresh processes under external deadlines. In each run,
 trace all four launches to completion on the verified card. Require exact finite
 answers for synthetic Pilot and XL scores and direct feedback. Check the drain
 and shutdown message, clean exit and device release independently. Stop on
 failure or missing evidence.
+
+Only after the score check and with approval for expansion, use the same
+executable with `--exact --ignored --no-capture --test-threads=1 NAME`.
+Run `expansion::live_tests::pilot_on_sm120` first. Require driver JIT of the
+verified `sm_120a` products, matching results, one test passed, drain and
+shutdown, clean exit and device release before `expansion::live_tests::xl_on_sm120`.
+Check XL the same way. Stop on failure or missing evidence. Neither trial
+establishes production safety or speed.
 
 ## Testing and validation
 

@@ -366,14 +366,24 @@ factors and merge, six products). Inspect every body, not just the names.
 CubeCL emitted PTX 8.7 for `sm_120a`. Trace packed values and scales through
 the scaled 16×8×64 instruction to FP32 stores for all three products at both sizes.
 Verify rescaling order and barriers. Check shared offsets against reserved bytes.
-With inputs resident, one local build took 272 s (four cores requested,
+With inputs resident, an earlier local build took 272 s (four cores requested,
 3.8 GiB sampled drop in free space). The offline rebuild matched byte for byte.
 
 In the PTX for `center_scores`,
 each thread guards a complete row, sums 64 keys in order, scales by 1/64 and subtracts
 in FP32. Adjacent threads start 256 bytes apart. PTX isn't execution evidence.
-The ignored GPU test covers only `center_scores` on synthetic boards, not
-expansion. The application does not launch these kernels.
+The application does not launch these kernels.
+
+**What would the ignored GPU tests prove?** After the separate score check,
+the [expansion trials](../../crates/calypso-compute/src/expansion/live_tests.rs)
+use two synthetic boards at a time, Pilot before XL. An asymmetric exact case
+checks every code and scale in all six layouts, Y, dX, both dW partials and
+their sum. One seeded input per size checks those products against FP64 dots
+of the device's own decoded packs. `check_dots` sets the FP32 error bound
+from sum length and absolute products. Both cases check invalid counts.
+Require the `mxf4nvf4` instructions in each product's `sm_120a` PTX, successful
+driver JIT and matching results on the verified card. A pass covers only
+these cases, not quantization accuracy on games or throughput.
 
 Before launch the application must validate exclusive contiguous FP32 scratch
 `[B,h,64,64]`: B > 0 roots, h = 4 / 16 heads initially or four on a route.
@@ -391,9 +401,10 @@ The app must own the client and order work across threads. Before acceptance or 
 read or `sync_buffers` outputs and mutated state; reject failed or nonfinite batches.
 Stop input, drain, join under one deadline, release and verify runners stopped even on failure.
 
-Model and hardware owners must verify driver JIT (API ≥12080), both paths on exact
-cases including tails and boundary impulses, and batch rejection. Trace dispatch and
-executed instructions for FP32 centering and eligible NVFP4 forward, dX and dW separately.
+Before production use, model and hardware owners must verify driver JIT
+(API ≥12080), both paths on exact cases including tails and boundary impulses,
+and batch rejection. Trace application dispatch and executed instructions
+for FP32 centering and eligible NVFP4 forward, dX and dW separately.
 Measure memory and unprofiled time at scale. Pilot is a sanity check only.
 
 CubeCL’s [features](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl/Cargo.toml#L20-L73) include `cuda`,
@@ -421,9 +432,9 @@ codes per 32-bit word and four separate scale bytes per scale word:
 logical width K for values, K/64 words for scales. That's 9 bytes per
 16 values before outer factors. It does not settle rounding: the tile
 [block_scale](https://github.com/tracel-ai/cubecl/blob/v0.12.0-pre.3/crates/cubecl-tile/src/stage/transport/quantize.rs#L316-L336) rounds **up**. A supported type or a test
-that can skip isn't proof. Each direction needs nonzero asymmetric answers,
-actual dispatch and machine instructions traced to that product, not
-unpacking into BF16. Missing native support blocks the claim.
+that can skip isn't proof. Each direction needs nonzero asymmetric answers
+from the native product, not unpacking into BF16. Missing native support
+blocks the claim.
 
 ## Mixed execution
 
