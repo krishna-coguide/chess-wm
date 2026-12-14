@@ -240,6 +240,78 @@ supports `train xl run`, then as root run `nix-env -p /nix/var/nix/profiles/caly
 Use `umask 077`, no tracing or core dumps, and persistent private storage.
 Work from `/var/lib/calypso-xl` (root only). Keep the host up.
 
+**Trainer.** The service runs this command from `run/`. Use a separate
+private directory and list for probes. The caller verifies every file first.
+
+```text
+train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after]
+```
+
+Use a positive, finite rate multiplier. Set the physical pass limit to
+599–4,096 real moves and the update limit to at least that many. Actual
+counts can be smaller. Pack whole games in file order,
+close each update before the next game would overflow, and drain the tail of
+each file. Within an update, sort each pass shortest first. One attempt
+covers all its passes. A numeric veto before the optimizer skips and counts
+those games instead of updating. The fourth veto within an hour seals a
+save and stops. Errors after mutation discard all work since the last save.
+See [XL rates and batches](docs/calypso/performance.md#xl-rates-and-batches).
+
+A fresh run starts from seed zero. Otherwise resume the largest ten-digit
+`saves/<attempt>/`, never `.staging`. Both limits must match. `stop_after`
+is an absolute positive attempt number (optimizer steps plus skipped
+updates). Exit 0 at that limit or completion, 65 for invalid input or data
+or a full disk, 1 for other errors. The command reports both the saved and
+requested multipliers on resume. Change rate only on an approved rollback.
+
+**Selection.** Divide sustained end-to-end moves/s times 1,814,400 seconds
+by total planned training plies to get `f`. Charge validation and saving.
+Within each stage, number training files from `j = 0` in report order. Keep
+file `j` if `floor((j+1) f) > floor(j f)`. If none qualify, keep the first.
+Above 1 keep all and expect a shorter run. Compare selected plies, projected
+days and stage shares with the budget; report to the lead for approval
+before starting. Sum the selected report rows for each stage and source.
+The trainer checks consumed games and plies (including skips) at each EOF;
+individual skips have no source label.
+
+Use LF-terminated lines and single spaces in `run.list`, stages S1–S4 in
+order. For each stage list all validation sources first (lowercase letters
+and digits), then unique training basenames with four decimal digits.
+Use `S<k>/train-NNNN.uci` and `heldout/S<k>-<source>.uci` under the data
+directory. Never list tests. The final `end` fixes the game count. The
+trainer requires each previous list as an exact prefix and no changes after
+`end`. Deliver `end` before more than 85% of the final games are consumed.
+
+```text
+heldout S<k> <source>
+S<k> train-NNNN.uci <games> <plies>
+end
+```
+
+The trainer polls every minute for missing data, list extensions, or
+`end` before S4. A stage needs all its nonempty validation files. At each
+save, score the first 512 games (all if fewer) per available stage and
+source at main depth. Three consecutive rises in the move-weighted mean
+over cells common to adjacent saves set `heldout-rising` in `status`.
+It also gives the committed game count, moves/s over up to 100 updates,
+and the last save's optimizer step and Unix time in milliseconds.
+
+Save after an hour at an update boundary, at stage end, before waiting and
+on a requested stop or completion, only after progress. Each save holds
+`state` (version 2, including the list and optimizer), `cursor` (stage,
+basename, number of committed lines), a `kept` marker for stage ends or
+the first save of a UTC day, and these CSVs:
+
+```text
+loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped
+heldout.csv  attempt,stage,source,games,moves,loss_per_move,score_ms
+```
+
+Losses are nats per move. Each loss segment starts after the preceding
+save. `skipped=1` leaves loss and gradient norm empty. Time feed, passes
+and optimizer separately; the last update row's `save_ms` covers scoring
+through state sync. Use wall time for end-to-end rates.
+
 **Before a restore, rollback or production start after drills or probes,**
 stop training, both timers and both copy jobs before switching `run`,
 `run.list` or `env`. Keep prior run history intact. Resolve any `.bad`

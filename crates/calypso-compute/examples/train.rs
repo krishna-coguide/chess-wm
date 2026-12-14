@@ -1,13 +1,53 @@
-use cubecl::Device;
 use cubecl::device_handle::DeviceHandle;
 use cubecl::future::block_on;
+use cubecl::{Device, MemoryScope};
 use std::env;
+use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-fn run(sample: &Path, reserved: Option<&Path>, prior: Option<&Path>) -> io::Result<()> {
+const PASS: std::ops::RangeInclusive<u32> = 599..=4096;
+const WAIT: Duration = Duration::from_mins(1);
+
+fn run(args: &[OsString]) -> io::Result<()> {
+    let bad = ErrorKind::InvalidInput;
+    let (sample, reserved, prior, xl) = match args {
+        [cmd, path] if cmd == "score" => (path, None, None, None),
+        [cmd, path, reserved] if cmd == "start" => (path, Some(reserved), None, None),
+        [cmd, path, reserved, prior] if cmd == "resume" => {
+            (path, Some(reserved), Some(prior), None)
+        }
+        [cmd, action, path, data, rate, pass, update, rest @ ..]
+            if cmd == "xl" && action == "run" && rest.len() <= 1 =>
+        {
+            let number = |x: &OsString| x.to_str().and_then(|s| s.parse::<u32>().ok()).ok_or(bad);
+            let rate = rate
+                .to_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .ok_or(bad)?;
+            let roots = number(pass)?;
+            let moves = number(update)?;
+            let stop = rest.first().map(number).transpose()?;
+            if !PASS.contains(&roots)
+                || roots > moves
+                || stop == Some(0)
+                || !rate.is_finite()
+                || rate <= 0.0
+                || path.is_empty()
+                || data.is_empty()
+            {
+                return Err(bad.into());
+            }
+            (path, Some(data), None, Some((rate, roots, moves, stop)))
+        }
+        _ => return Err(bad.into()),
+    };
+    let sample = Path::new(sample);
+    let reserved = reserved.map(Path::new);
+    let prior = prior.map(Path::new);
     let device = Device::cuda(0).map_err(io::Error::other)?;
     let raw = cubecl::RuntimeId::strip(device.to_id());
     // Initialization can start the runner. Drop all clients before shutdown,
@@ -25,10 +65,47 @@ fn run(sample: &Path, reserved: Option<&Path>, prior: Option<&Path>) -> io::Resu
                 .and_then(|card| card.pci_address)
                 .ok_or(ErrorKind::Unsupported)?;
             eprintln!("CUDA device 0: {pci}");
-            if let Some(validation) = reserved {
-                return calypso_compute::read_write_training(&client, sample, validation, prior);
+            let memory = |phase| {
+                let usage = client.memory_report(MemoryScope::CurrentStream).usage();
+                let used = usage.in_use_bytes;
+                let reserved = usage.reserved_bytes;
+                if phase {
+                    eprintln!("CUDA bytes: in_use={used} reserved={reserved}");
+                }
+                if phase || reserved > used.strict_add(used / 10) {
+                    client.memory_cleanup().map_err(io::Error::other)?;
+                }
+                Ok(())
+            };
+            if let Some((rate, roots, moves, stop)) = xl {
+                return calypso_compute::read_write_run(
+                    &client,
+                    sample,
+                    reserved.expect("XL data"),
+                    rate,
+                    roots,
+                    moves,
+                    stop,
+                    || {
+                        u64::try_from(
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis(),
+                        )
+                        .expect("Unix milliseconds fit")
+                    },
+                    || std::thread::sleep(WAIT),
+                    memory,
+                    |line| eprintln!("{line}"),
+                );
             }
-            let (decisions, total, mean) = calypso_compute::read_score(&client, sample)?;
+            if let Some(validation) = reserved {
+                return calypso_compute::read_write_training(
+                    &client, sample, validation, prior, memory,
+                );
+            }
+            let (decisions, total, mean) = calypso_compute::read_score(&client, sample, memory)?;
             Ok(format!(
                 "decisions={decisions} total_nats={total} mean_nats={mean}"
             ))
@@ -47,31 +124,17 @@ fn run(sample: &Path, reserved: Option<&Path>, prior: Option<&Path>) -> io::Resu
 
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let mut args = env::args_os().skip(1);
-    let result = match (
-        args.next(),
-        args.next(),
-        args.next(),
-        args.next(),
-        args.next(),
-    ) {
-        (Some(command), Some(path), None, None, None) if command == "score" => {
-            run(Path::new(&path), None, None)
-        }
-        (Some(command), Some(path), Some(reserved), None, None) if command == "start" => {
-            run(Path::new(&path), Some(Path::new(&reserved)), None)
-        }
-        (Some(command), Some(path), Some(reserved), Some(prior), None) if command == "resume" => {
-            run(
-                Path::new(&path),
-                Some(Path::new(&reserved)),
-                Some(Path::new(&prior)),
-            )
-        }
-        _ => Err(ErrorKind::InvalidInput.into()),
-    };
-    if let Err(error) = result {
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    if let Err(error) = run(&args) {
         eprintln!("train failed: {}", error.kind());
+        if args.first().is_some_and(|cmd| cmd == "xl")
+            && matches!(
+                error.kind(),
+                ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::StorageFull
+            )
+        {
+            return ExitCode::from(65);
+        }
         return ExitCode::FAILURE;
     }
     return ExitCode::SUCCESS;

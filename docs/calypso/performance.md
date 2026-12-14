@@ -617,6 +617,45 @@ that can skip isn't proof. Each direction needs nonzero asymmetric answers
 from the native product, not unpacking into BF16. Missing native support
 blocks the claim.
 
+### XL rates and batches
+
+```text
+[whole games] -> [passes at fixed weights] -> [one clip] -> [one update]
+```
+
+**How much does each move count?** Draw one exit per update. Divide the
+policy feedback by the real move count of the **whole update**, sum the
+pass gradients in FP32 in order, then clip the global norm at 1. Pick the
+smallest of 8,192, 16,384 and 32,768 moves per update projected to keep
+optimizer time at or below 10% of training time. If none qualifies, report
+the miss and use 32,768. Fix that limit and the measured physical pass limit
+for the [run](../../README.md#xl-run). Do not ramp either one.
+
+Use each peak below times the chosen multiplier times one
+[schedule factor](../../crates/calypso-compute/src/pilot/run.rs). Compare
+0.5, 1 and 2 on the same first-stage prefix using held-out loss; discard
+probe weights. Count real moves and games through the current update,
+including skips. Warm up linearly from zero to 1 over 2²¹ moves, so an
+8,192-move first update gets 1/256. Stay at 1 until the final game count
+is known and the fraction of games consumed `p` exceeds 0.85. Then use
+`1 − (2/3)√((p−0.85)/0.15)`, ending at one third. Do not reset between
+stages. The three phases follow [MiniCPM Eq. 1](https://arxiv.org/pdf/2404.06395),
+the square-root tail follows [Hägele et al. §3](https://arxiv.org/pdf/2405.18392)
+and the moderate floor follows [Luo et al. §3.1](https://arxiv.org/pdf/2511.18903).
+The warmup length is a choice for this probe, not a measured optimum.
+
+For [Muon](player.md#where-feedback-goes) let `r = outputs/inputs` and
+`b` be the longer side. Transfer each corresponding Pilot rate as
+`0.01 √((r_XL/r_Pilot)(b_Pilot/b_XL))` before the `0.2√b` gain
+([width transfer, Table 1 and Appendix G](https://arxiv.org/pdf/2512.05620),
+[Moonlight Eq. 4](https://arxiv.org/pdf/2502.16982)). This gives 0.005 on
+boards, 0.01/√2 on time and cross K,V,O, and 0.005/√2 on cross Q.
+Multiply old weights by `1 − 0.01η` for scheduled rate η, before gain.
+AdamW uses no decay: keep 0.001 except for the move projection, where
+quadrupling input width gives 0.00025 by the inverse-width rule
+([Table 3](https://arxiv.org/pdf/2203.03466)). These transfers from text
+models are hypotheses for chess. Sources checked 2026-12-14.
+
 ## Mixed execution
 
 ```text
