@@ -391,8 +391,7 @@ cross Q D→H, K,V H→H and O H→D.
   Time Q,K,V and cross K,V each [share one launch](../../crates/calypso-compute/src/grouped.rs) per direction.
 
 **Ordinary attention.** The [read kernels](../../crates/calypso-compute/src/attention.rs)
-cover the prepare block's board, time and cross reads, not map updates or
-map-biased heads. All other board blocks use [flash board attention](#flash-board-attention).
+cover time and cross reads. Board blocks use [flash board attention](#flash-board-attention).
 Bind the shared projections above in [player order](player.md#one-decision).
 Use contiguous `[row,head,64]` views so joining heads needs no copy.
 
@@ -428,8 +427,7 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
    Add direct feedback once. Sum shared gradients in FP32 and finish cross
    history feedback before [reversing time once](player.md#where-feedback-goes).
 
-**Flash board attention.** Ordinary board blocks (spatial, all but the last
-prepare block, finish) and map route and use blocks never store scores. In [square](../../crates/calypso-compute/src/attention/square.rs)
+**Flash board attention.** Board blocks never store scores. In [square](../../crates/calypso-compute/src/attention/square.rs)
 one cube of 128 units owns one head of ceil(boards/16) strided boards.
 Q, K, V and dY panels land in shared memory padded to 72 BF16 per row.
 
@@ -450,6 +448,10 @@ Q, K, V and dY panels land in shared memory padded to 72 BF16 per row.
   adds transport's compact X to Z before the row correction, writes dS,
   then adds the direct score feedback GC before the products and stripes.
   `map_backward` then updates H from that dS.
+- `attn_square_prepare` and `attn_square_prepare_backward` serve the last
+  prepare block. Forward also writes the BF16 map tanh(center(S)) for every
+  head. Backward replays S and adds center(H(1 − tanh²)) to dS after the row
+  correction, so neither FP32 scores nor tanh are saved.
 - Status is one count per cube from an FP32 probe (`x·0` is zero only for
   finite x) over scores, sums, outputs and parts.
 
@@ -504,8 +506,7 @@ training, including both directions of feedback, all map and policy kernels,
 and each optimizer shape. Match every logged entry to a nonempty PTX file in
 `share/`. Keep the original `center_scores.ptx` name. Recheck the set when a
 launch changes: the earlier sample missed a slice copy that failed LLVM
-verification in both `prepare` and `route`. The [map kernels](../../crates/calypso-compute/src/maps.rs)
-copy fresh scores one key at a time before centering the write.
+verification in both `prepare` and `route`.
 
 In the PTX for `center_scores`,
 each thread guards a complete row, sums 64 keys in order, scales by 1/64 and subtracts
