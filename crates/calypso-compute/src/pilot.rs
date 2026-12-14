@@ -1,6 +1,7 @@
 mod block;
 mod dispatch;
 mod model;
+mod update;
 
 use crate::attention::{CHANNELS, attn_board};
 use crate::expansion::{UNITS, widen};
