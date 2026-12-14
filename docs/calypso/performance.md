@@ -366,11 +366,8 @@ plus status. No partial norm or partial maximum suffices.
 
 **Shared projections.** Use contiguous row-major BF16 bits (`u16`) for X `[M,I]`,
 W `[O,I]` and G `[M,O]`; all [three directions](#three-directions) return FP32.
-Attention can use the same entries: separate square Q,K,V,O at D or H;
-cross Q D→H, K,V H→H and O H→D. Normalize each source once. Apply tags or
-rotations after FP32 projection; join heads in BF16 before O and its skip.
-Sum shared readers before K,V reverse and merge input paths with `ff_add`
-before reversing a shared norm.
+For attention use separate square Q,K,V,O at D or H;
+cross Q D→H, K,V H→H and O H→D.
 
 - [Native](../../crates/calypso-compute/src/expansion.rs) only on [eligible boards](#native-precision).
   `ff_scan` then `ff_inputs`, `ff_gradients` or `ff_weights` read unchanged originals.
@@ -392,6 +389,61 @@ before reversing a shared norm.
   board FF projection per direction at full batches, four times that at replay.
   Write `4RN` bytes plus status. This isn't measured device traffic.
 
+**Ordinary attention.** The [read kernels](../../crates/calypso-compute/src/attention.rs)
+cover board, time and cross reads, not map updates or map-biased heads.
+Bind the shared projections above in [player order](player.md#one-decision).
+Use contiguous `[row,head,64]` views so joining heads needs no copy.
+
+1. `ff_norm` once per source, then separate Q,K,V. For cross, take Q from
+   spatial output and K,V once from completed time output with its own norm.
+   In [position](../../crates/calypso-compute/src/position.rs), `attn_tag` adds
+   the absolute square tag to cross Q. Then `attn_rotate` turns time and cross
+   Q,K in FP32 at their game-relative slots (all squares at decision time).
+   Use time layout starting at zero for the full K bank. Never rotate V
+   or board projections.
+   Round Q,K,V with `ff_cast` only after positioning.
+2. `attn_dot` forms raw QKᵀ. `attn_board` or `attn_history` divides by eight,
+   adds `[head,15,15]` displacement (key minus query, axes shifted by seven)
+   on boards only and normalizes visible scores in place
+   to FP32 A. `attn_read` with A,V gives Y. Round joined Y for O, then
+   `ff_skip` adds the projection to the original input (spatial for cross).
+3. Keep direct FP32 feedback and cast a copy for both O gradients. Cast O's
+   input gradient to BF16 dY. Replay A from saved Q,K. `attn_dot` on dY,V
+   gives Z. `attn_backward` uses FP32 A and Z for the [row correction](#one-slot-versus-many-queries),
+   replacing Z with dS. `attn_displacement` sums unscaled FP32 board dS.
+4. `attn_read` takes dS,K for dQ. `attn_keys` takes A,dY for dV and dS,Q
+   for dK. Both round coefficients to BF16 for products with FP32 sums;
+   set `scaled` only for dQ,dK to divide the new subtotal by eight.
+   Start key and displacement totals at zero. Add in order across query
+   groups at fixed weights, including every later reader in the same game.
+5. Undo Q,K rotations (`inverse`), K only after all contributions. Gather
+   cross tag gradients with `attn_tags` from unrotated FP32 dQ.
+   Cast dQ,dK,dV to BF16 for projection gradients. `ff_add` combines input
+   gradients per source before `ff_gain` and `ff_norm_backward` on the
+   original input and saved inverse RMS.
+   Add direct feedback once. Sum shared gradients in FP32 and finish cross
+   history feedback before [reversing time once](player.md#where-feedback-goes).
+
+**How much scratch?** Take b consecutive decisions at a time without
+shrinking the physical projections. For h heads and R questions per decision,
+store `[b,R,h,P]` scores with keys contiguous. Board layout is one `u32` h,
+R = P = 64, with matching local Q,K,V. Time and cross use M packed slots
+within the limits above, including starts. Bind `u32` layout
+`[h,R,first,b,(start,end) per slot]` with exclusive game ends, R = 1 or 64
+respectively. Q covers slots `[first,first+b)`. Keep all M keys and values.
+P is the longest visible prefix in this group. Read only from game start
+through the query slot inclusive.
+Require `bRP ≤ 64M`; smaller groups cost more launches and scans of all M keys.
+
+Each visible pair per head costs 64 multiply-adds per product: two products
+forward and five backward including score replay. Count `64BD` pairs per
+board call, `(H/64)·Σ T(T+1)/2` for time over games of T slots, 64 times
+that for cross. At [full batches](#what-lives-at-once) with M = B, saved
+BF16 board Q,K,V,Y cost 4BU (1,024 / 512 MiB). Instead of retaining FP32 A
+per call, two temporary FP32 arrays for A and Z cost another 4BU for a full
+board group, at most 8 / 2 MiB for history. Cross dK,dV together add 8 / 2 MiB.
+These aren't peaks: budget casts, status, projections and other live paths too.
+
 Run `nix develop -c cargo test --locked -p calypso-compute --lib`.
 The two-row host check supplies known product, transcendental and BF16
 boundaries; it doesn't execute the block.
@@ -406,6 +458,17 @@ barriers and rounding. Verify rescaling order and shared offsets against reserve
 bytes. With inputs resident this local build took 301 s
 (four cores requested); its offline rebuild matched. The earlier expansion-only
 build took 272 s with a 3.8 GiB sampled drop in free space.
+
+The combined build and offline repeat matched on all 47 PTX files:
+the same 34 plus 13 `attn_*.ptx` (three score and probability, four
+position, six read and reverse).
+Both sizes use the same attention bodies with runtime widths and no shared
+memory. Check `lowers_*_to_sm120` for these too, including both scaling and
+rotation variants. Host cases check visible prefixes, shifts, rotations,
+reader ranges and FP32 feedback, not device products. The linked suite
+passed 27 tests and ignored five. The [attention trial](../../crates/calypso-compute/src/attention/live_tests.rs)
+would check synthetic Pilot board feedback, cross tags, rotations, hidden
+keys and accumulated value gradients, not a full block or XL execution.
 
 In the PTX for `center_scores`,
 each thread guards a complete row, sums 64 keys in order, scales by 1/64 and subtracts
@@ -450,6 +513,16 @@ Keep each stage's status until confirmed. One `u32` invalid count per:
 Fold with `ff_totals` (one field, two for packing; ≤2³⁰ events per field).
 Reject all dependents on any invalid count, failed stage or missing status.
 A zero placeholder can hide a failed partial in a finite sum.
+
+For attention validate exact aligned, disjoint views, whole games
+packed from zero with matching bounds at each slot, nonempty prefixes,
+ordered coverage of every query exactly once and absolute
+square indices (reflect only ranks for Black). Check wide byte products and
+capacity: up to 2²⁹ elements or 2 GiB per FP32 view. Launch `ceil(owners/64)`
+cubes along x, each with 64 threads. Supply one fresh `u32` failure word per owner: one
+query-head row for dots, normalization and softmax reverse, one pair for
+rotation, otherwise one output scalar. Fold and check before reuse as above.
+Stop on leakage, lost feedback, wrong precision or missing evidence.
 
 The app must own the client and order work across threads. Before acceptance or reuse,
 read or `sync_buffers` outputs and mutated state; reject failed or nonfinite batches.
