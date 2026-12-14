@@ -335,6 +335,46 @@ an explicit `end` too early is an error. If interrupted, start again from a
 clean copy of the original save, not a partially decayed save. The main run
 never reads the copy.
 
+**Elo check (lead only).** Measure each finished decay copy's last
+`state` against Stockfish on the GPU system, from a fresh directory:
+
+```text
+match <state> <elo> <pairs> [<book> [<concurrency>]]
+```
+
+Each pair plays one opening with both colors; without a book both games
+start from the initial position. An empty `<state>` plays seed-zero
+weights, for smoke tests only. Stockfish uses one thread, 16 MB hash,
+`UCI_LimitStrength` and `UCI_Elo` at 120 s plus 1 s per move, the time
+control its `UCI_Elo` is calibrated at (anchored to CCRL 40/4, see the
+[Stockfish UCI wiki](https://official-stockfish.github.io/docs/stockfish-wiki/UCI-Protocol-and-Stockfish-Commands.html)).
+Calypso gets a day plus a minute per move and never needs it. Concurrency
+defaults to 6 games. The result lines (wins, draws, losses, points and Elo
+difference with a 95% interval) go to stdout, the games to `match.pgn`
+and all engine traffic to `match.log` (about 0.5 GB per 400 games).
+Calypso uses CUDA device 0: run matches on a card the training run does
+not use.
+
+Ladder: 20 pairs at `UCI_Elo` 1500, 2000 and 2500 with the ladder book.
+When the 2500 score is at least 40%, play 200 pairs at 2500 with the
+confirmation book. Stop the main run when those 400 games score at least
+50%; report the Elo difference and its interval.
+
+Stage the two disjoint books once from the pinned fishtest book and check
+both hashes:
+
+```bash
+curl -fLO https://github.com/official-stockfish/books/raw/37751b08db745aa02babfa74056dd1168b9da803/8moves_v3.pgn.zip
+echo '7e1e9dd118b4bb97d8a8b5b8a790c86e21f8509d59a27d2883767d94477be02e  8moves_v3.pgn.zip' | sha256sum -c
+unzip -p 8moves_v3.pgn.zip | tr -d '\r' > book.pgn
+awk -v RS= -v ORS='\n\n' 'NR % 2 { tags = $0; next } { n = NR / 2 } n % 100 == 1 && n <= 2000 { print tags; print }' book.pgn > ladder.pgn
+awk -v RS= -v ORS='\n\n' 'NR % 2 { tags = $0; next } { n = NR / 2 } n % 100 == 51 && n <= 20000 { print tags; print }' book.pgn > confirm.pgn
+sha256sum -c <<'EOF'
+46c2adb480d1146d58c2f8b2ee3324524fa546ae7b8218a80d2fc217bbd86670  ladder.pgn
+88329c5c03b982a2a8426979b30d921472ea4872f1e7da7953514a01da7dfa4d  confirm.pgn
+EOF
+```
+
 **Before a restore, rollback or production start after drills or probes,**
 stop training, both timers and both copy jobs before switching `run`,
 `run.list` or `env`. Keep prior run history intact. Resolve any `.bad`
@@ -369,6 +409,10 @@ source counts. Prefetch checks the compressed hash, decodes and checks
 the plain copy before publishing it. It keeps the current and next training
 file from the last sealed cursor, plus validation files in
 `/data/calypso-xl/data/heldout`.
+The trainer checks markers and the list prefix at each file boundary and
+save. A marker on a later training file or a held-out file, or a changed
+prefix, seals the work since the last save before exit 65; a marker on a
+file already read stops without a save.
 A `.bad` marker needs investigation. Stop training and check the stage
 with the data team. Remove the bad local file, its `.sha256` and marker,
 then let prefetch verify a fresh copy before resuming.
