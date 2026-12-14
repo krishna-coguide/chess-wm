@@ -4,7 +4,7 @@ use cubecl::{e2m1x2, e4m3};
 const TILE: usize = 64;
 const PLANE: usize = 32;
 const GROUP: usize = 16;
-const REDUCE: usize = 256;
+pub(crate) const REDUCE: usize = 256;
 pub(crate) const UNITS: usize = 128;
 const SPLITS: usize = 8;
 const WORD: u64 = 0xffff_ffff;
