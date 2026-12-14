@@ -14,7 +14,7 @@ fn full(i: usize, width: usize, bank: usize) -> usize {
 
 // Keep S for attention. Only the copy for the write is centered, before any bias.
 #[cube]
-fn fresh(raw: &[f32], sc: &mut [f32], start: usize, target: usize) {
+fn fresh(raw: &mut [f32], sc: &mut [f32], start: usize, target: usize) {
     let row = &mut sc[target..target + KEYS];
     // Slice copy leaves an unlowered pointer operation on the LLVM path.
     let mut key = 0usize;
@@ -426,7 +426,7 @@ mod tests {
         raw[127] = 24.0;
         let mut sc = [0.0; 2 * KEYS];
         board_scores(&mut raw[KEYS..], &[1.0; 225], 1);
-        fresh(&raw, &mut sc, KEYS, KEYS);
+        fresh(&mut raw, &mut sc, KEYS, KEYS);
         // The second row has 63 twos and one four. Its mean is exactly 65/32.
         for (i, score, centered) in [
             (63, 8.0f32, 0.0f32),
