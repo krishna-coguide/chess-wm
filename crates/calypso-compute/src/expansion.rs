@@ -247,7 +247,7 @@ fn encode(x: f32, lower: u32, p: f32, counts: &mut [u32]) -> u32 {
 
 // Philox4x32-10. A product fits in WORD² and a key increment in 2·WORD.
 #[cube]
-fn philox(words: &mut [u64], key_lo: u64, key_hi: u64) {
+pub(crate) fn philox(words: &mut [u64], key_lo: u64, key_hi: u64) {
     let mut k = key_lo & WORD;
     let mut l = key_hi & WORD;
     for round in 0..10u32 {

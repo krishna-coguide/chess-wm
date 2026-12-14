@@ -382,8 +382,8 @@ cross Q D→H, K,V H→H and O H→D.
   board subtotal **before** adding it. `ff_merge` sums contiguous ranges in order;
   write then read `4·min(B,8)·I·O` bytes of partials (4 / 64 MiB per FF matrix at
   both probes), then release them.
-- [Wide](../../crates/calypso-compute/src/wide.rs) for spatial, last finish, time and
-  cross only. `ff_wide` takes X,W for forward, G,W for dX or G,X for dW.
+- [Wide](../../crates/calypso-compute/src/wide.rs) for padded features, spatial, last finish,
+  time, cross and policy. `ff_wide` takes X,W for forward, G,W for dX or G,X for dW.
   Never set both `dx` and `dw`. Guard tails. For R×N outputs and depth K,
   logical BF16 reads cost `2K(RN/32 + ceil(R/16)·N)` bytes: 12 / 24 GiB per
   board FF projection per direction at full batches, four times that at replay.
@@ -473,7 +473,21 @@ keys and accumulated value gradients, not a full block or XL execution.
 In the PTX for `center_scores`,
 each thread guards a complete row, sums 64 keys in order, scales by 1/64 and subtracts
 in FP32. Adjacent threads start 256 bytes apart. PTX isn't execution evidence.
-The application does not launch these kernels.
+The `chess-wm` application does not launch these kernels.
+
+**Pilot forward.** The optional [score command](../../README.md#pilot-scoring)
+uses [the Pilot dispatcher](../../crates/calypso-compute/src/pilot.rs) on up to
+8,192 decisions per batch. It initializes one FP32 slab with Philox seed zero,
+unit gains, zero shifts and uniform draws within ±√(3/input width) for
+projections and ±0.02 for embeddings. A single cast covers hidden and policy
+matrices; only the working feature matrix and inputs pad 55 columns to 64.
+The [paired maps](player.md#revising-relationships) use fresh centered scores
+for the write and biased scores for the read. The entire raw move row shares
+one normalization. After checking writes and all folded status fields,
+the host sums per-decision FP32 losses in FP64 for reporting only. One
+checked status request can still entail multiple device copies. The ignored
+`pilot::live_tests::forward` probes both exits, map transport and extreme
+scores; it does not establish throughput, fit or learning.
 
 **What would the ignored GPU tests prove?** After the separate score check,
 the [expansion trials](../../crates/calypso-compute/src/expansion/live_tests.rs)

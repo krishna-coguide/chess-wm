@@ -12,6 +12,8 @@ mod maps;
 mod pilot;
 #[cfg(feature = "cuda")]
 mod policy;
+#[cfg(feature = "cuda")]
+pub use pilot::read_score;
 
 #[cfg(test)]
 mod test_support;
