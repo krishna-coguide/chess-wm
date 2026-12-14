@@ -376,6 +376,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lowers_updates_to_sm120() {
+        use crate::test_support::{BUFFER, compile, setup};
+        use BufferIOAttr::{ReadOnly, ReadWrite, WriteOnly};
+
+        let (settings, device, target) = setup(threads(REDUCE));
+        let kernel =
+            norm_sum::NormSum::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(1);
+        let kernel = norm_total::NormTotal::new(settings, device, target, BUFFER, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = adamw::Adamw::new(
+            settings,
+            device,
+            target,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            (),
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[
+                ReadOnly, ReadOnly, ReadWrite, ReadWrite, ReadWrite, WriteOnly,
+            ],
+        );
+
+        for (width, tall) in [
+            (128, false),
+            (256, false),
+            (256, true),
+            (512, false),
+            (512, true),
+        ] {
+            println!("muon_start width={width} tall={tall}");
+            let (settings, device, target) = setup(threads(REDUCE));
+            let kernel = muon_start::MuonStart::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, width, tall,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadOnly, ReadWrite, WriteOnly, WriteOnly],
+            );
+        }
+        for rows in [128, 256] {
+            for (width, polynomial) in [(rows, false), (rows * 2, false), (rows, true)] {
+                println!("muon_square rows={rows} width={width} polynomial={polynomial}");
+                let (settings, device, target) = setup(threads(UNITS));
+                let kernel = muon_square::MuonSquare::new(
+                    settings, device, target, BUFFER, BUFFER, BUFFER, rows, width, polynomial,
+                );
+                compile(
+                    define_kernel(&kernel).unwrap(),
+                    &[ReadOnly, WriteOnly, WriteOnly],
+                );
+            }
+            for (width, finish, tall) in [
+                (rows, false, false),
+                (rows, true, false),
+                (rows * 2, false, false),
+                (rows * 2, true, false),
+                (rows * 2, true, true),
+            ] {
+                println!("muon_next rows={rows} width={width} finish={finish} tall={tall}");
+                let out = if finish { ReadWrite } else { WriteOnly };
+                let (settings, device, target) = setup(threads(UNITS));
+                let kernel = muon_next::MuonNext::new(
+                    settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, rows, width, finish,
+                    tall,
+                );
+                compile(
+                    define_kernel(&kernel).unwrap(),
+                    &[ReadOnly, ReadOnly, out, WriteOnly],
+                );
+            }
+        }
+    }
+
+    #[test]
     fn clips_before_both_updates() {
         assert_eq!(clip(0.5, 0.25).to_bits(), 0.5f32.to_bits());
         let mut momentum = [0.0];
