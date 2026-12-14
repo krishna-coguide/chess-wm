@@ -363,9 +363,11 @@ fn add_f32(values: &mut Array<f32>, extra: &[f32], target: usize) {
     }
 }
 
-// The prepare map: tanh of the centered shifted scores.
+// The prepare map: tanh of the centered shifted scores. A row sum past FP32
+// range would saturate the map, so the centered scores are probed.
 #[cube]
-fn centered_tanh(a: &Array<f32>, t: &mut Array<f32>) {
+fn centered_tanh(a: &Array<f32>, t: &mut Array<f32>) -> f32 {
+    let mut probe = 0.0f32;
     #[unroll]
     for row in 0..2usize {
         let mut total = 0.0f32;
@@ -377,9 +379,12 @@ fn centered_tanh(a: &Array<f32>, t: &mut Array<f32>) {
         #[unroll]
         for j in 0..16usize {
             let i = row * 16 + j;
-            t[i] = (a[i] - mean).tanh();
+            let centered = a[i] - mean;
+            probe += centered * 0.0;
+            t[i] = centered.tanh();
         }
     }
+    return probe;
 }
 
 // The map gradient H through tanh, centered per row.
@@ -671,7 +676,7 @@ pub(crate) fn attn_square_prepare(
             &mut a,
         );
         let mut t = Array::<f32>::new(32usize);
-        centered_tanh(&a, &mut t);
+        probe += centered_tanh(&a, &mut t);
         probe += store_bf16(&t, map, base, width);
         probe += softmax_rows(&mut a);
         probe += read(&a, stage.as_slice(), &landed, y, base, width);
@@ -856,6 +861,7 @@ pub(crate) fn attn_square_prepare_backward(
         probe += shift_rows(&mut a, slots.as_slice());
         let base = row_base(first, width);
         let mut g = Array::<f32>::new(32usize);
+        // Forward already probed the centered scores.
         centered_tanh(&a, &mut g);
         through_map(&mut g, h, base, width);
         probe += softmax_rows(&mut a);

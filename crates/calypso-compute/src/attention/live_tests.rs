@@ -74,7 +74,6 @@ fn pilot_board(client: Client) {
     let [by, bq, bv, bk] = [(); 4].map(|()| trial.status(N, 1, 1));
     let grad = trial.upload(vec![0.0f32; SHIFTS]);
     let bg = trial.status(SHIFTS, 1, 1);
-    let parts = trial.upload(vec![f32::NAN; N]);
     trial.wait();
     attn_backward::launch(
         &client,
@@ -86,15 +85,7 @@ fn pilot_board(client: Client) {
         arg(&bs),
     );
     // One board is one stripe.
-    attn_shift_parts::launch(&client, grid(N / 64), units, arg(&ds), arg(&parts));
-    attn_shift::launch(
-        &client,
-        grid(SHIFTS),
-        units,
-        arg(&parts),
-        arg(&grad),
-        arg(&bg),
-    );
+    attn_shift::launch(&client, grid(SHIFTS), units, arg(&ds), arg(&grad), arg(&bg));
     for (scaled, weights, right, out, bad, left, total, status) in [
         (false, &a, &v, &y, &by, &dy, &dv, &bv),
         (true, &ds, &k, &dq, &bq, &q, &dk, &bk),
@@ -441,6 +432,29 @@ fn pilot_square(client: Client) {
             exact("A", &trial.read(&a), |_| 1.0 / 64.0);
         }
     }
+
+    // Scores of 1e38 are finite, but their row sum is not: the map would be
+    // tanh(-inf) everywhere, so every unit of every cube reports.
+    let mut trial = Trial::new(client.clone());
+    let zeros = trial.upload(vec![0u16; BOARDS * N]);
+    let shift = trial.upload(vec![1e38f32; SHIFTS]);
+    let [map, y] = [(); 2].map(|()| trial.upload(vec![0u16; BOARDS * N]));
+    let bad = trial.upload(vec![0u32; 4 * STRIPES]);
+    trial.wait();
+    square::attn_square_prepare::launch(
+        &client,
+        grid(4 * STRIPES),
+        CubeDim::new_1d(128),
+        arg(&zeros),
+        arg(&zeros),
+        arg(&zeros),
+        arg(&shift),
+        arg(&map),
+        arg(&y),
+        arg(&bad),
+    );
+    trial.wait();
+    assert_eq!(trial.read::<u32>(&bad), vec![128u32; 4 * STRIPES]);
     println!("Pilot square: checked three boards in two stripes, with a map, a route and prepare");
 }
 

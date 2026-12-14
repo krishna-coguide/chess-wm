@@ -127,20 +127,6 @@ pub(crate) fn softmax(row: &mut [f32]) -> (u32, f32, f32) {
 }
 
 #[cube]
-pub(crate) fn board_scores(row: &mut [f32], shift: &[f32], u: usize) {
-    let heads = shift.len() / OFFSETS;
-    let query = u / heads % KEYS;
-    let head = u % heads;
-    let mut key = 0usize;
-    while key < KEYS {
-        let rank = 7 + key / 8 - query / 8;
-        let file = 7 + key % 8 - query % 8;
-        row[key] = row[key] / 8.0 + shift[head * OFFSETS + rank * 15 + file];
-        key += 1;
-    }
-}
-
-#[cube]
 fn history(row: &mut [f32], length: usize) -> u32 {
     let mut failed = 1u32;
     if length <= row.len() {
@@ -289,12 +275,6 @@ fn stripe_sum(values: &[f32], first: usize, stride: usize) -> f32 {
     return sum;
 }
 
-#[cube(launch, no_contraction)]
-pub(crate) fn attn_shift_parts(ds: &[f32], parts: &mut [f32]) {
-    let cell = ABSOLUTE_POS;
-    parts[cell] = stripe_sum(ds, cell, parts.len());
-}
-
 #[cube]
 fn shift_square(parts: &[f32], heads: usize, cell: usize, square: usize) -> f32 {
     let offset = cell % OFFSETS;
@@ -409,35 +389,8 @@ mod tests {
         assert_eq!(start, 64);
         assert_eq!(visible(true, 65, start), 64);
 
-        let mut row = [8192.0; KEYS];
-        let mut shift = [0.0; 4 * OFFSETS];
-        board_scores(&mut row, &shift, 0);
-        let (status, maximum, sum) = softmax(&mut row);
-        assert_eq!(status, 0);
-        assert_eq!(maximum.to_bits(), 1024.0f32.to_bits());
-        assert_eq!(sum.to_bits(), 64.0f32.to_bits());
-        assert_eq!(row.map(f32::to_bits), [(1.0f32 / 64.0).to_bits(); KEYS]);
-
-        // exp(-1), at most 64 positive adds and one division. The longer
-        // sum scales a probability below 0.05, so 2e-6 absolute covers both.
+        // exp(-1), one add and one division at unit scale.
         let tolerance = 2e-6;
-        // a1 -> h8 (+7,+7) and f3 -> e5 (+2,-1).
-        for (query, target, offset) in [(0, 63, 449), (21, 36, 366)] {
-            let mut row = [0.0; KEYS];
-            shift[offset] = 1.0;
-            board_scores(&mut row, &shift, query * 4 + 1);
-            assert_eq!(softmax(&mut row).0, 0, "{query}");
-            for (key, &value) in (0..).zip(&row) {
-                // e/(63+e) at the shifted key, 1/(63+e) elsewhere.
-                let expected = if key == target {
-                    0.041_362_643
-                } else {
-                    0.015_216_466
-                };
-                assert!((value - expected).abs() <= tolerance, "{query} {key}");
-            }
-            shift[offset] = 0.0;
-        }
 
         for poison in [f32::NAN, f32::MAX] {
             let mut row = [8192.0, poison];
@@ -514,23 +467,16 @@ mod tests {
             let total = stripe_sum(&sums, 0, 1);
             assert_eq!(total.to_bits(), expected.to_bits(), "{cell}");
         }
-        for definition in shifts() {
-            let errors = definition.body.pop_errors();
-            assert!(errors.is_empty(), "{errors:?}");
-        }
+        let errors = shift().body.pop_errors();
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
-    fn shifts() -> [KernelDefinition; 2] {
+    fn shift() -> KernelDefinition {
         use crate::test_support::{BUFFER, setup};
 
         let (settings, device, target) = setup(64);
-        let parts = attn_shift_parts::AttnShiftParts::new(settings, device, target, BUFFER, BUFFER);
-        let (settings, device, target) = setup(64);
         let shift = attn_shift::AttnShift::new(settings, device, target, BUFFER, BUFFER, BUFFER);
-        return [
-            define_kernel(&parts).unwrap(),
-            define_kernel(&shift).unwrap(),
-        ];
+        return define_kernel(&shift).unwrap();
     }
 
     #[test]
@@ -589,11 +535,8 @@ mod tests {
             &[ReadOnly, ReadOnly, ReadWrite, WriteOnly],
         );
 
-        let [parts, shift] = shifts();
-        println!("attn_shift_parts units=64");
-        compile(parts, &[ReadOnly, WriteOnly]);
         println!("attn_shift units=64");
-        compile(shift, &[ReadOnly, ReadWrite, WriteOnly]);
+        compile(shift(), &[ReadOnly, ReadWrite, WriteOnly]);
     }
 
     #[cfg(feature = "cuda")]
