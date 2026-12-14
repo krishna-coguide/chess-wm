@@ -8,8 +8,8 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 
 const PLIES: RangeInclusive<usize> = 2..=599;
-// Up to five UCI bytes plus a space or the final LF per ply.
-const RECORD_BYTES: usize = PLIES.end().strict_mul(6);
+// Up to 96 FEN bytes and a tab, then five UCI bytes and a space or LF per ply.
+const RECORD_BYTES: usize = PLIES.end().strict_mul(6).strict_add(97);
 
 /// One replayed game (docs/calypso/player.md, One decision). At zero-based ply
 /// `t` the only inputs are `&events[..t]` and `decisions[t].rows`. Slot zero
@@ -47,19 +47,23 @@ fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> io::
 }
 
 /// Read one LF-terminated game of 2–599 absolute UCI plies separated by single
-/// spaces. None means EOF between games. On error discard the set. Replay checks
-/// moves, not the provenance or completeness of the source game.
+/// spaces. An optional canonical FEN and tab replace the standard start.
+/// None means EOF between games. On error discard the set. Replay checks moves,
+/// not the provenance or completeness of the source game.
 pub fn read_game(input: &mut impl BufRead) -> io::Result<Option<Record>> {
     let mut line = Vec::new();
     if !read_line(input, &mut line, RECORD_BYTES)? {
         return Ok(None);
     }
     let text = str::from_utf8(&line).map_err(|_| ErrorKind::InvalidData)?;
-    let moves = text.split(' ');
+    let (mut game, moves) = match text.split_once('\t') {
+        Some((fen, moves)) => (game::from_fen(fen).ok_or(ErrorKind::InvalidData)?, moves),
+        None => (game::initial(), text),
+    };
+    let moves = moves.split(' ');
     if !PLIES.contains(&moves.clone().count()) {
         return Err(ErrorKind::InvalidData.into());
     }
-    let mut game = game::initial();
     let decisions = moves
         .map(|token| {
             let mv = game::parse_uci(&game, token).ok_or(ErrorKind::InvalidData)?;
@@ -182,7 +186,26 @@ mod tests {
         assert_eq!(pawn.absolute, 54);
         assert_eq!(pawn.features[0].to_bits(), 1.0f32.to_bits());
 
+        // Black can take en passant on the very first ply of the record.
+        let line = "7k/8/8/8/3Pp3/8/8/K7 b - d3 0 9\te4d3 a1b2\n";
+        let record = read_game(&mut line.as_bytes()).unwrap().unwrap();
+        assert_eq!(record.events.len(), 2);
+        assert!(record.events[0].black);
+        assert_eq!(record.events[0].origin, 28);
+        let first = &record.decisions[0];
+        assert_eq!(first.target, 11735);
+        assert_eq!(first.rows[36].absolute, 28);
+        assert_eq!(first.rows[36].features[13..52], [0.0; 39]);
+        let prior = &record.decisions[1].rows[28];
+        assert_eq!(prior.features[19].to_bits(), 1.0f32.to_bits());
+
         for line in [
+            "7k/8/8/8/3Pp3/8/8/K7 b - d3\te4d3 a1b2\n",
+            "7k/8/8/8/3Pp3/8/8/K7 b k d3 0 9\te4d3 a1b2\n",
+            "7k/8/8/8/3Pp3/8/8/K7 b - d3 0 0\te4d3 a1b2\n",
+            "7k/8/8/8/3Pp3/8/8/K7 b - d3 0 65535\te4d3 a1b2\n",
+            "7k/8/8/8/3Pp3/8/8/K7 b - - 65535 9\th8g8 a1b2\n",
+            "7k/8/8/8/3Pp3/8/8/K7 b - d3 0 9\t\te4d3 a1b2\n",
             "\n",
             "e2e4\n",
             " e2e4 e7e5\n",

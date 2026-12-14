@@ -28,8 +28,9 @@ Primary sources checked 13 December 2026.
 [exact game record] -----------------------------------------> [legal play]
 ```
 
-**What can it know?** The complete legal game from the standard start up to
-this decision, not the move about to be played. One ply is one side's move.
+**What can it know?** Every move from the standard start or supplied opening
+position up to this decision, not the move about to be played. No earlier
+moves or snapshots are inferred. One ply is one side's move.
 After `1.e4 e5`, White sees the start and two completed plies. Changing
 anything after that must not affect the prediction.
 

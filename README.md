@@ -2,8 +2,8 @@
 
 A Rust 2024 workspace for a chess world model. The
 [game library](crates/game/src/lib.rs) replays standard chess from the initial
-position and selects legal moves from supplied scores. There is no trained
-player. The `chess-wm` binary only starts, logs and stops.
+position or a supplied FEN and selects legal moves from supplied scores.
+There is no trained player. The `chess-wm` binary only starts, logs and stops.
 
 ```text
  crates/chess-wm/     the composition root (main.rs -> lib.rs::run)
@@ -146,8 +146,13 @@ head -n 3 report > "$expected"
 rm -- "$expected"
 ```
 
-Read one game per LF line (absolute UCI, single spaces) with
-[`game_records::read_game`](crates/game-records/src/lib.rs). Discard on error.
+[`game_records::read_game`](crates/game-records/src/lib.rs) reads one game per
+LF-terminated line (up to 3,691 bytes including LF). Use `UCI_MOVES` for the
+standard start or `FEN<TAB>UCI_MOVES` with one ASCII tab. The FEN must match
+owlchess's six-field standard chess rendering, with fullmove number 1–49,710
+to leave room for replay. History starts there. Give 2–599 lowercase absolute
+UCI plies separated by single ASCII spaces (promotion suffix `q`, `r`, `b` or
+`n`). No padding, comments or results. Discard on error.
 For every ply `t` from zero, including forced and last moves, use only
 `&record.events[..t]` (absolute history after implicit start) and
 `record.decisions[t].rows` (current and up to three previous boards in mover
