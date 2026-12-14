@@ -5,7 +5,7 @@ use crate::expansion::{
     ff_totals, ff_weights,
 };
 use crate::rows::{ff_add, ff_gain, ff_gelu, ff_gelu_backward, ff_norm, ff_norm_backward, ff_skip};
-use crate::wide::ff_wide;
+use crate::wide::{ff_wide, ff_wide_staged};
 use cubecl::bytes::Bytes;
 use cubecl::features::{MmaConfig, ScaledMmaConfig};
 use cubecl::future::block_on;
@@ -570,6 +570,9 @@ impl Dispatch {
         return Ok(());
     }
 
+    // Whole 128-column tiles take the staged product (rows may tail); dW
+    // takes whole 64x64 tiles. Both keep the direct kernel's ascending K16
+    // recurrence and plane statuses.
     pub(crate) fn wide(
         &mut self,
         w: &Projection,
@@ -580,21 +583,23 @@ impl Dispatch {
         dw: bool,
     ) -> io::Result<()> {
         let cols = if dx || dw { w.i } else { w.o };
-        let cubes = (out.shape()[0] / cols).div_ceil(16).strict_mul(cols / 32);
+        let rows = out.shape()[0] / cols;
+        let cubes = rows.div_ceil(16).strict_mul(cols / 32);
         let bad = self.bad(cubes)?;
-        ff_wide::launch(
-            &self.client,
-            grid(cubes)?,
-            CubeDim::new_1d(32),
-            arg(left),
-            arg(right),
-            arg(out),
-            arg(&bad),
-            w.i,
-            w.o,
-            dx,
-            dw,
-        );
+        let c = &self.client;
+        let (l, r, y, b) = (arg(left), arg(right), arg(out), arg(&bad));
+        let (i, o) = (w.i, w.o);
+        let units = CubeDim::new_1d(128);
+        if dw && rows.is_multiple_of(64) && cols.is_multiple_of(64) {
+            let tiles = grid((rows / 64).strict_mul(cols / 64))?;
+            ff_wide_staged::launch(c, tiles, units, l, r, y, b, i, o, false, true, 64, 2);
+        } else if !dw && cols.is_multiple_of(128) {
+            let tiles = grid(rows.div_ceil(128).strict_mul(cols / 128))?;
+            ff_wide_staged::launch(c, tiles, units, l, r, y, b, i, o, dx, false, 128, 3);
+        } else {
+            let units = CubeDim::new_1d(32);
+            ff_wide::launch(c, grid(cubes)?, units, l, r, y, b, i, o, dx, dw);
+        }
         return Ok(());
     }
 
