@@ -8,7 +8,7 @@ use crate::rows::{
     ff_add, ff_cast_scanned, ff_gain, ff_gain_total, ff_gelu, ff_gelu_backward,
     ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm, ff_norm_backward, ff_norm_scanned, ff_skip,
 };
-use crate::wide::ff_wide;
+use crate::wide::ff_wide_staged;
 use cubecl::bytes::Bytes;
 use cubecl::features::{MmaConfig, ScaledMmaConfig};
 use cubecl::future::block_on;
@@ -693,6 +693,8 @@ impl Dispatch {
         return Ok(());
     }
 
+    // Whole 128-column tiles take the staged product (rows may tail); dW
+    // takes whole 64x64 tiles. Every Pilot and XL projection qualifies.
     pub(crate) fn wide(
         &mut self,
         w: &Projection,
@@ -703,12 +705,19 @@ impl Dispatch {
         dw: bool,
     ) -> io::Result<()> {
         let cols = if dx || dw { w.i } else { w.o };
-        let cubes = (out.shape()[0] / cols).div_ceil(16).strict_mul(cols / 32);
-        let bad = self.bad(cubes)?;
-        ff_wide::launch(
+        let rows = out.shape()[0] / cols;
+        let (tiles, size, stages) = if dw && rows.is_multiple_of(64) && cols.is_multiple_of(64) {
+            ((rows / 64).strict_mul(cols / 64), 64, 2)
+        } else if !dw && cols.is_multiple_of(128) {
+            (rows.div_ceil(128).strict_mul(cols / 128), 128, 3)
+        } else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        let bad = self.bad(rows.div_ceil(16).strict_mul(cols / 32))?;
+        ff_wide_staged::launch(
             &self.client,
-            grid(cubes)?,
-            CubeDim::new_1d(32),
+            grid(tiles)?,
+            CubeDim::new_1d(128),
             arg(left),
             arg(right),
             arg(out),
@@ -717,6 +726,8 @@ impl Dispatch {
             w.o,
             dx,
             dw,
+            size,
+            stages,
         );
         return Ok(());
     }
