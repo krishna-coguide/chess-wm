@@ -115,6 +115,10 @@
         };
     in
     {
+      nixosConfigurations.calypso-gpu = nixpkgs.lib.nixosSystem {
+        modules = [ ./nix/gpu.nix ];
+      };
+
       devShells = forAllSystems (
         pkgs:
         let
