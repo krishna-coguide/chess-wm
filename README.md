@@ -745,7 +745,7 @@ number of committed lines), a `kept` marker for the first save of a UTC
 day, and these CSVs:
 
 ```text
-loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move
+loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move,norm_middle,norm_rest,qk_max,gain_rms,log_z
 heldout.csv  attempt,stage,source,games,moves,loss_per_move,fast_loss_per_move,score_ms,illegal_mass,illegal_top,fast_illegal_mass,fast_illegal_top
 ```
 
@@ -759,7 +759,18 @@ space-separated in first-read order, the stage with its game count
 `pool_loss_per_move` splits the update's loss by pool, by ascending stage
 (`S1:2.1034 S2:2.3511`), from the same per-move losses; saves before it
 have no such column.
-`skipped=1` leaves losses and gradient norm empty. Time feed, passes and
+The last five columns are stability logs; training is the same without
+them. `norm_middle` and `norm_rest` split the pre-clip `norm` into the
+tied middle blocks and all other weights, from the same group sums.
+`qk_max` lists the largest |Q·K|/8 of each middle block over the update's
+boards, before displacement and map bias, visit by visit (eight per visit).
+It re-reads every middle Q and K (about 3% of a pass), so only attempts
+that are multiples of 8 log it; other rows leave it empty.
+`gain_rms` gives each middle block's attention and feed-forward norm gain
+RMS after the update, in block order. `log_z` is the mean log-sum-exp of
+the 20,480 move scores over the update's decisions at its drawn depth.
+Saves before them have no such columns. `skipped=1` leaves losses,
+gradient norm and these columns empty. Time feed, passes and
 optimizer separately; the last update row's `save_ms` covers scoring
 through state sync. Each save logs mean milliseconds per attempt for that
 segment, from game feed through the checked update. Use wall time for

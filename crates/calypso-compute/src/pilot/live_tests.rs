@@ -292,7 +292,7 @@ fn check_update(d: &mut Dispatch) {
         (2, 0.0285, 0.072, 0.0304, -0.063_195_73, -0.001_678_647_7),
     ] {
         let values = d.upload(g).unwrap();
-        let total = d
+        let (_, total) = d
             .gradient_norm(&state.layout, &state.offsets, &values)
             .unwrap();
         d.read_totals().unwrap();
@@ -448,19 +448,21 @@ fn check_passes(d: &mut Dispatch, state: &Training, model: &Model<Projection>) {
         }
     }
 
-    // After the veto attempt 3 uses the same draws in both partitions. Two
-    // visits exercise the two-slab tied merge.
+    // After the veto attempt 8, which logs score peaks, uses the same draws
+    // in both partitions. Two visits exercise the two-slab tied merge.
     let whole = vec![batch(&format!("{short}{long}"))];
     let split = vec![batch(short), batch(long)];
     let [a, b] = [whole, split].map(|passes| {
-        let (gradient, mean, ..) = d
-            .read_accumulation(state, model, passes, 3, 2)
+        let (gradient, mean, norm, _, diag) = d
+            .read_accumulation(state, model, passes, PEAK_ATTEMPTS, 2)
             .unwrap()
             .unwrap();
-        (d.read_values(&gradient.values).unwrap(), mean)
+        (d.read_values(&gradient.values).unwrap(), mean, norm, diag)
     });
     // Same five losses summed in the same order in FP64.
     assert_eq!(a.1.to_bits(), b.1.to_bits());
+    let whole = batch(&format!("{short}{long}"));
+    check_diagnostics(d, model, whole, a.2, &a.3, &b.3);
     // FP32 rejection screen at each group's peak, not an ISA guarantee.
     // At most 5*64 terms per wide dot, 4 visits and a pass join. Only
     // displacement folds 5*64 terms across all 39 calls. Budget one ulp
@@ -484,6 +486,97 @@ fn check_passes(d: &mut Dispatch, state: &Training, model: &Model<Projection>) {
                 "group {group} cell {i}: {left} vs {right} +/- {bound}"
             );
         }
+    }
+}
+
+// Largest |Q·K|/8 of BF16 [board, square, head, channel] rows over boards
+// and heads in FP64, and the largest sum of absolute products of a dot, /8.
+fn score_peak(q: &[u16], k: &[u16], width: usize) -> (f64, f64) {
+    let value = |bits: u16| f64::from(f32::from_bits(u32::from(bits) << 16));
+    let (mut peak, mut size) = (0.0f64, 0.0f64);
+    for board in 0..q.len() / KEYS.strict_mul(width) {
+        let at = |square: usize, head: usize| {
+            (board.strict_mul(KEYS).strict_add(square))
+                .strict_mul(width)
+                .strict_add(head.strict_mul(CHANNELS))
+        };
+        for head in 0..width / CHANNELS {
+            for i in 0..KEYS {
+                for j in 0..KEYS {
+                    let terms = (0..CHANNELS).map(|c| {
+                        value(q[at(i, head).strict_add(c)]) * value(k[at(j, head).strict_add(c)])
+                    });
+                    let (dot, abs) = terms.fold((0.0, 0.0), |(s, t), x| (s + x, t + x.abs()));
+                    peak = peak.max(dot.abs() / 8.0);
+                    size = size.max(abs / 8.0);
+                }
+            }
+        }
+    }
+    return (peak, size);
+}
+
+// The logged diagnostics of one update in two partitions (a, b) against a
+// separate forward of the same games, which repeats the update's forward.
+fn check_diagnostics(
+    d: &mut Dispatch,
+    model: &Model<Projection>,
+    batch: Batch,
+    norm: f32,
+    a: &Diagnostics,
+    b: &Diagnostics,
+) {
+    // Same boards, same products: per-board results do not depend on passes.
+    let bits = |x: &Diagnostics| x.peaks.iter().map(|p| p.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(a), bits(b));
+    assert_eq!(a.log_z.to_bits(), b.log_z.to_bits());
+    // Three ordered sums of at most 141 nonnegative FP32 partials (140 units
+    // each), plus a root and a square per norm (3 units each).
+    let total = f64::from(norm).powi(2);
+    let parts = f64::from(a.middle).powi(2) + f64::from(a.rest).powi(2);
+    let eps = f64::from(f32::EPSILON);
+    assert!(a.middle > 0.0 && a.rest > 0.0);
+    assert!(
+        (parts - total).abs() <= 429.0 * eps * total,
+        "{parts} vs {total}"
+    );
+
+    let saved = d.forward(model, batch, 2).unwrap();
+    d.read_totals().unwrap();
+    let logits = d.read_values(&saved.logits).unwrap();
+    let (rows, _) = logits.as_chunks::<MOVE_COUNT>();
+    let sum = rows
+        .iter()
+        .map(|row| {
+            let top = row.iter().fold(f64::MIN, |m, &x| m.max(f64::from(x)));
+            let total: f64 = row.iter().map(|&x| (f64::from(x) - top).exp()).sum();
+            top + total.ln()
+        })
+        .sum::<f64>();
+    let log_z = sum / f64::from(u32::try_from(rows.len()).unwrap());
+    // The bound policy_on_sm120 allows each FP32 loss against FP64.
+    assert!(
+        (a.log_z - log_z).abs() <= 2e-5 * log_z.abs().max(1.0),
+        "{log_z}"
+    );
+    let read =
+        |t: &TensorHandle| u16::from_bytes(&d.client.read_one(t.handle.clone()).unwrap()).to_vec();
+    let calls = saved
+        .visits
+        .iter()
+        .flat_map(|v| v.pairs.iter().flat_map(|p| [&p.route, &p.use_block]));
+    assert_eq!(a.peaks.len(), model.middle.len().strict_mul(2));
+    for (call, board) in (0..).zip(calls) {
+        let [q, k] = [&board.read.q, &board.read.k].map(read);
+        let (peak, size) = score_peak(&q, &k, d.size.shape().0);
+        // 64 exact BF16 products summed in FP32 by the matrix units, which
+        // need not round to nearest: two units per addition.
+        let error = (f64::from(a.peaks[call]) - peak).abs();
+        assert!(
+            error <= 128.0 * eps * size,
+            "call {call}: {} vs {peak}",
+            a.peaks[call]
+        );
     }
 }
 

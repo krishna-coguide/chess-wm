@@ -7,11 +7,13 @@ mod uci;
 mod update;
 
 use crate::attention::CHANNELS;
+use crate::attention::square::{PADDED, fill, tile};
 use crate::attention::transport::{attn_transport, attn_transport_backward};
-use crate::expansion::{UNITS, invalid, philox, widen};
+use crate::expansion::{UNITS, invalid, philox, share, widen};
 use crate::{KEYS, maps, policy, rows};
-use block::{Board, Feed, History, MapFeedback, SavedRead, Scores};
+use block::{Board, Feed, History, MapFeedback, SavedRead, Scores, squares};
 use checkpoint::Checkpoint;
+use cubecl::prelude::barrier::Barrier;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use dispatch::{Dispatch, Projection, Then, arg, grid, input, threads};
@@ -31,6 +33,9 @@ const PILOT_DEPTHS: [u32; 3] = [1, 0, 2];
 const SAMPLE_GAMES: usize = 4096;
 const BATCH_GAMES: usize = 64;
 const BATCH_ROOTS: usize = 8192;
+// Score peaks re-read every middle Q and K, about 3% of a pass on the card:
+// log them on every eighth attempt only.
+const PEAK_ATTEMPTS: u32 = 8;
 
 // One slot per real target. Each slot owns 64 mover-frame rows, in play order
 // within its game. Only the loss reads targets.
@@ -889,9 +894,95 @@ struct Gradient {
     total: TensorHandle,
 }
 
-// The summed gradient, mean loss per move and gradient norm, and each move's
-// loss in packed order.
-type Accumulation = (Gradient, f64, f32, Vec<f32>);
+// Logging only: pre-clip norms of the tied middle and of all other groups,
+// the largest |Q·K|/8 per visit and middle block (visit by visit; empty
+// unless the attempt is a multiple of PEAK_ATTEMPTS), and the mean
+// log-sum-exp of the move scores.
+struct Diagnostics {
+    middle: f32,
+    rest: f32,
+    peaks: Vec<f32>,
+    log_z: f64,
+}
+
+// The summed gradient, mean loss per move and gradient norm, each move's
+// loss in packed order, and the update's diagnostics.
+type Accumulation = (Gradient, f64, f32, Vec<f32>, Diagnostics);
+
+// Each decision's raw target score, read before `loss` overwrites the
+// scores with probabilities.
+#[cube(launch, no_contraction)]
+fn target_logits(targets: &[u32], logits: &[f32], out: &mut [f32], bad: &mut [u32]) {
+    let b = ABSOLUTE_POS;
+    let mut failed = false;
+    if b < out.len() {
+        let value = logits[b * MOVE_COUNT + usize::cast_from(targets[b])];
+        out[b] = value;
+        failed = invalid(value);
+    }
+    rows::report(failed, bad, UNITS);
+}
+
+// The largest |Q·K|/8 before displacement and map bias, from the same BF16
+// panels and products as attn_square. A cube walks the boards of one head
+// as attn_square does and writes its peak and failure count.
+#[cube(launch, no_contraction)]
+fn score_peaks(q: &[u16], k: &[u16], peaks: &mut [f32], bad: &mut [u32], #[comptime] width: usize) {
+    let heads = width / CHANNELS;
+    let head = CUBE_POS % heads;
+    let stripes = CUBE_COUNT / heads;
+    let boards = q.len() / (KEYS * width);
+    let mut stage = Shared::<[u16]>::new_aligned_slice(2 * PADDED, 16usize);
+    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    let mut top = 0.0f32;
+    let mut failures = 0u32;
+    let mut board = CUBE_POS / heads;
+    while board < boards {
+        let first = board * KEYS * width + head * CHANNELS;
+        fill(q, first, width, &mut stage[0..PADDED]);
+        fill(k, first, width, &mut stage[PADDED..2 * PADDED]);
+        landed.commit_copy_async();
+        landed.arrive_and_wait();
+        let mut a = Array::<f32>::new(32usize);
+        tile(
+            &stage[0..PADDED],
+            &stage[PADDED..2 * PADDED],
+            &mut a,
+            false,
+            false,
+        );
+        #[unroll]
+        for i in 0..32usize {
+            let score = a[i] / 8.0;
+            failures += select(invalid(score), 1u32, 0u32);
+            top = top.max(score.abs());
+        }
+        // Every plane has read Q and K before the next board lands.
+        sync_cube();
+        board += stripes;
+    }
+    let (top, total) = share(top, failures, UNITS);
+    if UNIT_POS == 0 {
+        peaks[CUBE_POS] = top;
+        bad[CUBE_POS] = total;
+    }
+}
+
+// Pre-clip norms of the tied middle and of all other groups from the FP32
+// group partials, each summed in logical order as norm_total sums them all.
+// The middle is the 2K blocks of eight groups before the last `stages`
+// finish blocks (model.rs::groups).
+fn split_norm(partials: &[f32], size: Size) -> (f32, f32) {
+    let (_, _, stages, pairs, _) = size.shape();
+    let end = partials.len().strict_sub(stages.strict_mul(8));
+    let start = end.strict_sub(pairs.strict_mul(16));
+    let middle = partials[start..end].iter().sum::<f32>();
+    let rest = partials[..start]
+        .iter()
+        .chain(&partials[end..])
+        .sum::<f32>();
+    return (middle.sqrt(), rest.sqrt());
+}
 
 struct Training {
     layout: Layout,
@@ -956,11 +1047,22 @@ impl Dispatch {
         // and the unused tail, which is never exposed to the norm or optimizer.
         let padded = layout.values.div_ceil(UNITS).strict_mul(UNITS);
         let mut losses = Vec::new();
+        let mut scores = Vec::new();
+        let mut peaks = Vec::new();
+        let sampled = attempt.is_multiple_of(PEAK_ATTEMPTS);
         let mut accumulated = None;
         self.first_root = 0;
         for batch in passes {
             let n = u32::try_from(batch.targets.len()).expect("a pass fits in u32");
             let saved = self.forward(model, batch, depth)?;
+            if sampled {
+                for pair in saved.visits.iter().flat_map(|v| &v.pairs) {
+                    for board in [&pair.route, &pair.use_block] {
+                        peaks.push(self.score_peaks(&board.read.q, &board.read.k)?);
+                    }
+                }
+            }
+            scores.push(self.target_logits(&saved.logits, &saved.targets)?);
             losses.push(self.loss(&saved.logits, &saved.targets)?);
             let slab = self.zeros(padded)?;
             self.sync_writes()?;
@@ -977,15 +1079,104 @@ impl Dispatch {
         }
         let slab = accumulated.ok_or(ErrorKind::InvalidInput)?;
         let values = self.view::<f32>(&slab, 0, layout.values)?;
-        let total = self.gradient_norm(layout, &state.offsets, &values)?;
-        losses.push(total.clone());
+        let (partials, total) = self.gradient_norm(layout, &state.offsets, &values)?;
+        // A diagnostic is nonfinite only if a checked status already vetoes.
+        let lengths = peaks.iter().map(|p| p.shape()[0]).collect::<Vec<_>>();
+        losses.extend(scores);
+        losses.extend(peaks);
+        losses.extend([partials, total.clone()]);
         let Some(mut results) = self.read_phase(&losses)? else {
             return Ok(None);
         };
         // Reporting only: clip still uses the device's FP32 sum of squares.
         let norm = results.pop().expect("one norm total").sqrt();
-        let mean = results.iter().map(|&x| f64::from(x)).sum::<f64>() / f64::from(roots);
-        return Ok(Some((Gradient { values, total }, mean, norm, results)));
+        let sum = |values: &[f32]| values.iter().map(|&x| f64::from(x)).sum::<f64>();
+        let mean = sum(&results[..count]) / f64::from(roots);
+        let scored = count.strict_mul(2);
+        // A sampled pass gives one peak tensor per visit and middle block, in order.
+        let calls = depth.strict_mul(model.middle.len());
+        let mut peaks = vec![0.0f32; if sampled { calls } else { 0 }];
+        let mut start = scored;
+        for (call, n) in (0..).zip(lengths) {
+            let end = start.strict_add(n);
+            let peak = &mut peaks[call % calls];
+            *peak = results[start..end].iter().fold(*peak, |m, &x| m.max(x));
+            start = end;
+        }
+        let groups = results.len().strict_sub(layout.offsets.len() / 2);
+        let (middle, rest) = split_norm(&results[groups..], self.size);
+        let diagnostics = Diagnostics {
+            middle,
+            rest,
+            peaks,
+            log_z: mean + sum(&results[count..scored]) / f64::from(roots),
+        };
+        let gradient = Gradient { values, total };
+        let losses = results[..count].to_vec();
+        return Ok(Some((gradient, mean, norm, losses, diagnostics)));
+    }
+
+    // One peak per cube, as score_peaks walks the boards.
+    fn score_peaks(&mut self, q: &TensorHandle, k: &TensorHandle) -> io::Result<TensorHandle> {
+        let n = q.shape()[0];
+        let (width, ..) = self.size.shape();
+        let (_, cubes) = squares(n / KEYS.strict_mul(width), width);
+        let peaks = self.empty::<f32>(cubes)?;
+        let bad = self.bad(cubes)?;
+        score_peaks::launch(
+            &self.client,
+            grid(cubes)?,
+            CubeDim::new_1d(threads(UNITS)),
+            input::<u16>(q, n)?,
+            input::<u16>(k, n)?,
+            arg(&peaks),
+            arg(&bad),
+            width,
+        );
+        return Ok(peaks);
+    }
+
+    fn target_logits(
+        &mut self,
+        logits: &TensorHandle,
+        targets: &TensorHandle,
+    ) -> io::Result<TensorHandle> {
+        let roots = targets.shape()[0];
+        let out = self.empty::<f32>(roots)?;
+        let cubes = roots.div_ceil(UNITS);
+        let bad = self.bad(cubes)?;
+        target_logits::launch(
+            &self.client,
+            grid(cubes)?,
+            CubeDim::new_1d(threads(UNITS)),
+            arg(targets),
+            input::<f32>(logits, roots.strict_mul(MOVE_COUNT))?,
+            arg(&out),
+            arg(&bad),
+        );
+        return Ok(out);
+    }
+
+    // RMS of each middle block's attention and feed-forward norm gains, in
+    // block order, from the refreshed weights in one read. Logging only.
+    fn read_gains(&self, model: &Model<Projection>) -> io::Result<Vec<f64>> {
+        let gains = model.middle.iter().flat_map(|b| [&b.read.gain, &b.gain]);
+        let handles = gains.clone().map(|gain| gain.handle.clone()).collect();
+        let results = self.client.read(handles).map_err(io::Error::other)?;
+        return results
+            .iter()
+            .zip(gains)
+            .map(|(bytes, gain)| {
+                let n = gain.shape()[0];
+                if bytes.len() != n.strict_mul(size_of::<f32>()) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                let values = f32::from_bytes(bytes).iter();
+                let squares = values.map(|&x| f64::from(x).powi(2)).sum::<f64>();
+                let n = u32::try_from(n).map_err(io::Error::other)?;
+                Ok((squares / f64::from(n)).sqrt())
+            })
+            .collect();
     }
 
     fn read_update(
@@ -1206,6 +1397,32 @@ mod tests {
             &[ReadOnly, ReadWrite, WriteOnly],
         );
 
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = target_logits::TargetLogits::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+        for size in [Size::Pilot, Size::Xl] {
+            let (settings, device, target) = setup(threads(UNITS));
+            let kernel = score_peaks::ScorePeaks::new(
+                settings,
+                device,
+                target,
+                BUFFER,
+                BUFFER,
+                BUFFER,
+                BUFFER,
+                size.shape().0,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+            );
+        }
+
         use BufferIOAttr::Dead;
         for (visits, fourth, third) in [
             (2, Dead, Dead),
@@ -1246,6 +1463,27 @@ mod tests {
         ] {
             let drawn = [1, 2, 3, 4].map(|step| draw(step, lane, weights));
             assert_eq!(drawn, depths, "{lane} {weights:?}");
+        }
+    }
+
+    #[test]
+    fn splits_gradient_norm() {
+        // Group i holds i. The tied middle is groups 37..53 of Pilot's 61 and
+        // 53..117 of XL's 141; every partial sum is an exact FP32 integer.
+        for (size, middle, rest) in [
+            (Size::Pilot, 712.0f32, 1118.0f32),
+            (Size::Xl, 5408.0, 4462.0),
+        ] {
+            let groups = layout(size).offsets.len() / 2;
+            let partials = (0..groups)
+                .map(|i| f32::from(u16::try_from(i).unwrap()))
+                .collect::<Vec<_>>();
+            let (a, b) = split_norm(&partials, size);
+            assert_eq!(
+                [a, b].map(f32::to_bits),
+                [middle.sqrt(), rest.sqrt()].map(f32::to_bits),
+                "{groups}"
+            );
         }
     }
 

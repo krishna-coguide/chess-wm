@@ -722,6 +722,12 @@ one update. Memory is CubeCL's pool after the last update, not a peak.
  4,096  not run: it needs more memory than 2,048
 ```
 
+**What do the stability logs cost?** On one RTX PRO 6000 (2026-12-14,
+`pilot::live_tests::xl_update_timing`), the [run's](../../README.md#xl-run)
+`qk_max`, which re-reads each middle block's BF16 Q and K, added about 3.1%
+to every pass, and 16 separate gain reads 5 ms to the update. So `qk_max`
+runs on every eighth attempt only, and the gains come back in one read.
+
 **What does held-out scoring cost?** Five first-stage cells of 512 games
 took 119.5 s at main depth on the same card (2026-12-14), about 47 ms per
 game. The [run](../../README.md#xl-run) scores the same 1,472 games at
