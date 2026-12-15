@@ -17,7 +17,7 @@ const DAY: u64 = 24 * HOUR;
 const WINDOW: usize = 100;
 const RISES: u64 = 3;
 const WARMUP: u64 = 1 << 21;
-const LOSS: &str = "attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move";
+const LOSS: &str = "attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move,norm_middle,norm_rest,qk_max,gain_rms,log_z";
 
 struct Entry {
     stage: u64,
@@ -349,6 +349,20 @@ fn pool_losses(games: &[(u64, usize)], losses: &[f32]) -> String {
     return means.collect::<Vec<_>>().join(" ");
 }
 
+// The update's stability columns (Diagnostics), each list space-separated.
+fn diagnostics(diag: &Diagnostics, gains: &[f64]) -> String {
+    let peaks = diag.peaks.iter().map(|x| format!("{x:.3}"));
+    let gains = gains.iter().map(|x| format!("{x:.4}"));
+    return format!(
+        "{:.4},{:.4},{},{},{:.4}",
+        diag.middle,
+        diag.rest,
+        peaks.collect::<Vec<_>>().join(" "),
+        gains.collect::<Vec<_>>().join(" "),
+        diag.log_z
+    );
+}
+
 // Stages without every held-out file usable, and whether a later train file
 // or a held-out file is marked bad. A marked train file at or before its
 // pool's cursor fails at once: unsaved updates may hold its games.
@@ -629,15 +643,17 @@ pub fn read_write_run(
             let outcome = d.read_accumulation(&state, &model, passes, attempt, depth)?;
             let passed = clock();
             let skipped = u8::from(outcome.is_none());
-            let (loss, norm, pool_loss) = if let Some((gradient, mean, norm, losses)) = outcome {
+            let (loss, norm, tail) = if let Some((gradient, mean, norm, losses, diag)) = outcome {
                 drop(model);
                 model = d.read_update(&mut state, gradient, scale, multiplier)?;
+                let gains = d.read_gains(&model)?;
                 p.trained = p.trained.strict_add(games);
                 p.moves = p.moves.strict_add(moves);
+                let pools = pool_losses(&order, &losses);
                 (
                     mean.to_string(),
                     norm.to_string(),
-                    pool_losses(&order, &losses),
+                    format!("{pools},{}", diagnostics(&diag, &gains)),
                 )
             } else {
                 p.skips = p.skips.strict_add(1);
@@ -646,7 +662,7 @@ pub fn read_write_run(
                 if veto(&mut p.vetoes, passed) {
                     halt = Some("stopped: veto limit");
                 }
-                (String::new(), String::new(), String::new())
+                (String::new(), String::new(), String::from(",,,,,"))
             };
             p.cursors = pools.next.clone();
             memory(attempt == newest.unwrap_or(0).strict_add(1))?;
@@ -671,7 +687,7 @@ pub fn read_write_run(
             );
             pools.files.clear();
             pools.moves = 0;
-            rows.push((row, skipped, pool_loss));
+            rows.push((row, skipped, tail));
             if recent.len() == WINDOW {
                 recent.pop_front();
             }
@@ -797,9 +813,9 @@ pub fn read_write_run(
             let n = rows.len();
             write_file(&staging.join("loss.csv"), |out| {
                 writeln!(out, "{LOSS}")?;
-                for (i, (row, skipped, pool_loss)) in (1..).zip(rows.drain(..)) {
+                for (i, (row, skipped, tail)) in (1..).zip(rows.drain(..)) {
                     let ms = if i == n { elapsed } else { 0 };
-                    writeln!(out, "{row},{ms},{skipped},{pool_loss}")?;
+                    writeln!(out, "{row},{ms},{skipped},{tail}")?;
                 }
                 Ok(())
             })?;
@@ -816,8 +832,8 @@ pub fn read_write_run(
         }
         // Every update that waits, stops or completes the run seals a save
         // that drains `rows`, so a row left is this update's, unsaved.
-        if let Some((row, skipped, pool_loss)) = rows.last() {
-            writeln!(live, "{row},0,{skipped},{pool_loss}")?;
+        if let Some((row, skipped, tail)) = rows.last() {
+            writeln!(live, "{row},0,{skipped},{tail}")?;
             live.flush()?;
         }
         let short = complete && !stop && matches!(until, RunLimit::Decay(_));
@@ -1110,6 +1126,20 @@ mod tests {
         }
         assert_eq!((&read[before..], next), (&tail[..], again));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn diagnostic_columns() {
+        let diag = Diagnostics {
+            middle: 2.5,
+            rest: 0.125,
+            peaks: vec![12.0, 7.25],
+            log_z: 9.927_204,
+        };
+        assert_eq!(
+            diagnostics(&diag, &[1.0, 0.996_26]),
+            "2.5000,0.1250,12.000 7.250,1.0000 0.9963,9.9272"
+        );
     }
 
     #[test]

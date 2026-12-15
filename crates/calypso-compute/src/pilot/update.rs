@@ -270,12 +270,13 @@ impl Dispatch {
         return Ok(out);
     }
 
+    // The group partials (logical order) and their ordered total.
     pub(super) fn gradient_norm(
         &mut self,
         layout: &Layout,
         offsets: &TensorHandle,
         gradient: &TensorHandle,
-    ) -> io::Result<TensorHandle> {
+    ) -> io::Result<(TensorHandle, TensorHandle)> {
         let groups = layout.offsets.len() / 2;
         let partials = self.empty::<f32>(groups)?;
         let bad = self.bad(groups)?;
@@ -298,7 +299,7 @@ impl Dispatch {
             arg(&total),
             arg(&bad),
         );
-        return Ok(total);
+        return Ok((partials, total));
     }
 
     // Mutations are disposable until the caller checks read_totals after refresh.

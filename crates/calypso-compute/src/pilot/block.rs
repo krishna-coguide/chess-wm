@@ -114,7 +114,7 @@ enum Replay<'a> {
 }
 
 // Flash board cubes walk about sixteen boards of one head each.
-fn squares(boards: usize, width: usize) -> (usize, usize) {
+pub(crate) fn squares(boards: usize, width: usize) -> (usize, usize) {
     let stripes = boards.div_ceil(16);
     return (stripes, (width / CHANNELS).strict_mul(stripes));
 }
