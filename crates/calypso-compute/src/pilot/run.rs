@@ -502,6 +502,71 @@ fn weighted(pools: Vec<(u64, u32)>) -> Option<Vec<(u64, u32)>> {
     return (valid && (1..=1 << 32).contains(&total)).then_some(pools);
 }
 
+// Held-out cells of engine-strength play (docs/calypso/learning.md).
+const STRONG: [&str; 4] = ["fishtest", "lc0", "laion", "tcec"];
+// read_game's longest game in plies: the least pass that holds every game.
+const LONGEST: usize = 599;
+
+// Roots per scoring forward: the run's pass up to main depth; beyond it, a
+// share that keeps the activations every visit holds near main depth's,
+// never below one whole longest game. Each move's loss does not depend on
+// the other games of its forward (scans per board, time attention per
+// game), so only the FP64 summation order changes.
+fn scoring_roots(pass: usize, visits: usize, main: usize) -> usize {
+    if visits <= main {
+        return pass;
+    }
+    return (pass.strict_mul(main) / visits).max(LONGEST);
+}
+
+/// Held-out loss of a version 2 to 4 XL state at `visits` (1 to 8), as each
+/// save scores it: the first `games` games (else the save's share of SAMPLE)
+/// of every held-out cell of the list at `path` whose stage has all its
+/// held-out files under `data`, in forwards of whole games up to the state's
+/// pass roots (fewer above four visits). Returns a header line, one line
+/// `S<k> <source> <games> <moves> <loss_per_move>` (nats) per cell in list order,
+/// then the move-weighted `total` and `strong` (fishtest, Lc0, LAION and TCEC
+/// cells) lines in the same form. The caller owns and drains the client.
+pub fn read_heldout(
+    client: &Client,
+    state: &Path,
+    path: &Path,
+    data: &Path,
+    visits: usize,
+    games: Option<usize>,
+    memory: impl Fn(bool) -> io::Result<()>,
+) -> io::Result<String> {
+    let list = parse_list(&mut Progress::default(), fs::read_to_string(path)?)?;
+    let (missing, _) = read_missing(data, &list, &[])?;
+    let cells = list
+        .cells
+        .iter()
+        .filter(|(stage, _)| !missing.contains(stage));
+    let cells = cells.collect::<Vec<_>>();
+    if cells.is_empty() || !(1..=uci::VISITS).contains(&visits) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let games = games.unwrap_or(SAMPLE / cells.len());
+    let (mut d, model, _, pass) = uci::read_xl(client, Some(state))?;
+    memory(true)?;
+    let roots = scoring_roots(pass, visits, d.size.shape().4);
+    let mut lines = vec![format!("visits={visits} games={games} roots={roots}")];
+    let mut sums = [("total", 0usize, 0u32, 0.0f64), ("strong", 0, 0, 0.0)];
+    for (stage, source) in cells {
+        let file = data.join(format!("heldout/S{stage}-{source}.uci"));
+        let (n, moves, total, loss) = d.read_window(&model, &file, games, roots, visits)?;
+        memory(false)?;
+        lines.push(format!("S{stage} {source} {n} {moves} {loss}"));
+        let strong = STRONG.contains(&source.as_str());
+        for (_, g, m, t) in sums.iter_mut().take(1 + usize::from(strong)) {
+            (*g, *m, *t) = (g.strict_add(n), m.strict_add(moves), *t + total);
+        }
+    }
+    let sums = sums.iter().filter(|(.., moves, _)| *moves > 0);
+    lines.extend(sums.map(|(name, n, m, t)| format!("{name} {n} {m} {}", t / f64::from(*m))));
+    return Ok(lines.join("\n"));
+}
+
 /// Run XL with fixed pass and update limits in real moves (docs/calypso/performance.md).
 /// Each update draws its visit depth d with weight `depths[d - 1]` (at most
 /// four, the last nonzero). A fresh run needs them; a resume without them
@@ -1215,6 +1280,20 @@ mod tests {
                 (expected.to_bits(), stop),
                 "{moves} {k}"
             );
+        }
+    }
+
+    #[test]
+    fn scoring_pass() {
+        for (pass, visits, roots) in [
+            (1088, 1, 1088),
+            (1088, 4, 1088),
+            (1088, 5, 870),
+            (1088, 6, 725),
+            (1088, 8, 599),
+            (4096, 8, 2048),
+        ] {
+            assert_eq!(scoring_roots(pass, visits, 4), roots, "{pass} {visits}");
         }
     }
 

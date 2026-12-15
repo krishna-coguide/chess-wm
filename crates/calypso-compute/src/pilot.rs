@@ -18,7 +18,7 @@ use dispatch::{Dispatch, Projection, Then, arg, grid, input, threads};
 use game::MOVE_COUNT;
 use game_records::{Record, read_game};
 use model::{Block, Layout, Model, Size, layout};
-pub use run::{RunLimit, read_write_run};
+pub use run::{RunLimit, read_heldout, read_write_run};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;

@@ -7,6 +7,9 @@ use game_records::Decision;
 const LINE: usize = BATCH_ROOTS.strict_mul(6).strict_add(24);
 // Real moves per offline forward of whole games, the size of a run's pass.
 const ROOTS: usize = 1_024;
+// Forward-only visits. The training draws encode at most Size::shape's main
+// depth; a forward loops over any count.
+pub(super) const VISITS: usize = 8;
 
 // One root per board so far, the current one last, as read_game builds
 // them. The current board has no played move: forward reads targets only
@@ -75,24 +78,24 @@ fn read_legal_game(input: &mut impl BufRead) -> io::Result<Option<(Record, Vec<V
     return Ok(Some((record, legal)));
 }
 
-// XL with the masters of a version 2 to 4 state and its deepest weighted
-// depth, else seed-zero weights and depth 1.
-fn read_xl(
+// XL with the masters of a version 2 to 4 state, its deepest weighted
+// depth and pass roots, else seed-zero weights, depth 1 and ROOTS.
+pub(super) fn read_xl(
     client: &Client,
     state: Option<&Path>,
-) -> io::Result<(Dispatch, Model<Projection>, usize)> {
+) -> io::Result<(Dispatch, Model<Projection>, usize, usize)> {
     let mut d = Dispatch::new(client, Size::Xl)?;
     let layout = layout(d.size);
-    let (master, saved) = if let Some(path) = state {
-        let (values, k) = checkpoint::read_masters(path)?;
-        (d.upload(values)?, k)
+    let (master, saved, roots) = if let Some(path) = state {
+        let (values, k, roots) = checkpoint::read_masters(path)?;
+        (d.upload(values)?, k, roots)
     } else {
         let offsets = d.upload(layout.offsets.clone())?;
-        (d.read_initial(&layout, &offsets, SEED)?, 1)
+        (d.read_initial(&layout, &offsets, SEED)?, 1, ROOTS)
     };
     let model = d.read_model(&layout, &master)?;
     d.read_totals()?;
-    return Ok((d, model, saved));
+    return Ok((d, model, saved, roots));
 }
 
 impl Dispatch {
@@ -167,7 +170,7 @@ impl Dispatch {
 
 /// Play UCI with the top-scored legal move of XL for the whole game so far,
 /// without search or sampling (docs/calypso/player.md, One decision), at
-/// `depth` visits (1 to 4), else the state's deepest weighted depth (1
+/// `depth` visits (1 to 8), else the state's deepest weighted depth (1
 /// without a state). Load
 /// the masters of a version 2 or 3 XL state, or seed-zero weights without one.
 /// Answer `uci`, `isready`, `ucinewgame`, `position startpos [moves ...]`,
@@ -182,10 +185,10 @@ pub fn read_write_uci(
     output: &mut impl Write,
     memory: impl Fn(bool) -> io::Result<()>,
 ) -> io::Result<()> {
-    let (mut d, model, saved) = read_xl(client, state)?;
+    let (mut d, model, saved, _) = read_xl(client, state)?;
     memory(true)?;
     let depth = depth.unwrap_or(saved);
-    if !(1..=d.size.shape().4).contains(&depth) {
+    if !(1..=VISITS).contains(&depth) {
         return Err(ErrorKind::InvalidInput.into());
     }
     let limit = u64::try_from(LINE.strict_add(1)).expect("line limit fits in u64");
@@ -240,7 +243,7 @@ pub fn read_legal(
     games: usize,
     memory: impl Fn(bool) -> io::Result<()>,
 ) -> io::Result<String> {
-    let (mut d, model, _) = read_xl(client, Some(state))?;
+    let (mut d, model, ..) = read_xl(client, Some(state))?;
     memory(true)?;
     if !(1..=d.size.shape().4).contains(&depth) {
         return Err(ErrorKind::InvalidInput.into());
