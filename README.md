@@ -852,6 +852,22 @@ It prints `visits`, `games` and `roots`, then one line
 then `total` and `strong` (fishtest, lc0, laion and tcec cells) in the same
 form, weighted by moves.
 
+The weight norms of XL `state` files, on the CPU, one save at a time (about
+1.5 GB of host memory each), show whether weight growth shrinks Muon's
+relative step:
+
+```text
+train xl norms <state>...
+```
+
+Per state it prints the path, optimizer step and multiplier, then one row
+per class (embeddings and feature matrix, gains, cross, readout, spatial and
+time blocks, prepare, middle and finish matrices): its values, their RMS
+and, for Muon matrices, the median over matrices of `0.2 × rate ×
+multiplier / RMS(W)`. An orthogonalized Muon update has RMS about 0.2 times
+its scheduled rate; the factor is 1 past warmup. Then the Q, K, V, O, up and
+down RMS of each tied middle block.
+
 Ladder: 20 pairs at `UCI_Elo` 1500, 2000 and 2500 with the ladder book.
 When the 2500 score is at least 40%, play 200 pairs at 2500 with the
 confirmation book. Stop the main run when those 400 games score at least

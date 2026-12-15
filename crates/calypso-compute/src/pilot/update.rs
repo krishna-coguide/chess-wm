@@ -12,7 +12,7 @@ use std::io::{self, ErrorKind};
 const MUON_STEPS: usize = 5;
 
 #[derive(Debug)]
-enum Group {
+pub(super) enum Group {
     Hidden(usize, usize),
     Policy,
     Other,
@@ -20,7 +20,7 @@ enum Group {
 
 // Transfer each hidden rate by sqrt((out/in)/(Pilot out/in) * Pilot long/long).
 // Cross Q halves its aspect ratio; cross O doubles it.
-fn rate(size: Size, group: &Group, scale: f64) -> f32 {
+pub(super) fn rate(size: Size, group: &Group, scale: f64) -> f32 {
     let (d, h, ..) = size.shape();
     let peak = match (size, group) {
         (Size::Pilot, Group::Hidden(..)) => 0.01,

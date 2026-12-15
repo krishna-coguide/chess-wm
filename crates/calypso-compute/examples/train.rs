@@ -14,6 +14,18 @@ const PASS: std::ops::RangeInclusive<u32> = 599..=4096;
 const WAIT: Duration = Duration::from_mins(1);
 
 fn run(args: &[OsString]) -> io::Result<()> {
+    // `xl norms <state>...` reads one save at a time on the CPU.
+    if let [cmd, action, states @ ..] = args
+        && cmd == "xl"
+        && action == "norms"
+        && !states.is_empty()
+    {
+        let mut out = io::stdout().lock();
+        for state in states {
+            writeln!(out, "{}", calypso_compute::read_norms(Path::new(state))?)?;
+        }
+        return Ok(());
+    }
     let bad = ErrorKind::InvalidInput;
     let uci = args.first().is_some_and(|cmd| cmd == "uci");
     // A trailing number sets the UCI visit depth.

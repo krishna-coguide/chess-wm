@@ -263,21 +263,24 @@ pub(super) fn read_header(
     return Ok((progress, [roots, limit, step], rate, depths));
 }
 
-/// FP32 masters, deepest weighted depth and pass roots of a version 2 to 4
-/// XL state, after checking its header and the whole finite payload through
-/// EOF. The counts and list can't exceed what the payload leaves of the file.
-pub(super) fn read_masters(path: &Path) -> io::Result<(Vec<f32>, usize, usize)> {
+/// FP32 masters, deepest weighted depth, pass roots, optimizer step and
+/// rate multiplier of a version 2 to 4 XL state, after checking its header
+/// and the whole finite payload through EOF. The counts and list can't
+/// exceed what the payload leaves of the file.
+pub(super) fn read_masters(path: &Path) -> io::Result<(Vec<f32>, usize, usize, u32, f64)> {
     let file = File::open(path)?;
     let bytes = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
     let room = bytes.saturating_sub(values(Size::Xl).strict_mul(size_of::<f32>()));
     let mut input = BufReader::new(file);
-    let (_, [roots, ..], _, depths) = read_header(&mut input, room)?;
+    let (_, [roots, _, step], multiplier, depths) = read_header(&mut input, room)?;
     let values = read_payload(&mut input, Size::Xl)?;
     let roots = usize::try_from(roots).expect("u32 fits");
     return Ok((
         values[..layout(Size::Xl).values].to_vec(),
         depths.len(),
         roots,
+        step,
+        multiplier,
     ));
 }
 
