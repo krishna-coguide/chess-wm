@@ -575,10 +575,11 @@ pub fn read_heldout(
 /// kept as saved. `qkclip` caps each tied middle block's sampled |Q·K|/8 by
 /// QK-Clip after the update; None is off. `skipnorm` skips and counts an
 /// update whose pre-clip gradient norm exceeds it, outside the veto limit;
-/// None is off. No save records either. At
+/// None is off. `sphere` keeps each hidden matrix at its norm before every
+/// Muon step, without decay (MuonH). No save records these three. At
 /// each save `reread` may give new depth and pool weights (None: no source;
-/// an invalid or missing value keeps the old one) and new caps (None: off;
-/// an error keeps the old one): the save records the weights and the run
+/// an invalid or missing value keeps the old one) and new caps and sphere
+/// (None: off; an error keeps the old one): the save records the weights and the run
 /// continues as a resume from it would. The caller
 /// owns the working directory, device, Unix millisecond clock, one-minute
 /// wait, memory checks and startup report.
@@ -594,6 +595,7 @@ pub fn read_write_run(
     pools: Option<Vec<(u64, u32)>>,
     mut qkclip: Option<f32>,
     mut skipnorm: Option<f32>,
+    mut sphere: bool,
     clock: impl Fn() -> u64,
     wait: impl Fn(),
     reread: impl Fn() -> Option<(
@@ -601,6 +603,7 @@ pub fn read_write_run(
         Option<Vec<(u64, u32)>>,
         Result<Option<f32>, ErrorKind>,
         Result<Option<f32>, ErrorKind>,
+        Result<bool, ErrorKind>,
     )>,
     memory: impl Fn(bool) -> io::Result<()>,
     report: impl Fn(String),
@@ -662,6 +665,7 @@ pub fn read_write_run(
     p.pools = weighted(pools).ok_or(ErrorKind::InvalidInput)?;
     let mut mix = listed(&p.pools);
     let cap = |tau: Option<f32>| tau.map_or_else(|| String::from("off"), |t| t.to_string());
+    let switch = |on: bool| if on { "on" } else { "off" };
     let mut list = parse_list(&mut p, text)?;
     if !p.cursors.iter().all(|c| {
         let f = list.files.get(c.file);
@@ -676,16 +680,21 @@ pub fn read_write_run(
     let limit = usize::try_from(update).expect("u32 fits");
     let mut d = Dispatch::new(client, Size::Xl)?;
     let (mut state, mut model) = read_training(&mut d, step, values)?;
+    // One |scale - 1| sum per hidden matrix over the sphere updates since the save.
+    let matrices = state.layout.hidden.iter().map(|h| h.2).sum::<usize>();
+    let mut drift = sphere.then(|| d.zeros(matrices)).transpose()?;
+    let mut sphered = 0u32;
     d.read_totals()?;
     let (width, h, blocks, pairs, main) = d.size.shape();
     report(format!(
-        "XL D={width} H={h} heads={}/{} blocks={blocks}/{}/{blocks} values={} pass_roots={pass} update_moves={update} multiplier={multiplier} previous={old} depths={weights} previous_depths={previous_depths} pools={mix} previous_pools={previous_pools} qkclip={} skipnorm={}",
+        "XL D={width} H={h} heads={}/{} blocks={blocks}/{}/{blocks} values={} pass_roots={pass} update_moves={update} multiplier={multiplier} previous={old} depths={weights} previous_depths={previous_depths} pools={mix} previous_pools={previous_pools} qkclip={} skipnorm={} sphere={}",
         width / 64,
         h / 64,
         pairs.strict_mul(2),
         state.layout.values,
         cap(qkclip),
-        cap(skipnorm)
+        cap(skipnorm),
+        switch(sphere)
     ));
     memory(true)?;
     let mut pools = fresh(&p);
@@ -744,7 +753,15 @@ pub fn read_write_run(
                     let clips = qkclip.map_or_else(Vec::new, |tau| {
                         qk_clips(&diag.peaks, &state.layout, d.size, tau)
                     });
-                    model = d.read_update(&mut state, gradient, scale, multiplier, &clips)?;
+                    model = d.read_update(
+                        &mut state,
+                        gradient,
+                        scale,
+                        multiplier,
+                        &clips,
+                        drift.as_ref(),
+                    )?;
+                    sphered = sphered.strict_add(u32::from(drift.is_some()));
                     let gains = d.read_gains(&model)?;
                     p.trained = p.trained.strict_add(games);
                     p.moves = p.moves.strict_add(moves);
@@ -871,8 +888,21 @@ pub fn read_write_run(
             } else {
                 String::new()
             };
+            let mut projected = String::new();
+            if let Some(drift) = &drift
+                && sphered > 0
+            {
+                let n = sphered.strict_mul(u32::try_from(matrices).expect("matrix count fits"));
+                let sum = d
+                    .read_values(drift)?
+                    .into_iter()
+                    .map(f64::from)
+                    .sum::<f64>();
+                let mean = sum / f64::from(n);
+                projected = format!(" sphere_projected={n} sphere_drift={mean:e}");
+            }
             let mut change = String::new();
-            if let Some((new_depths, new_pools, new_qkclip, new_skipnorm)) = reread() {
+            if let Some((new_depths, new_pools, new_qkclip, new_skipnorm, new_sphere)) = reread() {
                 let tau = new_qkclip.unwrap_or_else(|_| {
                     report(String::from("qkclip kept an invalid value"));
                     qkclip
@@ -888,6 +918,14 @@ pub fn read_write_run(
                 if limit != skipnorm {
                     change = format!("{change} skipnorm={}->{}", cap(skipnorm), cap(limit));
                     skipnorm = limit;
+                }
+                let on = new_sphere.unwrap_or_else(|_| {
+                    report(String::from("sphere kept an invalid value"));
+                    sphere
+                });
+                if on != sphere {
+                    change = format!("{change} sphere={}->{}", switch(sphere), switch(on));
+                    sphere = on;
                 }
                 let new_depths = new_depths.filter(|w| drawable(w));
                 let new_pools = new_pools.and_then(weighted);
@@ -906,6 +944,8 @@ pub fn read_write_run(
                     pools = fresh(&p);
                 }
             }
+            drift = sphere.then(|| d.zeros(matrices)).transpose()?;
+            sphered = 0;
             p.streak = streak(&previous, &scores, p.streak)?;
             previous = scores;
             fs::create_dir(staging)?;
@@ -946,7 +986,7 @@ pub fn read_write_run(
             live = write_live(rows_since_save)?;
             let mean = work_ms / f64::from(u32::try_from(n).expect("attempt count fits"));
             report(format!(
-                "saved attempt={attempt} mean_ms_per_update={mean:.3}{gap}{change}"
+                "saved attempt={attempt} mean_ms_per_update={mean:.3}{gap}{projected}{change}"
             ));
             work_ms = 0.0;
             timer = now;

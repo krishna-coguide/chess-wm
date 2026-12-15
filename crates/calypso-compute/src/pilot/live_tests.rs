@@ -296,7 +296,7 @@ fn check_update(d: &mut Dispatch) {
             .gradient_norm(&state.layout, &state.offsets, &values)
             .unwrap();
         d.read_totals().unwrap();
-        d.read_update(&mut state, Gradient { values, total }, 1.0, 1.0, &[])
+        d.read_update(&mut state, Gradient { values, total }, 1.0, 1.0, &[], None)
             .unwrap();
         assert_eq!(state.step, step);
         // Same moment and Adam bounds as update::tests. The Muon rate and
@@ -670,6 +670,92 @@ fn qk_clip() {
     });
 }
 
+// One update from the initial weights, without and with MuonH. Moments and
+// AdamW weights do not depend on it. With it every hidden matrix keeps its
+// FP64 norm up to the FP32 sums of both squared norms (k = n/256 terms per
+// unit, then 256 partials: gamma_(k+255) each, Higham (4.4)), plus a unit
+// each for the square root, quotient and product. Pilot has no decay, so
+// there each matrix is the plain update times s = |W| / |W'| and its drift
+// slot holds |s - 1|.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn sphere() {
+    use crate::expansion::REDUCE;
+    check(|d| {
+        let state = initial_training(d);
+        let model = d.read_model(&state.layout, &state.master).unwrap();
+        let mut input = "e2e4 e7e5 g1f3 b8c6\nd2d4 d7d5\n".as_bytes();
+        let batch = read_batch(&mut input, &mut None, 2, BATCH_ROOTS)
+            .unwrap()
+            .unwrap();
+        let (gradient, ..) = d
+            .read_accumulation(&state, &model, vec![batch], 1, 1)
+            .unwrap()
+            .unwrap();
+        drop(model);
+        let layout = &state.layout;
+        let g = d.read_values(&gradient.values).unwrap()[..layout.values].to_vec();
+        let tensors = [&state.master, &state.first, &state.second];
+        let before = tensors.map(|t| d.read_values(t).unwrap());
+        let spans = layout.hidden.iter().flat_map(|&(i, o, count, start)| {
+            let n = i.strict_mul(o);
+            (0..count).map(move |m| {
+                let at = start.strict_add(m.strict_mul(n));
+                at..at.strict_add(n)
+            })
+        });
+        let drift = d.zeros(spans.clone().count()).unwrap();
+        let [plain, on] = [None, Some(&drift)].map(|sphere| {
+            let [master, first, second] = before.clone().map(|v| d.upload(v).unwrap());
+            let mut state = Training {
+                layout: model::layout(d.size),
+                offsets: d.upload(layout.offsets.clone()).unwrap(),
+                master,
+                first,
+                second,
+                step: 0,
+            };
+            let values = d.upload(g.clone()).unwrap();
+            let (_, total) = d
+                .gradient_norm(&state.layout, &state.offsets, &values)
+                .unwrap();
+            d.read_totals().unwrap();
+            let gradient = Gradient { values, total };
+            d.read_update(&mut state, gradient, 1.0, 1.0, &[], sphere)
+                .unwrap();
+            [&state.master, &state.first, &state.second].map(|t| d.read_values(t).unwrap())
+        });
+        let [a, b] = [&plain, &on].map(|[w, m, v]| w[layout.adam..].iter().chain(m).chain(v));
+        assert!(a.zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        let norm = |w: &[f32]| w.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        let unit = f64::from(f32::EPSILON) / 2.0;
+        let mut worst = 0.0f64;
+        for (range, slot) in spans.zip(d.read_values(&drift).unwrap()) {
+            let k = range.len().div_ceil(REDUCE).strict_add(REDUCE - 1);
+            let k = f64::from(u32::try_from(k).unwrap()) * unit;
+            let bound = k / (1.0 - k) + 3.0 * unit;
+            let radius = norm(&before[0][range.clone()]);
+            let error = (norm(&on[0][range.clone()]) / radius - 1.0).abs();
+            worst = worst.max(error);
+            assert!(error <= bound, "{range:?}: {error} > {bound}");
+            if d.size == Size::Pilot {
+                let s = radius / norm(&plain[0][range.clone()]);
+                let slot = f64::from(slot);
+                assert!(
+                    (slot - (s - 1.0).abs()).abs() <= s * bound,
+                    "{range:?}: {slot} vs {s}"
+                );
+                for (x, y) in plain[0][range.clone()].iter().zip(&on[0][range]) {
+                    let x = f64::from(*x);
+                    assert!((f64::from(*y) - x * s).abs() <= s * bound * x.abs());
+                }
+            }
+        }
+        let width = d.size.shape().0;
+        println!("width {width}: largest relative norm change {worst:e}");
+    });
+}
+
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn uci() {
@@ -745,24 +831,31 @@ fn uci() {
 #[test]
 #[ignore = "requires an SM120 GPU"]
 fn xl_update_timing() {
-    time_xl_updates(1024);
+    time_xl_updates(1024, false);
+}
+
+#[test]
+#[ignore = "requires an SM120 GPU"]
+fn xl_update_timing_sphere() {
+    time_xl_updates(1024, true);
 }
 
 #[test]
 #[ignore = "requires an SM120 GPU"]
 fn xl_update_timing_2048() {
-    time_xl_updates(2048);
+    time_xl_updates(2048, false);
 }
 
 #[test]
 #[ignore = "requires an SM120 GPU"]
 fn xl_update_timing_4096() {
-    time_xl_updates(4096);
+    time_xl_updates(4096, false);
 }
 
-// One pass of `roots` real moves per update on the training path. The
-// projection is a real 8,192-move update: 8,192 / roots passes, one update.
-fn time_xl_updates(roots: u32) {
+// One pass of `roots` real moves per update on the training path, with or
+// without MuonH. The projection is a real 8,192-move update: 8,192 / roots
+// passes, one update.
+fn time_xl_updates(roots: u32, sphere: bool) {
     use cubecl::MemoryScope;
     use std::fmt::Write;
     use std::time::SystemTime;
@@ -788,6 +881,8 @@ fn time_xl_updates(roots: u32) {
         }
         let mut state = initial_training(d);
         let mut model = d.read_model(&state.layout, &state.master).unwrap();
+        let matrices = state.layout.hidden.iter().map(|h| h.2).sum::<usize>();
+        let drift = sphere.then(|| d.zeros(matrices).unwrap());
         let mut passes = 0.0;
         let mut updates = 0.0;
         let mut min = f64::MAX;
@@ -807,7 +902,9 @@ fn time_xl_updates(roots: u32) {
                 .expect("XL update vetoed");
             let split = SystemTime::now();
             drop(model);
-            model = d.read_update(&mut state, gradient, 1.0, 1.0, &[]).unwrap();
+            model = d
+                .read_update(&mut state, gradient, 1.0, 1.0, &[], drift.as_ref())
+                .unwrap();
             let end = SystemTime::now();
             assert!(loss.is_finite(), "attempt {attempt}");
             if attempt <= WARMUP {

@@ -65,7 +65,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
             (path, Some(reserved), Some(prior), None)
         }
         [cmd, action, path, data, rate, pass, update, rest @ ..]
-            if cmd == "xl" && action == "run" && rest.len() <= 6 =>
+            if cmd == "xl" && action == "run" && rest.len() <= 7 =>
         {
             let number = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).ok_or(bad);
             let rate = rate.to_str().ok_or(bad)?.parse::<f64>().map_err(|_| bad)?;
@@ -76,6 +76,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
             let mut pools = None;
             let mut qkclip = None;
             let mut skipnorm = None;
+            let mut sphere = false;
             let mut env_file = None;
             let weight = |w: &str| w.parse::<u32>().map_err(|_| bad);
             // `S<k>:<weight>`
@@ -101,6 +102,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     Some(("pools", list)) if pools.is_none() => pools = Some(pools_of(list)?),
                     Some(("qkclip", tau)) if qkclip.is_none() => qkclip = Some(cap(tau)?),
                     Some(("skipnorm", n)) if skipnorm.is_none() => skipnorm = Some(cap(n)?),
+                    Some(("sphere", "on")) if !sphere => sphere = true,
                     Some(("env", file)) if env_file.is_none() => env_file = Some(file),
                     Some(("decay", d)) if open => stop = RunLimit::Decay(number(d)?),
                     None if open => stop = RunLimit::Stop(number(text)?),
@@ -116,7 +118,8 @@ fn run(args: &[OsString]) -> io::Result<()> {
             {
                 return Err(bad.into());
             }
-            // The service env file's DEPTHS=, POOLS=, QKCLIP= and SKIPNORM= lines, read at each save.
+            // The service env file's DEPTHS=, POOLS=, QKCLIP=, SKIPNORM= and SPHERE=
+            // lines, read at each save.
             let reread = move || {
                 let text = std::fs::read_to_string(env_file?).unwrap_or_default();
                 // The last line wins, as in systemd's EnvironmentFile.
@@ -126,6 +129,11 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     value("POOLS=").and_then(|p| pools_of(p).ok()),
                     value("QKCLIP=").map(cap).transpose(),
                     value("SKIPNORM=").map(cap).transpose(),
+                    match value("SPHERE=") {
+                        None => Ok(false),
+                        Some("on") => Ok(true),
+                        Some(_) => Err(bad),
+                    },
                 ))
             };
             (
@@ -133,7 +141,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 Some(data),
                 None,
                 Some((
-                    rate, roots, moves, stop, depths, pools, qkclip, skipnorm, reread,
+                    rate, roots, moves, stop, depths, pools, qkclip, skipnorm, sphere, reread,
                 )),
             )
         }
@@ -207,7 +215,19 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     memory,
                 );
             }
-            if let Some((rate, roots, moves, stop, depths, pools, qkclip, skipnorm, reread)) = xl {
+            if let Some((
+                rate,
+                roots,
+                moves,
+                stop,
+                depths,
+                pools,
+                qkclip,
+                skipnorm,
+                sphere,
+                reread,
+            )) = xl
+            {
                 return calypso_compute::read_write_run(
                     &client,
                     sample,
@@ -220,6 +240,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     pools,
                     qkclip,
                     skipnorm,
+                    sphere,
                     || {
                         let now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
