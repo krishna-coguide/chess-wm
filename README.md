@@ -764,8 +764,8 @@ them. `norm_middle` and `norm_rest` split the pre-clip `norm` into the
 tied middle blocks and all other weights, from the same group sums.
 `qk_max` lists the largest |Q·K|/8 of each middle block over the update's
 boards, before displacement and map bias, visit by visit (eight per visit).
-It re-reads every middle Q and K (about 3% of a pass), so only attempts
-that are multiples of 8 log it; other rows leave it empty.
+The middle attention kernels keep it as they form the scores, only on
+attempts that are multiples of 8; other rows leave it empty.
 `gain_rms` gives each middle block's attention and feed-forward norm gain
 RMS after the update, in block order. `log_z` is the mean log-sum-exp of
 the 20,480 move scores over the update's decisions at its drawn depth.

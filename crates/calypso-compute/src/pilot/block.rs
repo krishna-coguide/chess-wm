@@ -114,7 +114,7 @@ enum Replay<'a> {
 }
 
 // Flash board cubes walk about sixteen boards of one head each.
-pub(crate) fn squares(boards: usize, width: usize) -> (usize, usize) {
+fn squares(boards: usize, width: usize) -> (usize, usize) {
     let stripes = boards.div_ceil(16);
     return (stripes, (width / CHANNELS).strict_mul(stripes));
 }
@@ -794,6 +794,7 @@ impl Dispatch {
         let saved = self.empty::<u16>(n / d * WIDTH)?;
         let found = self.scan_parts(2, n)?;
         let bad = self.bad(cubes)?;
+        let qk = self.empty::<f32>(cubes)?;
         attn_square_map::launch(
             &self.client,
             grid(cubes)?,
@@ -808,8 +809,13 @@ impl Dispatch {
             arg(&found[0]),
             arg(&found[1]),
             arg(&bad),
+            arg(&qk),
             bank,
+            self.peaks.is_some(),
         );
+        if let Some(peaks) = &mut self.peaks {
+            peaks.push(qk);
+        }
         let scans = self.settle_scans(&found, n)?;
         return Ok((y, saved, scans));
     }
@@ -834,6 +840,7 @@ impl Dispatch {
         let a = self.empty::<f32>(n / d * WIDTH)?;
         let found = self.scan_parts(2, n)?;
         let bad = self.bad(cubes)?;
+        let qk = self.empty::<f32>(cubes)?;
         attn_square_route::launch(
             &self.client,
             grid(cubes)?,
@@ -850,8 +857,13 @@ impl Dispatch {
             arg(&found[0]),
             arg(&found[1]),
             arg(&bad),
+            arg(&qk),
             bank,
+            self.peaks.is_some(),
         );
+        if let Some(peaks) = &mut self.peaks {
+            peaks.push(qk);
+        }
         let scans = self.settle_scans(&found, n)?;
         return Ok(([y, saved, sc, a], scans));
     }

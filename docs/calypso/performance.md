@@ -452,7 +452,9 @@ Q, K, V and dY panels land in shared memory padded to 72 BF16 per row.
   bias) and probabilities, compact, for `write` and `transport`. Backward
   adds transport's compact X to Z before the row correction, writes dS,
   then adds the direct score feedback GC before the products and stripes.
-  `map_backward` then updates H from that dS.
+  `map_backward` then updates H from that dS. On attempts that log `qk_max`,
+  forward of both kernels also writes each cube's largest |Q·K|/8 before
+  the shift; other launches compile without it.
 - `attn_square_prepare` and `attn_square_prepare_backward` serve the last
   prepare block. Forward also writes the BF16 map tanh(center(S)) for every
   head. Backward replays S and adds center(H(1 − tanh²)) to dS after the row
@@ -722,11 +724,18 @@ one update. Memory is CubeCL's pool after the last update, not a peak.
  4,096  not run: it needs more memory than 2,048
 ```
 
-**What do the stability logs cost?** On one RTX PRO 6000 (2026-12-14,
-`pilot::live_tests::xl_update_timing`), the [run's](../../README.md#xl-run)
-`qk_max`, which re-reads each middle block's BF16 Q and K, added about 3.1%
-to every pass, and 16 separate gain reads 5 ms to the update. So `qk_max`
-runs on every eighth attempt only, and the gains come back in one read.
+**What do the stability logs cost?** Timed in one process on one RTX PRO
+6000 (2026-12-15), with each of the [run's](../../README.md#xl-run) logs
+switched on and off update by update at 1,024 roots, the median of eight
+updates per case: `log_z`, the norm split and the one gain read each moved a
+pass or an update by less than 0.1%, within the noise. A separate kernel
+that re-read each middle block's BF16 Q and K for `qk_max` added 0.6% to a
+one-visit pass and 0.95% to a four-visit pass. The middle attention kernels
+now keep that peak from the scores they already form, on every eighth
+attempt only: all five logs together then measure +0.06% or less. Separate
+processes differed by up to 3.5% on the same code, so an earlier
+cross-session estimate of 3.1% per pass was mostly that difference; compare
+such costs in one process.
 
 **What does held-out scoring cost?** Five first-stage cells of 512 games
 took 119.5 s at main depth on the same card (2026-12-14), about 47 ms per

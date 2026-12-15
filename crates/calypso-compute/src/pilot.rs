@@ -7,13 +7,11 @@ mod uci;
 mod update;
 
 use crate::attention::CHANNELS;
-use crate::attention::square::{PADDED, fill, tile};
 use crate::attention::transport::{attn_transport, attn_transport_backward};
-use crate::expansion::{UNITS, invalid, philox, share, widen};
+use crate::expansion::{UNITS, invalid, philox, widen};
 use crate::{KEYS, maps, policy, rows};
-use block::{Board, Feed, History, MapFeedback, SavedRead, Scores, squares};
+use block::{Board, Feed, History, MapFeedback, SavedRead, Scores};
 use checkpoint::Checkpoint;
-use cubecl::prelude::barrier::Barrier;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use dispatch::{Dispatch, Projection, Then, arg, grid, input, threads};
@@ -33,8 +31,7 @@ const PILOT_DEPTHS: [u32; 3] = [1, 0, 2];
 const SAMPLE_GAMES: usize = 4096;
 const BATCH_GAMES: usize = 64;
 const BATCH_ROOTS: usize = 8192;
-// Score peaks re-read every middle Q and K, about 3% of a pass on the card:
-// log them on every eighth attempt only.
+// Middle attention keeps score peaks on every eighth attempt only.
 const PEAK_ATTEMPTS: u32 = 8;
 
 // One slot per real target. Each slot owns 64 mover-frame rows, in play order
@@ -923,51 +920,6 @@ fn target_logits(targets: &[u32], logits: &[f32], out: &mut [f32], bad: &mut [u3
     rows::report(failed, bad, UNITS);
 }
 
-// The largest |Q·K|/8 before displacement and map bias, from the same BF16
-// panels and products as attn_square. A cube walks the boards of one head
-// as attn_square does and writes its peak and failure count.
-#[cube(launch, no_contraction)]
-fn score_peaks(q: &[u16], k: &[u16], peaks: &mut [f32], bad: &mut [u32], #[comptime] width: usize) {
-    let heads = width / CHANNELS;
-    let head = CUBE_POS % heads;
-    let stripes = CUBE_COUNT / heads;
-    let boards = q.len() / (KEYS * width);
-    let mut stage = Shared::<[u16]>::new_aligned_slice(2 * PADDED, 16usize);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
-    let mut top = 0.0f32;
-    let mut failures = 0u32;
-    let mut board = CUBE_POS / heads;
-    while board < boards {
-        let first = board * KEYS * width + head * CHANNELS;
-        fill(q, first, width, &mut stage[0..PADDED]);
-        fill(k, first, width, &mut stage[PADDED..2 * PADDED]);
-        landed.commit_copy_async();
-        landed.arrive_and_wait();
-        let mut a = Array::<f32>::new(32usize);
-        tile(
-            &stage[0..PADDED],
-            &stage[PADDED..2 * PADDED],
-            &mut a,
-            false,
-            false,
-        );
-        #[unroll]
-        for i in 0..32usize {
-            let score = a[i] / 8.0;
-            failures += select(invalid(score), 1u32, 0u32);
-            top = top.max(score.abs());
-        }
-        // Every plane has read Q and K before the next board lands.
-        sync_cube();
-        board += stripes;
-    }
-    let (top, total) = share(top, failures, UNITS);
-    if UNIT_POS == 0 {
-        peaks[CUBE_POS] = top;
-        bad[CUBE_POS] = total;
-    }
-}
-
 // Pre-clip norms of the tied middle and of all other groups from the FP32
 // group partials, each summed in logical order as norm_total sums them all.
 // The middle is the 2K blocks of eight groups before the last `stages`
@@ -1054,14 +1006,12 @@ impl Dispatch {
         self.first_root = 0;
         for batch in passes {
             let n = u32::try_from(batch.targets.len()).expect("a pass fits in u32");
-            let saved = self.forward(model, batch, depth)?;
-            if sampled {
-                for pair in saved.visits.iter().flat_map(|v| &v.pairs) {
-                    for board in [&pair.route, &pair.use_block] {
-                        peaks.push(self.score_peaks(&board.read.q, &board.read.k)?);
-                    }
-                }
+            self.peaks = sampled.then_some(Vec::new());
+            let saved = self.forward(model, batch, depth);
+            if let Some(found) = self.peaks.take() {
+                peaks.extend(found);
             }
+            let saved = saved?;
             scores.push(self.target_logits(&saved.logits, &saved.targets)?);
             losses.push(self.loss(&saved.logits, &saved.targets)?);
             let slab = self.zeros(padded)?;
@@ -1114,26 +1064,6 @@ impl Dispatch {
         let gradient = Gradient { values, total };
         let losses = results[..count].to_vec();
         return Ok(Some((gradient, mean, norm, losses, diagnostics)));
-    }
-
-    // One peak per cube, as score_peaks walks the boards.
-    fn score_peaks(&mut self, q: &TensorHandle, k: &TensorHandle) -> io::Result<TensorHandle> {
-        let n = q.shape()[0];
-        let (width, ..) = self.size.shape();
-        let (_, cubes) = squares(n / KEYS.strict_mul(width), width);
-        let peaks = self.empty::<f32>(cubes)?;
-        let bad = self.bad(cubes)?;
-        score_peaks::launch(
-            &self.client,
-            grid(cubes)?,
-            CubeDim::new_1d(threads(UNITS)),
-            input::<u16>(q, n)?,
-            input::<u16>(k, n)?,
-            arg(&peaks),
-            arg(&bad),
-            width,
-        );
-        return Ok(peaks);
     }
 
     fn target_logits(
@@ -1405,23 +1335,6 @@ mod tests {
             define_kernel(&kernel).unwrap(),
             &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
         );
-        for size in [Size::Pilot, Size::Xl] {
-            let (settings, device, target) = setup(threads(UNITS));
-            let kernel = score_peaks::ScorePeaks::new(
-                settings,
-                device,
-                target,
-                BUFFER,
-                BUFFER,
-                BUFFER,
-                BUFFER,
-                size.shape().0,
-            );
-            compile(
-                define_kernel(&kernel).unwrap(),
-                &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
-            );
-        }
 
         use BufferIOAttr::Dead;
         for (visits, fourth, third) in [
