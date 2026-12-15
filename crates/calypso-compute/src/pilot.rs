@@ -37,7 +37,9 @@ const BATCH_ROOTS: usize = 8192;
 const PEAK_ATTEMPTS: u32 = 8;
 
 // One slot per real target. Each slot owns 64 mover-frame rows, in play order
-// within its game. Only the loss reads targets.
+// within its game. Only the loss reads targets. A batch for the current
+// board's scores keeps every slot's history but only the last root's rows
+// and target: the history read alone joins boards (forward).
 struct Batch {
     games: usize,
     features: Vec<f32>,

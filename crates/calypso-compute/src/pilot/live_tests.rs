@@ -3,7 +3,7 @@ use crate::test_support;
 use cubecl::future::block_on;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-fn check(run: impl Fn(&mut Dispatch) + std::panic::UnwindSafe) {
+pub(super) fn check(run: impl Fn(&mut Dispatch) + std::panic::UnwindSafe) {
     test_support::on_cuda(move |client| {
         let result = catch_unwind(AssertUnwindSafe(|| {
             for size in [Size::Xl, Size::Pilot] {

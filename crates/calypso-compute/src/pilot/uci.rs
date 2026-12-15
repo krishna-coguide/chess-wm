@@ -150,8 +150,10 @@ impl Dispatch {
         return Ok(sums);
     }
 
-    // The unchanged training forward at the given depth over the whole game.
-    // Read and check only the current board's raw scores.
+    // The training forward at the given depth over the whole game's history
+    // and the current board only: a root's scores read other roots only
+    // through the history, so they match the forward over every board. Read
+    // and check the current board's raw scores.
     fn read_scores(
         &mut self,
         model: &Model<Projection>,
@@ -159,11 +161,14 @@ impl Dispatch {
         depth: usize,
     ) -> io::Result<Vec<f32>> {
         let roots = record.decisions.len();
-        let batch = pack(vec![record], roots)?.ok_or(ErrorKind::InvalidInput)?;
+        let mut batch = pack(vec![record], roots)?.ok_or(ErrorKind::InvalidInput)?;
+        let earlier = roots.strict_sub(1);
+        let width = batch.features.len() / roots;
+        batch.features.drain(..earlier.strict_mul(width));
+        batch.absolute.drain(..earlier.strict_mul(KEYS));
+        batch.targets.drain(..earlier);
         let Forward { logits, .. } = self.forward(model, batch, depth)?;
-        let start = roots.strict_sub(1).strict_mul(MOVE_COUNT);
-        let last = self.view::<f32>(&logits, start, MOVE_COUNT)?;
-        let scores = self.read_phase(&[last])?.ok_or(ErrorKind::InvalidData)?;
+        let scores = self.read_phase(&[logits])?.ok_or(ErrorKind::InvalidData)?;
         return Ok(scores);
     }
 }
@@ -256,6 +261,124 @@ pub fn read_legal(
         mass / n,
         f64::from(top) / n
     ));
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use cubecl::MemoryScope;
+    use std::fmt::Write;
+    use std::time::SystemTime;
+
+    // Captures, castling and underpromotions, then 302 plies without check,
+    // capture or automatic draw: knight tours with one pawn pair, so no
+    // position occurs five times and 150 plies never pass without a pawn move.
+    fn games() -> [String; 3] {
+        let mut long = String::from("f2f3 d7d5 g2g4 e7e5");
+        let white = "b1a3 a3c4 c4e3 e3g2 g2f4 f4d3 d3f2 f2e4 e4c3 c3b1";
+        let black = "b8a6 a6c5 c5d7 d7b8";
+        let mut pairs = white.split(' ').cycle().zip(black.split(' ').cycle());
+        for tour in [" h2h3 h7h6", ""] {
+            for (w, b) in pairs.by_ref().take(74) {
+                write!(long, " {w} {b}").unwrap();
+            }
+            long.push_str(tour);
+        }
+        return [
+            String::from("e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5c6 d7c6 e1g1 f7f6"),
+            String::from("a2a4 h7h5 a4a5 h5h4 a5a6 h4h3 a6b7 h3g2 b7a8n g2h1n"),
+            long,
+        ];
+    }
+
+    // The current board's raw scores from the training forward over every
+    // board of the game.
+    fn read_every(
+        d: &mut Dispatch,
+        model: &Model<Projection>,
+        record: Record,
+        depth: usize,
+    ) -> Vec<f32> {
+        let roots = record.decisions.len();
+        let batch = pack(vec![record], roots).unwrap().unwrap();
+        let Forward { logits, .. } = d.forward(model, batch, depth).unwrap();
+        let start = roots.strict_sub(1).strict_mul(MOVE_COUNT);
+        let last = d.view::<f32>(&logits, start, MOVE_COUNT).unwrap();
+        return d.read_phase(&[last]).unwrap().unwrap();
+    }
+
+    // One path's scores after `moves`, its wall time to the checked read, the
+    // bytes in use before it (the model) and the pool's reserved bytes after
+    // it: after a cleanup, the call's high-water mark.
+    fn timed(
+        d: &mut Dispatch,
+        model: &Model<Projection>,
+        moves: &[&str],
+        depth: usize,
+        every: bool,
+    ) -> (Vec<f32>, f64, u64, u64) {
+        d.client.memory_cleanup().unwrap();
+        let usage = |d: &Dispatch| d.client.memory_report(MemoryScope::CurrentStream).usage();
+        let base = usage(d).in_use_bytes;
+        let start = SystemTime::now();
+        let (_, record) = replay(moves).unwrap();
+        let scores = if every {
+            read_every(d, model, record, depth)
+        } else {
+            d.read_scores(model, record, depth).unwrap()
+        };
+        let end = SystemTime::now().duration_since(start).unwrap();
+        let ms = 1000.0 * end.as_secs_f64();
+        return (scores, ms, base, usage(d).reserved_bytes);
+    }
+
+    // Both paths give the same bits after every prefix of the short games
+    // and after 150 and 302 plies of the long one, at one and four visits.
+    // Long calls run once to compile before the timed call.
+    #[test]
+    #[ignore = "requires an SM120 GPU"]
+    fn scores() {
+        super::super::live_tests::check(|d| {
+            if d.size == Size::Pilot {
+                return;
+            }
+            let layout = layout(d.size);
+            let offsets = d.upload(layout.offsets.clone()).unwrap();
+            let master = d.read_initial(&layout, &offsets, SEED).unwrap();
+            let model = d.read_model(&layout, &master).unwrap();
+            drop((master, offsets));
+            d.read_totals().unwrap();
+            for depth in [1, d.size.shape().4] {
+                for line in games() {
+                    let moves = line.split(' ').collect::<Vec<_>>();
+                    let long = moves.len() > 20;
+                    let ends = if long {
+                        vec![150, moves.len()]
+                    } else {
+                        (0..=moves.len()).collect()
+                    };
+                    for end in ends {
+                        let [current, every] = [false, true].map(|every| {
+                            if long {
+                                timed(d, &model, &moves[..end], depth, every);
+                            }
+                            timed(d, &model, &moves[..end], depth, every)
+                        });
+                        assert_eq!(current.0.len(), MOVE_COUNT);
+                        for (i, (a, b)) in (0..).zip(current.0.iter().zip(&every.0)) {
+                            assert_eq!(a.to_bits(), b.to_bits(), "{depth} {end} {i}");
+                        }
+                        if long {
+                            println!(
+                                "XL uci plies={end} visits={depth} in_use={} current_ms={:.1} current_reserved={} every_ms={:.1} every_reserved={}",
+                                current.2, current.1, current.3, every.1, every.3
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]
