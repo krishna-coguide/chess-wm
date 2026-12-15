@@ -897,7 +897,7 @@ struct Gradient {
 // log-sum-exp of the move scores.
 struct Diagnostics {
     middle: f32,
-    rest: f32,
+    rest: [f32; 3],
     peaks: Vec<f32>,
     log_z: f64,
 }
@@ -920,20 +920,24 @@ fn target_logits(targets: &[u32], logits: &[f32], out: &mut [f32], bad: &mut [u3
     rows::report(failed, bad, UNITS);
 }
 
-// Pre-clip norms of the tied middle and of all other groups from the FP32
-// group partials, each summed in logical order as norm_total sums them all.
-// The middle is the 2K blocks of eight groups before the last `stages`
-// finish blocks (model.rs::groups).
-fn split_norm(partials: &[f32], size: Size) -> (f32, f32) {
+// Pre-clip norms from the FP32 group partials, each summed in logical order
+// as norm_total sums them all: the tied middle, then the rest split into the
+// input side (globals, spatial, time, prepare), the finish blocks, and the
+// readout (final gain and policy, globals 11 and 12). The middle is the 2K
+// blocks of eight groups before the last `stages` finish blocks
+// (model.rs::groups).
+fn split_norm(partials: &[f32], size: Size) -> (f32, [f32; 3]) {
     let (_, _, stages, pairs, _) = size.shape();
     let end = partials.len().strict_sub(stages.strict_mul(8));
     let start = end.strict_sub(pairs.strict_mul(16));
     let middle = partials[start..end].iter().sum::<f32>();
-    let rest = partials[..start]
+    let input = partials[..11]
         .iter()
-        .chain(&partials[end..])
+        .chain(&partials[13..start])
         .sum::<f32>();
-    return (middle.sqrt(), rest.sqrt());
+    let finish = partials[end..].iter().sum::<f32>();
+    let readout = partials[11..13].iter().sum::<f32>();
+    return (middle.sqrt(), [input, finish, readout].map(f32::sqrt));
 }
 
 struct Training {
@@ -1383,9 +1387,10 @@ mod tests {
     fn splits_gradient_norm() {
         // Group i holds i. The tied middle is groups 37..53 of Pilot's 61 and
         // 53..117 of XL's 141; every partial sum is an exact FP32 integer.
+        // The rest splits into input, finish and readout (11 + 12).
         for (size, middle, rest) in [
-            (Size::Pilot, 712.0f32, 1118.0f32),
-            (Size::Xl, 5408.0, 4462.0),
+            (Size::Pilot, 712.0f32, [643.0f32, 452.0, 23.0]),
+            (Size::Xl, 5408.0, [1355.0, 3084.0, 23.0]),
         ] {
             let groups = layout(size).offsets.len() / 2;
             let partials = (0..groups)
@@ -1393,8 +1398,8 @@ mod tests {
                 .collect::<Vec<_>>();
             let (a, b) = split_norm(&partials, size);
             assert_eq!(
-                [a, b].map(f32::to_bits),
-                [middle.sqrt(), rest.sqrt()].map(f32::to_bits),
+                (a.to_bits(), b.map(f32::to_bits)),
+                (middle.sqrt().to_bits(), rest.map(|x| x.sqrt().to_bits())),
                 "{groups}"
             );
         }
