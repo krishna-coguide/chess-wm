@@ -1,4 +1,4 @@
-use super::model::{Size, layout};
+use super::model::{RECALL, Size, layout};
 use super::{BATCH_GAMES, SAMPLE_GAMES, SEED, drawable};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
@@ -66,8 +66,8 @@ pub(super) fn write_values(output: &mut impl Write, values: &[f32]) -> io::Resul
         .try_for_each(|x| output.write_all(&x.to_le_bytes()));
 }
 
-pub(super) fn read_payload(input: &mut impl BufRead, size: Size) -> io::Result<Vec<f32>> {
-    let values = (0..values(size))
+pub(super) fn read_payload(input: &mut impl BufRead, n: usize) -> io::Result<Vec<f32>> {
+    let values = (0..n)
         .map(|_| {
             let mut word = [0; 4];
             input.read_exact(&mut word)?;
@@ -89,7 +89,7 @@ pub(crate) fn read_checkpoint(input: &mut impl BufRead) -> io::Result<Checkpoint
     if version != VERSION || seed != SEED {
         return Err(ErrorKind::InvalidData.into());
     }
-    let values = read_payload(input, Size::Pilot)?;
+    let values = read_payload(input, values(Size::Pilot))?;
     let saved = Checkpoint {
         pass,
         step,
@@ -108,11 +108,68 @@ pub(crate) fn write_save(saved: &Checkpoint) -> io::Result<()> {
     return output.get_ref().sync_all();
 }
 
-fn xl_size() -> u32 {
-    return u32::try_from(layout(Size::Xl).values).expect("XL length fits");
+const XL_VERSION: u32 = 5;
+
+// The recall gain and visit vectors: their physical start and total length.
+fn recall() -> io::Result<(usize, usize)> {
+    let model = layout(Size::Xl);
+    let (groups, _) = model.offsets.as_chunks::<2>();
+    let [.., [start, gain], [_, visits]] = groups else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    let size = |x: u32| usize::try_from(x).expect("model offsets fit in usize");
+    return Ok((size(*start), size(*gain).strict_add(size(*visits))));
 }
 
-// Version 4: XL header with the depth weights, the pool weights, one cursor
+// Weights of an XL state; versions before 5 lack the recall groups.
+fn xl_size(version: u32) -> io::Result<u32> {
+    let mut n = layout(Size::Xl).values;
+    if version < XL_VERSION {
+        n = n.strict_sub(recall()?.1);
+    }
+    return Ok(u32::try_from(n).expect("XL length fits"));
+}
+
+// Version 5 stores the recall gain and visit vectors in each of the three
+// slabs right before the displacement table that ends it (model.rs::layout).
+// Older states get them at their start values with zero moments, so their
+// forward is unchanged bit for bit.
+fn upgrade(old: &[f32]) -> io::Result<Vec<f32>> {
+    let model = layout(Size::Xl);
+    let (start, added) = recall()?;
+    let table = model.values.strict_sub(start).strict_sub(added);
+    let n = model.values.strict_sub(added);
+    let (d, ..) = Size::Xl.shape();
+    let mut values = Vec::new();
+    values.try_reserve(old.len().strict_add(added.strict_mul(3)))?;
+    let mut at = 0usize;
+    for (len, [gain, vector]) in [
+        (n, RECALL),
+        (n, [0.0; 2]),
+        (n.strict_sub(model.adam), [0.0; 2]),
+    ] {
+        let end = at.strict_add(len);
+        let split = end.strict_sub(table);
+        values.extend(&old[at..split]);
+        values.extend(vec![gain; d]);
+        values.extend(vec![vector; added.strict_sub(d)]);
+        values.extend(&old[split..end]);
+        at = end;
+    }
+    return Ok(values);
+}
+
+// The three FP32 slabs of an XL state after a header of `version`.
+pub(super) fn read_slabs(input: &mut impl BufRead, version: u32) -> io::Result<Vec<f32>> {
+    if version == XL_VERSION {
+        return read_payload(input, values(Size::Xl));
+    }
+    let old = values(Size::Xl).strict_sub(recall()?.1.strict_mul(3));
+    return upgrade(&read_payload(input, old)?);
+}
+
+// Version 5, as 4 with XL's recall groups (upgrade). Version 4: XL header
+// with the depth weights, the pool weights, one cursor
 // per started pool and the exact list prefix, then the same three FP32
 // slabs as Pilot. Versions 2 and 3 have one cursor and no pool weights;
 // version 2 has no depth weights and loads as its fixed mix, one visit on
@@ -151,9 +208,17 @@ impl Progress {
         depths: &[u32],
     ) -> io::Result<()> {
         let k = u32::try_from(depths.len()).expect("depth count fits in u32");
-        for x in [4, xl_size(), SEED, roots, moves, step, k]
-            .iter()
-            .chain(depths)
+        for x in [
+            XL_VERSION,
+            xl_size(XL_VERSION)?,
+            SEED,
+            roots,
+            moves,
+            step,
+            k,
+        ]
+        .iter()
+        .chain(depths)
         {
             out.write_all(&x.to_le_bytes())?;
         }
@@ -182,19 +247,19 @@ impl Progress {
     }
 }
 
-// Returns the pass and update limits, the optimizer step, the multiplier
-// and the depth weights. Every count and the list length are bounded
-// before allocation.
+// Returns the version, the pass and update limits, the optimizer step, the
+// multiplier and the depth weights. Every count and the list length are
+// bounded before allocation.
 pub(super) fn read_header(
     input: &mut impl BufRead,
     room: usize,
-) -> io::Result<(Progress, [u32; 3], f64, Vec<u32>)> {
+) -> io::Result<(Progress, [u32; 4], f64, Vec<u32>)> {
     let mut header = [[0; 4]; 6];
     for word in &mut header {
         input.read_exact(word)?;
     }
     let [version, size, seed, roots, limit, step] = header.map(u32::from_le_bytes);
-    if !(2..=4).contains(&version) || [size, seed] != [xl_size(), SEED] {
+    if !(2..=XL_VERSION).contains(&version) || [size, seed] != [xl_size(version)?, SEED] {
         return Err(ErrorKind::InvalidData.into());
     }
     let mut read = || -> io::Result<u32> {
@@ -224,7 +289,7 @@ pub(super) fn read_header(
             .ok_or(ErrorKind::InvalidData)
     };
     let (mut pools, mut cursors) = (Vec::new(), 1);
-    if version == 4 {
+    if version >= 4 {
         for _ in 0..bounded(word()?)? {
             let (stage, weight) = (word()?, word()?);
             pools.push((stage, u32::try_from(weight).map_err(io::Error::other)?));
@@ -260,20 +325,21 @@ pub(super) fn read_header(
     let mut list = vec![0; len];
     input.read_exact(&mut list)?;
     progress.list = String::from_utf8(list).map_err(|_| ErrorKind::InvalidData)?;
-    return Ok((progress, [roots, limit, step], rate, depths));
+    return Ok((progress, [version, roots, limit, step], rate, depths));
 }
 
 /// FP32 masters, deepest weighted depth, pass roots, optimizer step and
-/// rate multiplier of a version 2 to 4 XL state, after checking its header
+/// rate multiplier of a version 2 to 5 XL state, after checking its header
 /// and the whole finite payload through EOF. The counts and list can't
-/// exceed what the payload leaves of the file.
+/// exceed what the smaller, pre-version 5 payload leaves of the file.
 pub(super) fn read_masters(path: &Path) -> io::Result<(Vec<f32>, usize, usize, u32, f64)> {
     let file = File::open(path)?;
     let bytes = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-    let room = bytes.saturating_sub(values(Size::Xl).strict_mul(size_of::<f32>()));
+    let old = values(Size::Xl).strict_sub(recall()?.1.strict_mul(3));
+    let room = bytes.saturating_sub(old.strict_mul(size_of::<f32>()));
     let mut input = BufReader::new(file);
-    let (_, [roots, _, step], multiplier, depths) = read_header(&mut input, room)?;
-    let values = read_payload(&mut input, Size::Xl)?;
+    let (_, [version, roots, _, step], multiplier, depths) = read_header(&mut input, room)?;
+    let values = read_slabs(&mut input, version)?;
     let roots = usize::try_from(roots).expect("u32 fits");
     return Ok((
         values[..layout(Size::Xl).values].to_vec(),
@@ -307,13 +373,14 @@ mod tests {
         let one = [cursor(1, 2, 5)];
         let two = [cursor(1, 2, 5), cursor(0, 7, 9)];
         let room = saved(&[], &[]).list.len();
+        // Version 4 is version 5 without the recall groups in its size word.
         // Version 3 is version 4 with no pools and one cursor, without the
         // pool and cursor counts after the multiplier. Version 2 also lacks
         // the depth weights (from byte 24) and loads as one visit on a third
         // of updates, else four.
         for (version, depths, pools, cursors, cut, less, ok) in [
             (
-                4,
+                5,
                 &[50, 20, 15, 15][..],
                 &[(1, 9), (2, 1)][..],
                 &two[..],
@@ -346,11 +413,13 @@ mod tests {
                 bytes.drain(24..end);
             }
             bytes[0] = version;
+            bytes[4..8].copy_from_slice(&xl_size(u32::from(version)).unwrap().to_le_bytes());
             bytes.truncate(bytes.len().strict_sub(cut));
             let loaded = read_header(&mut bytes.as_slice(), room.strict_sub(less));
             let row = format!("{version} {depths:?} {pools:?} {cut} {less}");
             assert_eq!(loaded.is_ok(), ok, "{row}");
-            if let Ok((p, [roots, moves, step], multiplier, weights)) = loaded {
+            if let Ok((p, [read, roots, moves, step], multiplier, weights)) = loaded {
+                assert_eq!(read, u32::from(version), "{row}");
                 let expected = if version == 2 {
                     &[1, 0, 0, 2][..]
                 } else {
@@ -379,12 +448,77 @@ mod tests {
             .unwrap();
         bytes[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(read_header(&mut bytes.as_slice(), room).is_err());
+        // Each version names its own size.
+        for (version, size) in [(5, xl_size(4).unwrap()), (4, xl_size(5).unwrap())] {
+            let mut bytes = Vec::new();
+            saved(&[], &one)
+                .write_header(&mut bytes, 1024, 8192, 0.5, 2, &[1])
+                .unwrap();
+            bytes[0] = version;
+            bytes[4..8].copy_from_slice(&size.to_le_bytes());
+            assert!(
+                read_header(&mut bytes.as_slice(), room).is_err(),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn upgrades_xl_states() {
+        // Tag the first and last value of every older group in each slab; the
+        // recall groups (last two) take their start values and zero moments.
+        let model = layout(Size::Xl);
+        let (start, added) = recall().unwrap();
+        let n = model.values.strict_sub(added);
+        let mut old = vec![0.0f32; n.strict_mul(3).strict_sub(model.adam)];
+        let (groups, _) = model.offsets.as_chunks::<2>();
+        let (kept, _) = groups.split_at(groups.len().strict_sub(2));
+        let place = |at: usize| if at < start { at } else { at.strict_sub(added) };
+        let mut tags = Vec::new();
+        for (slab, (from, base)) in [(0, 0), (0, n), (model.adam, n.strict_mul(2))]
+            .into_iter()
+            .enumerate()
+        {
+            for [at, len] in kept.iter().map(|g| g.map(|x| usize::try_from(x).unwrap())) {
+                if at < from {
+                    continue;
+                }
+                for i in [at, at.strict_add(len).strict_sub(1)] {
+                    let tag = f32::from(u16::try_from(tags.len()).unwrap()) + 1.0;
+                    old[base.strict_add(place(i)).strict_sub(from)] = tag;
+                    tags.push((slab, i, tag));
+                }
+            }
+        }
+        let new = upgrade(&old).unwrap();
+        assert_eq!(new.len(), values(Size::Xl));
+        let offset = [
+            0,
+            model.values,
+            model.values.strict_mul(2).strict_sub(model.adam),
+        ];
+        for (slab, i, tag) in tags {
+            let at = offset[slab].strict_add(i);
+            assert_eq!(new[at].to_bits(), tag.to_bits(), "{slab} {i}");
+        }
+        let (d, ..) = Size::Xl.shape();
+        for (slab, [gain, vector]) in [(0, RECALL), (1, [0.0; 2]), (2, [0.0; 2])] {
+            let at = offset[slab].strict_add(start);
+            let (head, rest) = new[at..at.strict_add(added)].split_at(d);
+            assert!(head.iter().all(|x| x.to_bits() == gain.to_bits()), "{slab}");
+            assert!(
+                rest.iter().all(|x| x.to_bits() == vector.to_bits()),
+                "{slab}"
+            );
+        }
+        let sum = |values: &[f32]| values.iter().map(|&x| f64::from(x)).sum::<f64>();
+        assert_eq!(sum(&new), sum(&old) + 1024.0 * 0.25);
     }
 
     #[test]
     fn saved_update() {
         // Distinct finite bit patterns expose any reordering or loss of precision.
-        for (size, bytes) in [(Size::Pilot, 24_711_216), (Size::Xl, 1_023_311_040)] {
+        for (size, bytes) in [(Size::Pilot, 24_711_216), (Size::Xl, 1_023_372_480)] {
             assert_eq!(values(size).strict_mul(size_of::<f32>()), bytes, "{bytes}");
         }
         let n = values(Size::Pilot);

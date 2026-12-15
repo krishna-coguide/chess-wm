@@ -122,6 +122,85 @@ fn forward() {
     });
 }
 
+// The recall forward (below) and reverse on exact dyadic values. Reverse: visits 1 and `main` over 128
+// rows, root 2 or 1/2 by channel parity, gain 1/4, dX 1 at visit 1 and the
+// row mod 4 at `main`. Every sum is exact in FP32 in any order, so the root,
+// gain and visit-vector gradients must equal the derivative of
+// x + gain * root + v_k bit for bit; a NaN dX must fail the status read.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn recall() {
+    check(|d| {
+        let (width, .., main) = d.size.shape();
+        let rows = 128usize;
+        let n = rows.strict_mul(width);
+        let root = (0..n).map(|i| if i % 2 == 0 { 0x4000u16 } else { 0x3f00 });
+        let recalled = d.upload(root.collect()).unwrap();
+        let gain = d.upload(vec![0.25f32; width]).unwrap();
+        let first = d.upload(vec![1.0f32; n]).unwrap();
+        let row = |i: usize| f32::from(u8::try_from(i / width % 4).unwrap());
+        let last = d.upload((0..n).map(row).collect()).unwrap();
+        // Forward: x in {0, 1, 2}, gain 1/4 on even and 1/2 on odd channels,
+        // row k of the visit vectors k. Every sum is exact in BF16; past
+        // `main` visits read the last row.
+        let x = (0..n).map(|i| [0u16, 0x3f80, 0x4000][i % 3]);
+        let x = d.upload(x.collect()).unwrap();
+        let halves = (0..width).map(|c| if c % 2 == 0 { 0.25f32 } else { 0.5 });
+        let halves = d.upload(halves.collect()).unwrap();
+        let k = |i: usize| f32::from(u8::try_from(i / width).unwrap());
+        let rows_k = (0..main.strict_mul(width)).map(k);
+        let visits = d.upload(rows_k.collect()).unwrap();
+        for visit in [1, main, main.strict_add(1)] {
+            let sum = d.recall(&x, &recalled, &halves, &visits, visit).unwrap();
+            d.read_totals().unwrap();
+            let bits = u16::from_bytes(&d.client.read_one(sum.handle).unwrap()).to_vec();
+            let row = f32::from(u8::try_from(visit.min(main).strict_sub(1)).unwrap());
+            for (i, &b) in bits.iter().enumerate() {
+                let (gain, root) = if i % 2 == 0 { (0.25, 2.0) } else { (0.5, 0.5) };
+                let x = [0.0f32, 1.0, 2.0][i % 3];
+                let expected = (x + gain * root + row).to_bits() >> 16;
+                assert_eq!(u32::from(b), expected, "visit {visit} {i}");
+            }
+        }
+        let droot = d.zeros(n).unwrap();
+        let gains = d.zeros(GAIN_LANES.strict_mul(width)).unwrap();
+        let vectors = d
+            .zeros(GAIN_LANES.strict_mul(main).strict_mul(width))
+            .unwrap();
+        for (dx, visit) in [(&last, main), (&first, 1)] {
+            let partials = [&droot, &gains, &vectors];
+            d.recall_backward(dx, &recalled, &gain, partials, visit)
+                .unwrap();
+        }
+        let dgain = d.zeros(width).unwrap();
+        let dvisits = d.zeros(main.strict_mul(width)).unwrap();
+        d.recall_totals(&gains, &vectors, &dgain, &dvisits).unwrap();
+        d.read_totals().unwrap();
+        let droot = d.read_values(&droot).unwrap();
+        for (i, x) in droot.into_iter().enumerate() {
+            let expected = 0.25 * row(i) + 0.25;
+            assert_eq!(x.to_bits(), expected.to_bits(), "{i}");
+        }
+        // Sum of dX over rows: 128 at visit 1, 32 x (0 + 1 + 2 + 3) at `main`.
+        for (c, x) in d.read_values(&dgain).unwrap().into_iter().enumerate() {
+            let expected = if c % 2 == 0 { 640.0f32 } else { 160.0 };
+            assert_eq!(x.to_bits(), expected.to_bits(), "{c}");
+        }
+        for (i, x) in d.read_values(&dvisits).unwrap().into_iter().enumerate() {
+            let expected = match i / width {
+                0 => 128.0f32,
+                k if k == main.strict_sub(1) => 192.0,
+                _ => 0.0,
+            };
+            assert_eq!(x.to_bits(), expected.to_bits(), "{i}");
+        }
+        let poison = d.upload(vec![f32::NAN; n]).unwrap();
+        d.recall_backward(&poison, &recalled, &gain, [&first, &gains, &vectors], 1)
+            .unwrap();
+        assert_eq!(d.read_totals().unwrap_err().kind(), ErrorKind::InvalidData);
+    });
+}
+
 fn check_bank(d: &mut Dispatch) {
     // Head 8 has a nonzero map, but partner 9 has uniform attention.
     // M and fresh S vanish, so that map halves exactly. The same impulses
@@ -635,7 +714,7 @@ fn qk_clip() {
         let before = d.read_values(&state.master).unwrap();
         let old = peaks(d);
         let top = old.iter().copied().fold(0.0f32, f32::max);
-        d.scale_groups(&state, &qk_clips(&old, &state.layout, d.size, top))
+        d.scale_groups(&state, &qk_clips(&old, d.size, top))
             .unwrap();
         let same = d.read_values(&state.master).unwrap();
         assert!(
@@ -649,7 +728,7 @@ fn qk_clip() {
         let tau = old[last] / 4.0;
         let mut only = vec![0.0f32; last];
         only.push(old[last]);
-        let clips = qk_clips(&only, &state.layout, d.size, tau);
+        let clips = qk_clips(&only, d.size, tau);
         assert_eq!(clips.len(), 2);
         d.scale_groups(&state, &clips).unwrap();
         d.sync_writes().unwrap();

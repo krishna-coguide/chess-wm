@@ -672,7 +672,12 @@ beat one on held-out loss. This follows recurrent networks trained at random dep
 their input, which then improve with more iterations at test time
 ([Schwarzschild et al. 2021](https://arxiv.org/abs/2106.04537),
 [Bansal et al. 2022](https://arxiv.org/abs/2202.05826)). Four is the
-limit: gradient draws encode four visits.
+limit: gradient draws encode four visits. Visit k starts from
+`RMS(x + g ⊙ r + v_k)`: XL learns the per-channel recall gain g (from
+Pilot's fixed 0.25) and one vector v_k per visit (from zero, as the
+[Universal Transformer](https://arxiv.org/abs/1807.03819) marks its steps)
+with AdamW at the rate of the other gains and no decay. Scoring past four
+visits reuses v_4.
 `alldepths=W1,...,WK` (same rules, not saved) instead trains every visit
 in every update, as in [Ouro](https://arxiv.org/abs/2510.25741): the tied
 middle runs K visits once, after each visit k with Wk positive the finish
@@ -747,8 +752,10 @@ four visits and at one. The save log line repeats them.
 
 Save after an hour at an update boundary, before waiting and on a
 requested stop or completion, only after progress. Each save holds
-`state` (version 4 with the depth and pool weights and one cursor per
-started pool, including the list and optimizer; version 3 and 2 saves
+`state` (version 5 with the depth and pool weights and one cursor per
+started pool, including the list and optimizer; a version 4 save loads
+with the learned recall at its start, gain 0.25 and visit vectors -0.0, with
+zero moments, so its first forward is the old one bit for bit; version 3 and 2 saves
 load their one cursor as one pool and every other stage's files before it
 as read, and version 2 resumes as
 `depths=1,0,0,2`), `cursor` (one line per started pool: stage, basename,
@@ -774,7 +781,7 @@ The five columns after it are stability logs; training is the same without
 them. `norm_middle` and `norm_rest` split the pre-clip `norm` into the
 tied middle blocks and all other weights, from the same group sums;
 `norm_rest` gives the input side (embeddings, history, spatial, time and
-prepare blocks), the finish blocks and the readout (final gain and
+prepare blocks, recall gain and visit vectors), the finish blocks and the readout (final gain and
 policy) as `in:x fin:y out:z`. Rows before the split hold one number.
 `qk_max` lists the largest |Q·K|/8 of each middle block over the update's
 boards, before displacement and map bias, visit by visit (eight per visit).
@@ -792,7 +799,8 @@ losses, gradient norm and these columns empty; a `SKIPNORM` skip leaves
 only `gain_rms` empty. Time feed, passes and
 optimizer separately; the last update row's `save_ms` covers scoring
 through state sync. Each save logs mean milliseconds per attempt for that
-segment, from game feed through the checked update. Use wall time for
+segment, from game feed through the checked update, then `recall=` the
+mean/min/max of the recall gain and `visit_rms=` each visit vector's RMS. Use wall time for
 end-to-end rates. Each update row not sealed in a save at once is also
 appended to `run/loss.live`, which holds only the header after each save
 and at start; the trainer never reads it.

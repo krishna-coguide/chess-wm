@@ -78,7 +78,7 @@ fn read_legal_game(input: &mut impl BufRead) -> io::Result<Option<(Record, Vec<V
     return Ok(Some((record, legal)));
 }
 
-// XL with the masters of a version 2 to 4 state, its deepest weighted
+// XL with the masters of a version 2 to 5 state, its deepest weighted
 // depth and pass roots, else seed-zero weights, depth 1 and ROOTS.
 pub(super) fn read_xl(
     client: &Client,
@@ -234,7 +234,7 @@ pub fn read_write_uci(
     }
 }
 
-/// Illegal-move check of a version 2 to 4 XL state at `depth` visits (1 to
+/// Illegal-move check of a version 2 to 5 XL state at `depth` visits (1 to
 /// 4) over the first `games` games of a UCI game file, as at each held-out
 /// save (docs/calypso/learning.md, Which rook moved?). Returns decisions,
 /// the mean raw softmax probability on illegal moves and the share of

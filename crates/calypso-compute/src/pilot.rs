@@ -10,6 +10,7 @@ mod update;
 use crate::attention::CHANNELS;
 use crate::attention::transport::{attn_transport, attn_transport_backward};
 use crate::expansion::{UNITS, invalid, philox, widen};
+use crate::rows::GAIN_LANES;
 use crate::{KEYS, maps, policy, rows};
 use block::{Board, Feed, History, MapFeedback, SavedRead, Scores};
 use checkpoint::Checkpoint;
@@ -190,15 +191,36 @@ struct Forward {
     prepare: Vec<Board>,
     ones: TensorHandle,
     root: Norm,
+    recalled: TensorHandle,
     visits: Vec<Visit>,
     head: Head,
     targets: TensorHandle,
 }
 
+// Visit k reads its row of the visit vectors; past the last row the last.
+fn visit_row(visit: usize, rows: usize) -> u32 {
+    return u32::try_from(visit.min(rows).strict_sub(1)).expect("visit rows fit in u32");
+}
+
 #[cube(launch, no_contraction)]
-fn recall(x: &[u16], root: &[u16], out: &mut [u16], bad: &mut [u32]) {
+fn recall(
+    x: &[u16],
+    root: &[u16],
+    gain: &[f32],
+    visits: &[f32],
+    out: &mut [u16],
+    bad: &mut [u32],
+    row: u32,
+) {
     let i = ABSOLUTE_POS;
-    rows::store(widen(x[i]) + 0.25 * widen(root[i]), false, out, bad);
+    let c = i % gain.len();
+    let vector = visits[usize::cast_from(row) * gain.len() + c];
+    rows::store(
+        widen(x[i]) + gain[c] * widen(root[i]) + vector,
+        false,
+        out,
+        bad,
+    );
 }
 
 impl Dispatch {
@@ -300,7 +322,6 @@ impl Dispatch {
         let roots = batch.targets.len();
         let rows = roots.strict_mul(KEYS);
         let (width, ..) = self.size.shape();
-        let n = rows.strict_mul(width);
         let events = self.upload(batch.events)?;
         let bounds = self.upload(batch.bounds.clone())?;
         let absolute = self.upload(batch.absolute)?;
@@ -402,17 +423,7 @@ impl Dispatch {
         let (root, root_inv) = self.norm(&prepared, &ones, rows)?;
         let mut x = root.clone();
         for (visit, &weight) in (1..).zip(exits) {
-            let sum = self.empty::<u16>(n)?;
-            let bad = self.bad(n / UNITS)?;
-            recall::launch(
-                &self.client,
-                grid(n / UNITS)?,
-                CubeDim::new_1d(threads(UNITS)),
-                arg(&x),
-                arg(&root),
-                arg(&sum),
-                arg(&bad),
-            );
+            let sum = self.recall(&x, &root, &model.recall, &model.visits, visit)?;
             let (mut used, inv) = self.norm(&sum, &ones, rows)?;
             let mut pairs = Vec::new();
             let (middle, _) = model.middle.as_chunks::<2>();
@@ -459,6 +470,7 @@ impl Dispatch {
                 x: prepared,
                 inv: root_inv,
             },
+            recalled: root,
             visits: saved,
             head,
             targets: self.upload(batch.targets)?,
@@ -497,13 +509,55 @@ impl Dispatch {
     }
 }
 
-// Keep the direct x path in full. Only the fixed root receives a quarter.
+// Keep the direct x path in full; the root gets gain x dX. As in
+// rows.rs::norm_gain, lane l of GAIN_LANES sums rows l, l + GAIN_LANES, ...
+// in order and adds root x dX to its gain partials and dX to its partials of
+// visit row `row`.
 #[cube(launch, no_contraction)]
-fn recall_backward(dx: &[f32], root: &mut [f32], bad: &mut [u32]) {
-    let i = ABSOLUTE_POS;
-    let value = root[i] + dx[i] * 0.25;
-    root[i] = value;
-    rows::report(invalid(value), bad, UNITS);
+fn recall_backward(
+    dx: &[f32],
+    root: &[u16],
+    gain: &[f32],
+    droot: &mut [f32],
+    gains: &mut [f32],
+    vectors: &mut [f32],
+    bad: &mut [u32],
+    row: u32,
+    #[comptime] steps: usize,
+) {
+    let width = gain.len();
+    let rows = dx.len() / width;
+    let unit = ABSOLUTE_POS % UNITS;
+    let mut g = Array::<f32>::new(steps);
+    let mut v = Array::<f32>::new(steps);
+    #[unroll]
+    for step in 0..steps {
+        g[step] = 0.0;
+        v[step] = 0.0;
+    }
+    let mut failed = false;
+    let mut first = CUBE_POS;
+    while first < rows {
+        #[unroll]
+        for step in 0..steps {
+            let c = step * UNITS + unit;
+            let i = first * width + c;
+            let value = droot[i] + dx[i] * gain[c];
+            droot[i] = value;
+            failed = failed || invalid(value);
+            g[step] += widen(root[i]) * dx[i];
+            v[step] += dx[i];
+        }
+        first += CUBE_COUNT;
+    }
+    let slot = CUBE_POS * (vectors.len() / CUBE_COUNT) + usize::cast_from(row) * width;
+    #[unroll]
+    for step in 0..steps {
+        let c = step * UNITS + unit;
+        gains[CUBE_POS * width + c] += g[step];
+        vectors[slot + c] += v[step];
+    }
+    rows::report(failed, bad, UNITS);
 }
 
 // Sums the last visit first: ((fourth + third) + second) + first for four
@@ -675,6 +729,9 @@ impl Dispatch {
         let n = saved.root.x.shape()[0];
         let h = self.zeros(n)?;
         let root = self.zeros(n)?;
+        let width = model.recall.shape()[0];
+        let gains = self.zeros(GAIN_LANES.strict_mul(width))?;
+        let vectors = self.zeros(GAIN_LANES.strict_mul(model.visits.shape()[0]))?;
         let fixed = |d: &mut Self, norm: &Norm, g: &TensorHandle| {
             d.norm_backward(&norm.x, &saved.ones, &norm.inv, g, None)
         };
@@ -783,18 +840,11 @@ impl Dispatch {
                 dx = next;
             }
             dx = fixed(self, &v.entry, &dx)?;
-            self.write(&root);
-            let bad = self.bad(n / UNITS)?;
-            recall_backward::launch(
-                &self.client,
-                grid(n / UNITS)?,
-                CubeDim::new_1d(threads(UNITS)),
-                arg(&dx),
-                arg(&root),
-                arg(&bad),
-            );
+            let partials = [&root, &gains, &vectors];
+            self.recall_backward(&dx, &saved.recalled, &model.recall, partials, visit)?;
             carried = Some(dx);
         }
+        self.recall_totals(&gains, &vectors, &grad.recall, &grad.visits)?;
         let dx = carried.ok_or(ErrorKind::InvalidInput)?;
         let both = self.sum(&dx, &root)?;
         let mut combined = fixed(self, &saved.root, &both)?;
@@ -837,6 +887,91 @@ impl Dispatch {
             &dt,
         )?;
         return Ok(contributions);
+    }
+
+    // Visit `visit`'s input x + gain * root + its row of the visit vectors.
+    fn recall(
+        &mut self,
+        x: &TensorHandle,
+        root: &TensorHandle,
+        gain: &TensorHandle,
+        visits: &TensorHandle,
+        visit: usize,
+    ) -> io::Result<TensorHandle> {
+        let (n, width) = (x.shape()[0], gain.shape()[0]);
+        let sum = self.empty::<u16>(n)?;
+        let bad = self.bad(n / UNITS)?;
+        recall::launch(
+            &self.client,
+            grid(n / UNITS)?,
+            CubeDim::new_1d(threads(UNITS)),
+            arg(x),
+            input::<u16>(root, n)?,
+            arg(gain),
+            arg(visits),
+            arg(&sum),
+            arg(&bad),
+            visit_row(visit, visits.shape()[0] / width),
+        );
+        return Ok(sum);
+    }
+
+    // Visit `visit`'s recall reverse from its input gradient dX: adds
+    // gain x dX to the root gradient and its lane sums to the gain and
+    // visit-vector partials.
+    fn recall_backward(
+        &mut self,
+        dx: &TensorHandle,
+        recalled: &TensorHandle,
+        gain: &TensorHandle,
+        [root, gains, vectors]: [&TensorHandle; 3],
+        visit: usize,
+    ) -> io::Result<()> {
+        let (n, width) = (dx.shape()[0], gain.shape()[0]);
+        let rows = vectors.shape()[0] / GAIN_LANES / width;
+        for tensor in [root, gains, vectors] {
+            self.write(tensor);
+        }
+        let bad = self.bad(GAIN_LANES)?;
+        recall_backward::launch(
+            &self.client,
+            grid(GAIN_LANES)?,
+            CubeDim::new_1d(threads(UNITS)),
+            input::<f32>(dx, n)?,
+            input::<u16>(recalled, n)?,
+            arg(gain),
+            input::<f32>(root, n)?,
+            input::<f32>(gains, GAIN_LANES.strict_mul(width))?,
+            arg(vectors),
+            arg(&bad),
+            visit_row(visit, rows),
+            width / UNITS,
+        );
+        return Ok(());
+    }
+
+    // Fold the lane partials into the recall gain and visit-vector gradients.
+    fn recall_totals(
+        &mut self,
+        gains: &TensorHandle,
+        vectors: &TensorHandle,
+        dgain: &TensorHandle,
+        dvisits: &TensorHandle,
+    ) -> io::Result<()> {
+        for (partials, total) in [(gains, dgain), (vectors, dvisits)] {
+            let channels = total.shape()[0];
+            self.write(total);
+            let bad = self.bad(channels)?;
+            rows::ff_gain_total::launch(
+                &self.client,
+                grid(channels)?,
+                CubeDim::new_1d(threads(UNITS)),
+                input::<f32>(partials, GAIN_LANES.strict_mul(channels))?,
+                arg(total),
+                arg(&bad),
+            );
+        }
+        return Ok(());
     }
 
     fn merge_tied(
@@ -995,17 +1130,22 @@ fn target_logits(targets: &[u32], logits: &[f32], out: &mut [f32], bad: &mut [u3
     rows::report(failed, bad, UNITS);
 }
 
+// The first tied middle group: after 13 globals and the spatial, time and
+// preparation blocks of eight groups each (model.rs::groups).
+fn middle_group(stages: usize) -> usize {
+    return stages.strict_add(2).strict_mul(8).strict_add(13);
+}
+
 // QK-Clip (Kimi K2's MuonClip) per tied middle block, on a sampled attempt
 // after its update: a block whose largest |Q·K|/8 over the visits exceeds
 // tau gets master W_q and W_k, groups 2 and 3 of its eight, each scaled by
 // sqrt(tau / peak). The score is bilinear in them (no bias, norm or rotation
 // on Q or K), so the peak becomes tau. An unsampled attempt has no peaks and
 // never clips. Returns (group, scale) pairs.
-fn qk_clips(peaks: &[f32], layout: &Layout, size: Size, tau: f32) -> Vec<(usize, f32)> {
+fn qk_clips(peaks: &[f32], size: Size, tau: f32) -> Vec<(usize, f32)> {
     let (_, _, stages, pairs, _) = size.shape();
     let blocks = pairs.strict_mul(2);
-    let end = (layout.offsets.len() / 2).strict_sub(stages.strict_mul(8));
-    let start = end.strict_sub(blocks.strict_mul(8));
+    let start = middle_group(stages);
     return (0..blocks)
         .filter_map(|b| {
             let peak = peaks
@@ -1023,18 +1163,20 @@ fn qk_clips(peaks: &[f32], layout: &Layout, size: Size, tau: f32) -> Vec<(usize,
 // as norm_total sums them all: the tied middle, then the rest split into the
 // input side (globals, spatial, time, prepare), the finish blocks, and the
 // readout (final gain and policy, globals 11 and 12). The middle is the 2K
-// blocks of eight groups before the last `stages` finish blocks
-// (model.rs::groups).
+// blocks of eight groups before the `stages` finish blocks; XL's recall
+// groups after them count as input (model.rs::groups).
 fn split_norm(partials: &[f32], size: Size) -> (f32, [f32; 3]) {
     let (_, _, stages, pairs, _) = size.shape();
-    let end = partials.len().strict_sub(stages.strict_mul(8));
-    let start = end.strict_sub(pairs.strict_mul(16));
+    let start = middle_group(stages);
+    let end = start.strict_add(pairs.strict_mul(16));
+    let last = end.strict_add(stages.strict_mul(8));
     let middle = partials[start..end].iter().sum::<f32>();
     let input = partials[..11]
         .iter()
         .chain(&partials[13..start])
+        .chain(&partials[last..])
         .sum::<f32>();
-    let finish = partials[end..].iter().sum::<f32>();
+    let finish = partials[end..last].iter().sum::<f32>();
     let readout = partials[11..13].iter().sum::<f32>();
     return (middle.sqrt(), [input, finish, readout].map(f32::sqrt));
 }
@@ -1452,18 +1594,43 @@ mod tests {
         use BufferIOAttr::{ReadOnly, ReadWrite, WriteOnly};
 
         let (settings, device, target) = setup(threads(UNITS));
-        let kernel = recall::Recall::new(settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER);
+        let kernel = recall::Recall::new(
+            settings,
+            device,
+            target,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            (),
+        );
         compile(
             define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+            &[ReadOnly, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
         );
 
         let (settings, device, target) = setup(threads(UNITS));
-        let kernel =
-            recall_backward::RecallBackward::new(settings, device, target, BUFFER, BUFFER, BUFFER);
+        let kernel = recall_backward::RecallBackward::new(
+            settings,
+            device,
+            target,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            (),
+            Size::Xl.shape().0 / UNITS,
+        );
         compile(
             define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadWrite, WriteOnly],
+            &[
+                ReadOnly, ReadOnly, ReadOnly, ReadWrite, ReadWrite, ReadWrite, WriteOnly,
+            ],
         );
 
         let (settings, device, target) = setup(threads(UNITS));
@@ -1521,11 +1688,12 @@ mod tests {
     #[test]
     fn splits_gradient_norm() {
         // Group i holds i. The tied middle is groups 37..53 of Pilot's 61 and
-        // 53..117 of XL's 141; every partial sum is an exact FP32 integer.
-        // The rest splits into input, finish and readout (11 + 12).
+        // 53..117 of XL's 143; every partial sum is an exact FP32 integer.
+        // The rest splits into input (with XL's recall groups 141 and 142),
+        // finish and readout (11 + 12).
         for (size, middle, rest) in [
             (Size::Pilot, 712.0f32, [643.0f32, 452.0, 23.0]),
-            (Size::Xl, 5408.0, [1355.0, 3084.0, 23.0]),
+            (Size::Xl, 5408.0, [1638.0, 3084.0, 23.0]),
         ] {
             let groups = layout(size).offsets.len() / 2;
             let partials = (0..groups)
@@ -1543,7 +1711,7 @@ mod tests {
     #[test]
     fn clips_queries_and_keys() {
         // Peaks are visit by visit. Pilot's middle blocks start at groups 37
-        // and 45 of 61, XL's at 53 + 8b of 141; Q and K are 2 and 3 after.
+        // and 45 of 61, XL's at 53 + 8b of 143; Q and K are 2 and 3 after.
         let half = 0.5f32.sqrt();
         let mut deep = vec![0.0f32; 32];
         deep[24] = 16.0;
@@ -1565,7 +1733,7 @@ mod tests {
             (Size::Xl, &deep, 1.0, &[(55, 0.25), (56, 0.25)]),
         ] {
             let layout = layout(size);
-            let found = qk_clips(peaks, &layout, size, tau);
+            let found = qk_clips(peaks, size, tau);
             let bits = |pairs: &[(usize, f32)]| {
                 pairs
                     .iter()
@@ -1578,6 +1746,14 @@ mod tests {
                 let n = usize::try_from(layout.offsets[group.strict_mul(2).strict_add(1)]).unwrap();
                 assert_eq!(n, d.strict_mul(d), "{group}");
             }
+        }
+    }
+
+    #[test]
+    fn rows_by_visit() {
+        // XL's fifth to eighth scoring visits reuse row 3.
+        for (visit, rows, expected) in [(1, 4, 0), (4, 4, 3), (5, 4, 3), (8, 4, 3), (3, 3, 2)] {
+            assert_eq!(visit_row(visit, rows), expected, "{visit} {rows}");
         }
     }
 

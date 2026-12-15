@@ -371,6 +371,26 @@ fn diagnostics(diag: &Diagnostics, gains: &[f64]) -> String {
     );
 }
 
+// Save line field: the recall gain's mean/min/max and each visit vector's RMS.
+fn recall_field(gain: &[f32], visits: &[f32]) -> String {
+    let mean = |values: Vec<f64>| {
+        let n = u32::try_from(values.len()).expect("recall length fits in u32");
+        values.iter().sum::<f64>() / f64::from(n)
+    };
+    let (low, high) = gain
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(l, h), &x| (l.min(x), h.max(x)));
+    let rms = visits
+        .chunks(gain.len())
+        .map(|row| row.iter().map(|&x| f64::from(x).powi(2)).collect())
+        .map(|squares| format!("{:.3e}", mean(squares).sqrt()));
+    return format!(
+        " recall={:.4}/{low:.4}/{high:.4} visit_rms={}",
+        mean(gain.iter().map(|&x| f64::from(x)).collect()),
+        rms.collect::<Vec<_>>().join(",")
+    );
+}
+
 // The ALLDEPTHS columns from each exit's (visit, mean, losses in packed
 // order): visit_loss (`v1:2.1034 v4:2.0127`), then pool_v1 and pool_v4 as
 // pool_loss_per_move for exits one and four (empty without that exit).
@@ -533,7 +553,7 @@ fn scoring_roots(pass: usize, visits: usize, main: usize) -> usize {
     return (pass.strict_mul(main) / visits).max(LONGEST);
 }
 
-/// Held-out loss of a version 2 to 4 XL state at `visits` (1 to 8), as each
+/// Held-out loss of a version 2 to 5 XL state at `visits` (1 to 8), as each
 /// save scores it: the first `games` games (else the save's share of SAMPLE)
 /// of every held-out cell of the list at `path` whose stage has all its
 /// held-out files under `data`, in forwards of whole games up to the state's
@@ -655,14 +675,14 @@ pub fn read_write_run(
         let dir = saves.join(format!("{id:010}"));
         previous = fs::read_to_string(dir.join("heldout.csv"))?;
         let mut input = BufReader::new(File::open(dir.join("state"))?);
-        let (p, [roots, moves, step], rate, weights) =
+        let (p, [version, roots, moves, step], rate, weights) =
             checkpoint::read_header(&mut input, text.len())?;
         if [roots, moves] != [pass, update]
             || u64::from(step).checked_add(p.skips) != Some(u64::from(id))
         {
             return Err(BAD.into());
         }
-        let payload = checkpoint::read_payload(&mut input, Size::Xl)?;
+        let payload = checkpoint::read_slabs(&mut input, version)?;
         (p, step, rate, Some(weights), Some(payload))
     } else {
         (Progress::default(), 0, multiplier, None, None)
@@ -774,9 +794,8 @@ pub fn read_write_run(
                     Vec::new()
                 } else {
                     drop(model);
-                    let clips = qkclip.map_or_else(Vec::new, |tau| {
-                        qk_clips(&diag.peaks, &state.layout, d.size, tau)
-                    });
+                    let clips =
+                        qkclip.map_or_else(Vec::new, |tau| qk_clips(&diag.peaks, d.size, tau));
                     model = d.read_update(
                         &mut state,
                         gradient,
@@ -930,6 +949,10 @@ pub fn read_write_run(
                 let mean = sum / f64::from(n);
                 projected = format!(" sphere_projected={n} sphere_drift={mean:e}");
             }
+            let recall = recall_field(
+                &d.read_values(&model.recall)?,
+                &d.read_values(&model.visits)?,
+            );
             let mut change = String::new();
             if let Some((new_depths, new_pools, new_qkclip, new_skipnorm, new_sphere, new_all)) =
                 reread()
@@ -1029,7 +1052,7 @@ pub fn read_write_run(
             live = write_live(rows_since_save)?;
             let mean = work_ms / f64::from(u32::try_from(n).expect("attempt count fits"));
             report(format!(
-                "saved attempt={attempt} mean_ms_per_update={mean:.3}{gap}{projected}{change}"
+                "saved attempt={attempt} mean_ms_per_update={mean:.3}{gap}{projected}{recall}{change}"
             ));
             work_ms = 0.0;
             timer = now;
@@ -1345,6 +1368,24 @@ mod tests {
             diagnostics(&diag, &[1.0, 0.996_26]),
             "2.5000,in:0.1250 fin:3.0000 out:0.5000,12.000 7.250,1.0000 0.9963,9.9272"
         );
+    }
+
+    #[test]
+    fn recall_line() {
+        for (gain, visits, expected) in [
+            (
+                &[0.25f32, 0.25][..],
+                &[-0.0f32, 0.0, 0.0, 0.0][..],
+                " recall=0.2500/0.2500/0.2500 visit_rms=0.000e0,0.000e0",
+            ),
+            (
+                &[0.5, 0.25],
+                &[3.0, 4.0, 1.0, -1.0],
+                " recall=0.3750/0.2500/0.5000 visit_rms=3.536e0,1.000e0",
+            ),
+        ] {
+            assert_eq!(recall_field(gain, visits), expected, "{gain:?}");
+        }
     }
 
     #[test]
