@@ -920,6 +920,30 @@ fn target_logits(targets: &[u32], logits: &[f32], out: &mut [f32], bad: &mut [u3
     rows::report(failed, bad, UNITS);
 }
 
+// QK-Clip (Kimi K2's MuonClip) per tied middle block, on a sampled attempt
+// after its update: a block whose largest |Q·K|/8 over the visits exceeds
+// tau gets master W_q and W_k, groups 2 and 3 of its eight, each scaled by
+// sqrt(tau / peak). The score is bilinear in them (no bias, norm or rotation
+// on Q or K), so the peak becomes tau. An unsampled attempt has no peaks and
+// never clips. Returns (group, scale) pairs.
+fn qk_clips(peaks: &[f32], layout: &Layout, size: Size, tau: f32) -> Vec<(usize, f32)> {
+    let (_, _, stages, pairs, _) = size.shape();
+    let blocks = pairs.strict_mul(2);
+    let end = (layout.offsets.len() / 2).strict_sub(stages.strict_mul(8));
+    let start = end.strict_sub(blocks.strict_mul(8));
+    return (0..blocks)
+        .filter_map(|b| {
+            let peak = peaks
+                .iter()
+                .skip(b)
+                .step_by(blocks)
+                .fold(0.0f32, |m, &x| m.max(x));
+            (peak > tau).then(|| (start.strict_add(b.strict_mul(8)), (tau / peak).sqrt()))
+        })
+        .flat_map(|(group, s)| [(group.strict_add(2), s), (group.strict_add(3), s)])
+        .collect();
+}
+
 // Pre-clip norms from the FP32 group partials, each summed in logical order
 // as norm_total sums them all: the tied middle, then the rest split into the
 // input side (globals, spatial, time, prepare), the finish blocks, and the
@@ -1119,9 +1143,11 @@ impl Dispatch {
         gradient: Gradient,
         factor: f64,
         multiplier: f64,
+        clips: &[(usize, f32)],
     ) -> io::Result<Model<Projection>> {
         let step = state.step.strict_add(1);
         self.update(state, gradient, step, factor * multiplier)?;
+        self.scale_groups(state, clips)?;
         // The entire candidate is disposable until every stage, including
         // regeneration of both packed weight orientations, has passed.
         let model = self.read_model(&state.layout, &state.master)?;
@@ -1142,7 +1168,7 @@ impl Dispatch {
             .read_accumulation(state, &model, vec![batch], attempt, depth)?
             .ok_or(ErrorKind::InvalidData)?;
         drop(model);
-        let next = self.read_update(state, gradient, 1.0, 1.0)?;
+        let next = self.read_update(state, gradient, 1.0, 1.0, &[])?;
         return Ok((next, depth, mean));
     }
 }
@@ -1402,6 +1428,47 @@ mod tests {
                 (middle.sqrt().to_bits(), rest.map(|x| x.sqrt().to_bits())),
                 "{groups}"
             );
+        }
+    }
+
+    #[test]
+    fn clips_queries_and_keys() {
+        // Peaks are visit by visit. Pilot's middle blocks start at groups 37
+        // and 45 of 61, XL's at 53 + 8b of 141; Q and K are 2 and 3 after.
+        let half = 0.5f32.sqrt();
+        let mut deep = vec![0.0f32; 32];
+        deep[24] = 16.0;
+        for (size, peaks, tau, clips) in [
+            (
+                Size::Pilot,
+                &[1.0f32, 8.0, 4.0, 2.0][..],
+                2.0,
+                &[(39, half), (40, half), (47, 0.5), (48, 0.5)][..],
+            ),
+            (Size::Pilot, &[1.0, 8.0, 4.0, 2.0], 8.0, &[]),
+            (Size::Pilot, &[], 1.0, &[]),
+            (
+                Size::Xl,
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0],
+                4.0,
+                &[(111, 0.5), (112, 0.5)],
+            ),
+            (Size::Xl, &deep, 1.0, &[(55, 0.25), (56, 0.25)]),
+        ] {
+            let layout = layout(size);
+            let found = qk_clips(peaks, &layout, size, tau);
+            let bits = |pairs: &[(usize, f32)]| {
+                pairs
+                    .iter()
+                    .map(|&(g, s)| (g, s.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&found), bits(clips), "{peaks:?} {tau}");
+            let d = size.shape().0;
+            for (group, _) in found {
+                let n = usize::try_from(layout.offsets[group.strict_mul(2).strict_add(1)]).unwrap();
+                assert_eq!(n, d.strict_mul(d), "{group}");
+            }
         }
     }
 

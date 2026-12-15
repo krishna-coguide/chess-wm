@@ -640,7 +640,7 @@ the last sealed cursor before resuming.
 private directory and list for probes. The caller verifies every file first.
 
 ```text
-train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...] [env=<file>]
+train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...] [qkclip=<cap>] [env=<file>]
 ```
 
 Use a positive, finite rate multiplier. Set the physical pass limit to
@@ -883,6 +883,14 @@ Write `env` privately (root, mode 0600), one `NAME=value` per line:
   save. Change them the same way as `DEPTHS`. Prefetch reads it too.
   Without `env=` (decay copies, drills, probes) weights change only at a
   restart.
+- `QKCLIP`: optional cap such as `400` on each tied middle block's largest
+  sampled |Q·K|/8 (`qk_max`), passed as `qkclip=` and re-read at each save
+  like `DEPTHS`. Unset is off and no save records it. An invalid value keeps
+  the current cap and logs one line, but makes the next restart exit 65 and
+  pause, as for `DEPTHS`. On every eighth attempt, after the update, a block
+  above the cap gets its Q and K weights each scaled by sqrt(cap / peak)
+  (QK-Clip, as in MuonClip of [Kimi K2](https://arxiv.org/abs/2507.20534));
+  the next sampled `qk_max` shows it.
 - `CAP_GB`: reserve on `/data` in whole GiB, at least 10. Download only with that
   much plus 4 GiB free, over 100 GiB free and under 90% used.
 
