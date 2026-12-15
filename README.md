@@ -803,7 +803,7 @@ never reads the copy.
 match <state> <visits> <elo> <pairs> [<book> [<concurrency> [<tc>]]]
 ```
 
-Calypso plays at 1 to 4 visits, as `train uci <state> <visits>` does
+Calypso plays at 1 to 8 visits, as `train uci <state> <visits>` does
 (without it, the deepest weighted depth of the state). Play every
 checkpoint at one and four visits against the same ladder. Each pair
 plays one opening with both colors; without a book both games start
@@ -832,6 +832,25 @@ train xl legal <state> <games.uci> <depth> <games>
 ```
 
 It prints `decisions`, `illegal_mass` and `illegal_top` to stdout.
+
+The held-out loss of any `state` at 1 to 8 visits, scored as each save
+scores its cells: the same first games of every listed cell whose stage has
+all its held-out files under `<data>/heldout/` (the save's share of 1,472
+games, or `<games>` per cell), in forwards of whole games up to the state's
+`pass_roots`. Up to four visits the numbers match the save's `heldout.csv`
+for the same list. Each visit keeps its activations until the loss, so
+above four visits a forward holds `pass_roots × 4 / visits` real moves, at
+least 599 (one longest game); a move's loss does not depend on the other
+games of its forward.
+
+```text
+train xl heldout <state> <run.list> <data> <visits> [<games>]
+```
+
+It prints `visits`, `games` and `roots`, then one line
+`S<k> <source> <games> <moves> <loss_per_move>` per cell in list order,
+then `total` and `strong` (fishtest, lc0, laion and tcec cells) in the same
+form, weighted by moves.
 
 Ladder: 20 pairs at `UCI_Elo` 1500, 2000 and 2500 with the ladder book.
 When the 2500 score is at least 40%, play 200 pairs at 2500 with the

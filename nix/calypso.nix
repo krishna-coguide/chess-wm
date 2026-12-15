@@ -37,7 +37,7 @@ let
     name = "match";
     runtimeInputs = [ fastchess ];
     text = ''
-      if (( $# < 4 || $# > 7 )) || [[ ! $2 =~ ^[1-4]$ ]]; then
+      if (( $# < 4 || $# > 7 )) || [[ ! $2 =~ ^[1-8]$ ]]; then
         echo 'usage: match STATE VISITS ELO PAIRS [BOOK [CONCURRENCY [TC]]]' >&2
         exit 64
       fi

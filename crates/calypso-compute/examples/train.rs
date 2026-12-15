@@ -30,9 +30,20 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => None,
     };
+    // `xl heldout <state> <run.list> <data> <visits> [games]`
+    let heldout = match args {
+        [cmd, action, _, _, data, visits, games @ ..]
+            if cmd == "xl" && action == "heldout" && games.len() <= 1 =>
+        {
+            let games = games.first().map(|n| count(n).ok_or(bad)).transpose()?;
+            Some((Path::new(data), count(visits).ok_or(bad)?, games))
+        }
+        _ => None,
+    };
     let seeded = OsString::new();
     let (sample, reserved, prior, xl) = match args {
         [_, _, state, games, ..] if legal.is_some() => (state, Some(games), None, None),
+        [_, _, state, list, ..] if heldout.is_some() => (state, Some(list), None, None),
         [_, state @ ..] if uci && state.len() <= 1 => {
             (state.first().unwrap_or(&seeded), None, None, None)
         }
@@ -169,6 +180,17 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     sample,
                     reserved.expect("game file"),
                     depth,
+                    games,
+                    memory,
+                );
+            }
+            if let Some((data, visits, games)) = heldout {
+                return calypso_compute::read_heldout(
+                    &client,
+                    sample,
+                    reserved.expect("run list"),
+                    data,
+                    visits,
                     games,
                     memory,
                 );
