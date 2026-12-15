@@ -65,7 +65,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
             (path, Some(reserved), Some(prior), None)
         }
         [cmd, action, path, data, rate, pass, update, rest @ ..]
-            if cmd == "xl" && action == "run" && rest.len() <= 7 =>
+            if cmd == "xl" && action == "run" && rest.len() <= 8 =>
         {
             let number = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).ok_or(bad);
             let rate = rate.to_str().ok_or(bad)?.parse::<f64>().map_err(|_| bad)?;
@@ -77,6 +77,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
             let mut qkclip = None;
             let mut skipnorm = None;
             let mut sphere = false;
+            let mut alldepths = None;
             let mut env_file = None;
             let weight = |w: &str| w.parse::<u32>().map_err(|_| bad);
             // `S<k>:<weight>`
@@ -103,6 +104,9 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     Some(("qkclip", tau)) if qkclip.is_none() => qkclip = Some(cap(tau)?),
                     Some(("skipnorm", n)) if skipnorm.is_none() => skipnorm = Some(cap(n)?),
                     Some(("sphere", "on")) if !sphere => sphere = true,
+                    Some(("alldepths", weights)) if alldepths.is_none() => {
+                        alldepths = Some(depths_of(weights)?);
+                    }
                     Some(("env", file)) if env_file.is_none() => env_file = Some(file),
                     Some(("decay", d)) if open => stop = RunLimit::Decay(number(d)?),
                     None if open => stop = RunLimit::Stop(number(text)?),
@@ -118,8 +122,8 @@ fn run(args: &[OsString]) -> io::Result<()> {
             {
                 return Err(bad.into());
             }
-            // The service env file's DEPTHS=, POOLS=, QKCLIP=, SKIPNORM= and SPHERE=
-            // lines, read at each save.
+            // The service env file's DEPTHS=, POOLS=, QKCLIP=, SKIPNORM=, SPHERE=
+            // and ALLDEPTHS= lines, read at each save.
             let reread = move || {
                 let text = std::fs::read_to_string(env_file?).unwrap_or_default();
                 // The last line wins, as in systemd's EnvironmentFile.
@@ -134,6 +138,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                         Some("on") => Ok(true),
                         Some(_) => Err(bad),
                     },
+                    value("ALLDEPTHS=").map(depths_of).transpose(),
                 ))
             };
             (
@@ -141,7 +146,8 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 Some(data),
                 None,
                 Some((
-                    rate, roots, moves, stop, depths, pools, qkclip, skipnorm, sphere, reread,
+                    rate, roots, moves, stop, depths, pools, qkclip, skipnorm, sphere, alldepths,
+                    reread,
                 )),
             )
         }
@@ -225,6 +231,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 qkclip,
                 skipnorm,
                 sphere,
+                alldepths,
                 reread,
             )) = xl
             {
@@ -241,6 +248,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     qkclip,
                     skipnorm,
                     sphere,
+                    alldepths,
                     || {
                         let now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)

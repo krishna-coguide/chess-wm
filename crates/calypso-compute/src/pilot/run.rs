@@ -17,7 +17,7 @@ const DAY: u64 = 24 * HOUR;
 const WINDOW: usize = 100;
 const RISES: u64 = 3;
 const WARMUP: u64 = 1 << 21;
-const LOSS: &str = "attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move,norm_middle,norm_rest,qk_max,gain_rms,log_z";
+const LOSS: &str = "attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move,norm_middle,norm_rest,qk_max,gain_rms,log_z,visit_loss,pool_v1,pool_v4";
 
 struct Entry {
     stage: u64,
@@ -371,6 +371,20 @@ fn diagnostics(diag: &Diagnostics, gains: &[f64]) -> String {
     );
 }
 
+// The ALLDEPTHS columns from each exit's (visit, mean, losses in packed
+// order): visit_loss (`v1:2.1034 v4:2.0127`), then pool_v1 and pool_v4 as
+// pool_loss_per_move for exits one and four (empty without that exit).
+fn exit_losses(exits: &[(usize, f64, Vec<f32>)], games: &[(u64, usize)]) -> String {
+    let means = exits
+        .iter()
+        .map(|(visit, mean, _)| format!("v{visit}:{mean:.4}"));
+    let [first, fourth] = [1, 4].map(|visit| {
+        let exit = exits.iter().find(|(v, ..)| *v == visit);
+        exit.map_or_else(String::new, |(.., losses)| pool_losses(games, losses))
+    });
+    return format!("{},{first},{fourth}", means.collect::<Vec<_>>().join(" "));
+}
+
 // Stages without every held-out file usable, and whether a later train file
 // or a held-out file is marked bad. A marked train file at or before its
 // pool's cursor fails at once: unsaved updates may hold its games.
@@ -570,16 +584,19 @@ pub fn read_heldout(
 /// Run XL with fixed pass and update limits in real moves (docs/calypso/performance.md).
 /// Each update draws its visit depth d with weight `depths[d - 1]` (at most
 /// four, the last nonzero). A fresh run needs them; a resume without them
-/// keeps the saved weights. Each game comes from a pool drawn by `pools`
-/// weights: (stage, weight) pairs, needed when no weights are saved, else
+/// keeps the saved weights. `alldepths` (same rules, unsaved; None is off)
+/// instead trains every update at K = its length visits with an exit after
+/// each visit k of nonzero weight W_k: loss sum W_k L_k / sum W. Each game
+/// comes from a pool drawn by `pools` weights: (stage, weight) pairs, needed when no weights are saved, else
 /// kept as saved. `qkclip` caps each tied middle block's sampled |Q·K|/8 by
 /// QK-Clip after the update; None is off. `skipnorm` skips and counts an
 /// update whose pre-clip gradient norm exceeds it, outside the veto limit;
 /// None is off. `sphere` keeps each hidden matrix at its norm before every
 /// Muon step, without decay (MuonH). No save records these three. At
 /// each save `reread` may give new depth and pool weights (None: no source;
-/// an invalid or missing value keeps the old one) and new caps and sphere
-/// (None: off; an error keeps the old one): the save records the weights and the run
+/// an invalid or missing value keeps the old one) and new caps, sphere and
+/// exit weights (None: off; an error keeps the old one): the save records the
+/// depth and pool weights and the run
 /// continues as a resume from it would. The caller
 /// owns the working directory, device, Unix millisecond clock, one-minute
 /// wait, memory checks and startup report.
@@ -596,6 +613,7 @@ pub fn read_write_run(
     mut qkclip: Option<f32>,
     mut skipnorm: Option<f32>,
     mut sphere: bool,
+    mut alldepths: Option<Vec<u32>>,
     clock: impl Fn() -> u64,
     wait: impl Fn(),
     reread: impl Fn() -> Option<(
@@ -604,6 +622,7 @@ pub fn read_write_run(
         Result<Option<f32>, ErrorKind>,
         Result<Option<f32>, ErrorKind>,
         Result<bool, ErrorKind>,
+        Result<Option<Vec<u32>>, ErrorKind>,
     )>,
     memory: impl Fn(bool) -> io::Result<()>,
     report: impl Fn(String),
@@ -651,7 +670,7 @@ pub fn read_write_run(
     let shown = |w: &[u32]| w.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
     let previous_depths = saved.as_deref().map_or_else(String::new, shown);
     let mut depths = depths.or(saved).ok_or(ErrorKind::InvalidInput)?;
-    if !drawable(&depths) {
+    if !drawable(&depths) || alldepths.as_deref().is_some_and(|w| !drawable(w)) {
         return Err(ErrorKind::InvalidInput.into());
     }
     let mut weights = shown(&depths);
@@ -666,6 +685,7 @@ pub fn read_write_run(
     let mut mix = listed(&p.pools);
     let cap = |tau: Option<f32>| tau.map_or_else(|| String::from("off"), |t| t.to_string());
     let switch = |on: bool| if on { "on" } else { "off" };
+    let all = |w: Option<&[u32]>| w.map_or_else(|| String::from("off"), shown);
     let mut list = parse_list(&mut p, text)?;
     if !p.cursors.iter().all(|c| {
         let f = list.files.get(c.file);
@@ -687,14 +707,15 @@ pub fn read_write_run(
     d.read_totals()?;
     let (width, h, blocks, pairs, main) = d.size.shape();
     report(format!(
-        "XL D={width} H={h} heads={}/{} blocks={blocks}/{}/{blocks} values={} pass_roots={pass} update_moves={update} multiplier={multiplier} previous={old} depths={weights} previous_depths={previous_depths} pools={mix} previous_pools={previous_pools} qkclip={} skipnorm={} sphere={}",
+        "XL D={width} H={h} heads={}/{} blocks={blocks}/{}/{blocks} values={} pass_roots={pass} update_moves={update} multiplier={multiplier} previous={old} depths={weights} previous_depths={previous_depths} pools={mix} previous_pools={previous_pools} qkclip={} skipnorm={} sphere={} alldepths={}",
         width / 64,
         h / 64,
         pairs.strict_mul(2),
         state.layout.values,
         cap(qkclip),
         cap(skipnorm),
-        switch(sphere)
+        switch(sphere),
+        all(alldepths.as_deref())
     ));
     memory(true)?;
     let mut pools = fresh(&p);
@@ -736,8 +757,11 @@ pub fn read_write_run(
             let batches = passes.len();
             attempt = attempt.strict_add(1);
             let fed = clock();
-            let depth = draw(attempt, 0, &depths);
-            let outcome = d.read_accumulation(&state, &model, passes, attempt, depth)?;
+            let exits = alldepths
+                .clone()
+                .unwrap_or_else(|| deepest(draw(attempt, 0, &depths)));
+            let depth = exits.len();
+            let outcome = d.read_accumulation(&state, &model, passes, attempt, &exits)?;
             let passed = clock();
             let skipped = outcome.as_ref().is_none_or(|o| capped(o.2, skipnorm));
             let (loss, norm, tail) = if let Some((gradient, mean, norm, losses, diag)) = outcome {
@@ -768,16 +792,21 @@ pub fn read_write_run(
                     gains
                 };
                 let pools = pool_losses(&order, &losses);
+                let exits = if alldepths.is_some() {
+                    exit_losses(&diag.exits, &order)
+                } else {
+                    String::from(",,")
+                };
                 (
                     mean.to_string(),
                     norm.to_string(),
-                    format!("{pools},{}", diagnostics(&diag, &gains)),
+                    format!("{pools},{},{exits}", diagnostics(&diag, &gains)),
                 )
             } else {
                 if veto(&mut p.vetoes, passed) {
                     halt = Some("stopped: veto limit");
                 }
-                (String::new(), String::new(), String::from(",,,,,"))
+                (String::new(), String::new(), String::from(",,,,,,,,"))
             };
             if skipped {
                 p.skips = p.skips.strict_add(1);
@@ -902,7 +931,9 @@ pub fn read_write_run(
                 projected = format!(" sphere_projected={n} sphere_drift={mean:e}");
             }
             let mut change = String::new();
-            if let Some((new_depths, new_pools, new_qkclip, new_skipnorm, new_sphere)) = reread() {
+            if let Some((new_depths, new_pools, new_qkclip, new_skipnorm, new_sphere, new_all)) =
+                reread()
+            {
                 let tau = new_qkclip.unwrap_or_else(|_| {
                     report(String::from("qkclip kept an invalid value"));
                     qkclip
@@ -926,6 +957,18 @@ pub fn read_write_run(
                 if on != sphere {
                     change = format!("{change} sphere={}->{}", switch(sphere), switch(on));
                     sphere = on;
+                }
+                let exits = new_all
+                    .ok()
+                    .filter(|w| w.as_deref().is_none_or(drawable))
+                    .unwrap_or_else(|| {
+                        report(String::from("alldepths kept an invalid value"));
+                        alldepths.clone()
+                    });
+                if exits != alldepths {
+                    let (old, new) = (all(alldepths.as_deref()), all(exits.as_deref()));
+                    change = format!("{change} alldepths={old}->{new}");
+                    alldepths = exits;
                 }
                 let new_depths = new_depths.filter(|w| drawable(w));
                 let new_pools = new_pools.and_then(weighted);
@@ -1296,11 +1339,26 @@ mod tests {
             rest: [0.125, 3.0, 0.5],
             peaks: vec![12.0, 7.25],
             log_z: 9.927_204,
+            exits: Vec::new(),
         };
         assert_eq!(
             diagnostics(&diag, &[1.0, 0.996_26]),
             "2.5000,in:0.1250 fin:3.0000 out:0.5000,12.000 7.250,1.0000 0.9963,9.9272"
         );
+    }
+
+    #[test]
+    fn exit_columns() {
+        let games = [(2, 1), (1, 1)];
+        for (exits, expected) in [
+            (
+                vec![(1, 2.5, vec![2.0, 3.0]), (4, 1.25, vec![1.0, 1.5])],
+                "v1:2.5000 v4:1.2500,S1:3.0000 S2:2.0000,S1:1.5000 S2:1.0000",
+            ),
+            (vec![(2, 0.5, vec![0.5, 0.5])], "v2:0.5000,,"),
+        ] {
+            assert_eq!(exit_losses(&exits, &games), expected, "{exits:?}");
+        }
     }
 
     #[test]

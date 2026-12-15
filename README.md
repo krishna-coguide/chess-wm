@@ -640,7 +640,7 @@ the last sealed cursor before resuming.
 private directory and list for probes. The caller verifies every file first.
 
 ```text
-train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...] [qkclip=<cap>] [skipnorm=<cap>] [sphere=on] [env=<file>]
+train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...] [qkclip=<cap>] [skipnorm=<cap>] [sphere=on] [alldepths=W1,...,WK] [env=<file>]
 ```
 
 Use a positive, finite rate multiplier. Set the physical pass limit to
@@ -673,6 +673,17 @@ their input, which then improve with more iterations at test time
 ([Schwarzschild et al. 2021](https://arxiv.org/abs/2106.04537),
 [Bansal et al. 2022](https://arxiv.org/abs/2202.05826)). Four is the
 limit: gradient draws encode four visits.
+`alldepths=W1,...,WK` (same rules, not saved) instead trains every visit
+in every update, as in [Ouro](https://arxiv.org/abs/2510.25741): the tied
+middle runs K visits once, after each visit k with Wk positive the finish
+blocks and readout (the same weights) score the same moves, and the update's
+loss is (W1 L1 + ... + WK LK) / (W1 + ... + WK). Backpropagation runs
+through every exit; each exit's finish gradient joins its visit's output
+gradient, and shared weights sum their gradients over exits as over
+visits. Clip, Muon, QK-Clip, `SKIPNORM` (on the summed gradient's norm, so
+a skip drops every exit) and MuonH are unchanged. `depths=` is not drawn
+while it is set; `visits` shows K. Each extra exit keeps one more set of
+finish and readout activations.
 
 `pools=S1:9,S2:1` gives whole-number weights for difficulty pools. A pool
 is the training files of one stage; pools with weight 0 or not named are
@@ -745,7 +756,7 @@ number of committed lines), a `kept` marker for the first save of a UTC
 day, and these CSVs:
 
 ```text
-loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move,norm_middle,norm_rest,qk_max,gain_rms,log_z
+loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move,norm_middle,norm_rest,qk_max,gain_rms,log_z,visit_loss,pool_v1,pool_v4
 heldout.csv  attempt,stage,source,games,moves,loss_per_move,fast_loss_per_move,score_ms,illegal_mass,illegal_top,fast_illegal_mass,fast_illegal_top
 ```
 
@@ -759,7 +770,7 @@ space-separated in first-read order, the stage with its game count
 `pool_loss_per_move` splits the update's loss by pool, by ascending stage
 (`S1:2.1034 S2:2.3511`), from the same per-move losses; saves before it
 have no such column.
-The last five columns are stability logs; training is the same without
+The five columns after it are stability logs; training is the same without
 them. `norm_middle` and `norm_rest` split the pre-clip `norm` into the
 tied middle blocks and all other weights, from the same group sums;
 `norm_rest` gives the input side (embeddings, history, spatial, time and
@@ -771,7 +782,11 @@ The middle attention kernels keep it as they form the scores, only on
 attempts that are multiples of 8; other rows leave it empty.
 `gain_rms` gives each middle block's attention and feed-forward norm gain
 RMS after the update, in block order. `log_z` is the mean log-sum-exp of
-the 20,480 move scores over the update's decisions at its drawn depth.
+the 20,480 move scores over the update's decisions at its deepest exit.
+With `alldepths=`, `loss_per_move` and `pool_loss_per_move` hold the
+weighted loss, `visit_loss` each exit's loss on the same moves
+(`v1:2.1034 v4:2.0127`), and `pool_v1` and `pool_v4` split exits one and
+four by pool like `pool_loss_per_move`; otherwise these three are empty.
 Saves before them have no such columns. A veto (`skipped=1`) leaves
 losses, gradient norm and these columns empty; a `SKIPNORM` skip leaves
 only `gain_rms` empty. Time feed, passes and
@@ -945,6 +960,10 @@ Write `env` privately (root, mode 0600), one `NAME=value` per line:
   QK-Clip still scales Q and K after it. Each save then logs
   `sphere_projected=<n> sphere_drift=<x>`: the matrix updates projected
   since the last save and their mean |scale − 1|.
+- `ALLDEPTHS`: optional exit weights such as `1,1,1,1`, passed as
+  `alldepths=` and re-read at each save like `QKCLIP`, with the same
+  restart warning. Unset is off and no save records it; `DEPTHS` stays
+  required and is used again once it is unset.
 - `CAP_GB`: reserve on `/data` in whole GiB, at least 10. Download only with that
   much plus 4 GiB free, over 100 GiB free and under 90% used.
 

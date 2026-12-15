@@ -143,9 +143,10 @@ pub(crate) fn loss(targets: &[u32], logits: &mut [f32], losses: &mut [f32], bad:
     }
 }
 
+// `divisor` is the update's roots over this exit's share of the loss.
 #[cube]
-fn coefficient(p: f32, target: bool, roots: f32) -> f32 {
-    return (p - select(target, 1.0f32, 0.0f32)) / (8.0 * roots);
+fn coefficient(p: f32, target: bool, divisor: f32) -> f32 {
+    return (p - select(target, 1.0f32, 0.0f32)) / (8.0 * divisor);
 }
 
 // One cube per root. Per suffix, G[origin][square] rounds to BF16 once and
@@ -158,12 +159,11 @@ pub(crate) fn policy_backward(
     uw: &[u16],
     duw: &mut [f32],
     bad: &mut [u32],
-    roots: u32,
+    divisor: f32,
 ) {
     let first = CUBE_POS * KEYS * WIDTH;
     let row = CUBE_POS * MOVE_COUNT;
     let target = usize::cast_from(targets[CUBE_POS]);
-    let scale = f32::cast_from(roots);
     let mut stage = Shared::<[u16]>::new_aligned_slice(3 * PADDED, 16usize);
     let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     load(uw, first, &mut stage[0..PADDED], &landed);
@@ -181,7 +181,7 @@ pub(crate) fn policy_backward(
         while cell < KEYS * KEYS {
             let k = cell % KEYS * SUFFIXES + s;
             let at = cell / KEYS * DESTINATIONS + k;
-            let value = coefficient(p[row + at], at == target, scale);
+            let value = coefficient(p[row + at], at == target, divisor);
             let bits = narrow(value);
             probe += widen(bits) * 0.0;
             stage[2 * PADDED + cell / KEYS * PITCH + cell % KEYS] = bits;
@@ -350,7 +350,7 @@ mod live_tests {
                 arg(&uw_handle),
                 arg(&duw),
                 arg(&bad[2]),
-                u32::try_from(roots).unwrap(),
+                f32::from(u16::try_from(roots).unwrap()),
             );
             for status in &bad {
                 assert_eq!(trial.read::<u32>(status), vec![0; roots]);
