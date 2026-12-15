@@ -10,6 +10,7 @@
   lib,
   writeShellApplication,
   fastchess,
+  gawk,
   stockfish,
 }:
 
@@ -31,11 +32,16 @@ let
     package.name
     "--lib"
   ];
-  # UCI_Elo is calibrated at 120s+1s (Stockfish wiki, UCI_Elo). XL's clock is
-  # never the limit: it plays each move without search.
+  # UCI_Elo is calibrated at 120s+1s (Stockfish wiki, UCI_Elo). XL's 120 s per
+  # move never binds: it plays each move without search. An engine that dies
+  # mid-move loses that game after at most 120 s instead of stalling the
+  # match, and -recover restarts it for the next game.
   match = writeShellApplication {
     name = "match";
-    runtimeInputs = [ fastchess ];
+    runtimeInputs = [
+      fastchess
+      gawk
+    ];
     text = ''
       if (( $# < 4 || $# > 7 )) || [[ ! $2 =~ ^[1-8]$ ]]; then
         echo 'usage: match STATE VISITS ELO PAIRS [BOOK [CONCURRENCY [TC]]]' >&2
@@ -46,12 +52,19 @@ let
       if [[ -n $book ]]; then
         openings=(-openings "file=$book" format=pgn)
       fi
-      fastchess -engine name="calypso-xl-v$depth" cmd="''${0%/*}/train" args="uci $state $depth" tc=86400+60 \
+      calypso=calypso-xl-v$depth status=0
+      fastchess -engine name="$calypso" cmd="''${0%/*}/train" args="uci $state $depth" st=120 \
         -engine name="stockfish-$elo" cmd=${lib.getExe stockfish} tc="$tc" option.Threads=1 \
         option.Hash=16 option.UCI_LimitStrength=true option.UCI_Elo="$elo" \
         "''${openings[@]}" -rounds "$pairs" -concurrency "$concurrency" \
         -pgnout file=match.pgn -log file=match.log level=info engine=true \
-        -startup-ms 600000 -autosaveinterval 0
+        -startup-ms 600000 -autosaveinterval 0 -recover || status=$?
+      # fastchess ends match.log with Timeouts and Crashed (disconnects and
+      # stalls) per player that had either.
+      awk -v name="$calypso" '$NF == name && /Player:/ { p = 1; next }
+        p && /Timeouts:/ { t = $NF } p && /Crashed:/ { c = $NF; p = 0 }
+        END { printf "match: calypso crashes=%d time_losses=%d\n", c, t }' match.log || true
+      exit "$status"
     '';
   };
   environment = ''
