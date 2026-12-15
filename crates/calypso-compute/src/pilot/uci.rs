@@ -87,7 +87,7 @@ pub(super) fn read_xl(
     let mut d = Dispatch::new(client, Size::Xl)?;
     let layout = layout(d.size);
     let (master, saved, roots) = if let Some(path) = state {
-        let (values, k, roots) = checkpoint::read_masters(path)?;
+        let (values, k, roots, ..) = checkpoint::read_masters(path)?;
         (d.upload(values)?, k, roots)
     } else {
         let offsets = d.upload(layout.offsets.clone())?;
