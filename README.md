@@ -816,10 +816,17 @@ control its `UCI_Elo` is calibrated at (anchored to CCRL 40/4, see the
 `120+1`). Routine checks use `10+0.1` with 10 pairs per depth, so their
 absolute numbers are approximate and only the trend counts; the
 calibrated `120+1` check is for the final decision.
-Calypso gets a day plus a minute per move and never needs it. Concurrency
-defaults to 6 games. The result lines (wins, draws, losses, points and Elo
-difference with a 95% interval) go to stdout, the games to `match.pgn`
-and all engine traffic to `match.log` (about 0.5 GB per 400 games).
+Calypso gets 120 s per move and never needs it. If a Calypso engine dies
+(for example out of card memory in a long game), it loses that game after at
+most 120 s, fastchess restarts it (`-recover`) and the match goes on. The
+last line, `match: calypso crashes=<n> time_losses=<m>`, counts these
+losses; any nonzero count biases the result against Calypso. `match` exits
+with fastchess's code. Concurrency defaults to 6 games. At four visits
+`train uci` holds about 66 MiB of card memory per ply of the game, so on a
+32 GB card use concurrency 1 at four or more visits. The result lines
+(wins, draws, losses, points and Elo difference with a 95% interval) go
+to stdout, the games to `match.pgn` and all engine traffic to `match.log`
+(about 0.5 GB per 400 games).
 Calypso uses CUDA device 0: run matches on a card the training run does
 not use. Each move reads the move history of the game so far, then runs
 the rest of the model on the current board only, so an engine's card
