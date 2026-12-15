@@ -640,7 +640,7 @@ the last sealed cursor before resuming.
 private directory and list for probes. The caller verifies every file first.
 
 ```text
-train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...] [qkclip=<cap>] [env=<file>]
+train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...] [qkclip=<cap>] [skipnorm=<cap>] [env=<file>]
 ```
 
 Use a positive, finite rate multiplier. Set the physical pass limit to
@@ -772,8 +772,9 @@ attempts that are multiples of 8; other rows leave it empty.
 `gain_rms` gives each middle block's attention and feed-forward norm gain
 RMS after the update, in block order. `log_z` is the mean log-sum-exp of
 the 20,480 move scores over the update's decisions at its drawn depth.
-Saves before them have no such columns. `skipped=1` leaves losses,
-gradient norm and these columns empty. Time feed, passes and
+Saves before them have no such columns. A veto (`skipped=1`) leaves
+losses, gradient norm and these columns empty; a `SKIPNORM` skip leaves
+only `gain_rms` empty. Time feed, passes and
 optimizer separately; the last update row's `save_ms` covers scoring
 through state sync. Each save logs mean milliseconds per attempt for that
 segment, from game feed through the checked update. Use wall time for
@@ -891,6 +892,13 @@ Write `env` privately (root, mode 0600), one `NAME=value` per line:
   above the cap gets its Q and K weights each scaled by sqrt(cap / peak)
   (QK-Clip, as in MuonClip of [Kimi K2](https://arxiv.org/abs/2507.20534));
   the next sampled `qk_max` shows it.
+- `SKIPNORM`: optional cap such as `10` on an update's pre-clip `norm`,
+  passed as `skipnorm=` and re-read at each save like `QKCLIP`, with the
+  same restart warning. Unset is off and no save records it. An update
+  above the cap is skipped like a veto (no optimizer step or QK-Clip; its
+  games count as skipped, `skipped=1`) but keeps its loss, norm and
+  stability columns and logs `skipped attempt=<n> visits=<d> norm=<x>
+  in:<a> fin:<b> out:<c>`. It does not count toward the veto limit.
 - `CAP_GB`: reserve on `/data` in whole GiB, at least 10. Download only with that
   much plus 4 GiB free, over 100 GiB free and under 90% used.
 
