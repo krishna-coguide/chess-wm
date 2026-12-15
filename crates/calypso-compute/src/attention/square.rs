@@ -586,17 +586,8 @@ pub(crate) fn attn_square(
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
         let mut a = Array::<f32>::new(32usize);
-        probe += scores(
-            q,
-            k,
-            v,
-            first,
-            width,
-            stage.as_mut_slice(),
-            &landed,
-            slots.as_slice(),
-            &mut a,
-        );
+        scores(q, k, v, first, width, stage.as_mut_slice(), &landed, &mut a);
+        probe += shift_rows(&mut a, slots.as_slice());
         probe += softmax_rows(&mut a);
         probe += read(
             &a,
@@ -615,7 +606,8 @@ pub(crate) fn attn_square(
 }
 
 // Map bank heads add half their map entry and keep a compact copy of it
-// for backward. Later routes overwrite the map in place.
+// for backward. Later routes overwrite the map in place. With `peak`, qk
+// gets each cube's largest |Q·K|/8 (logging only).
 #[cube(launch, no_contraction)]
 pub(crate) fn attn_square_map(
     q: &[u16],
@@ -628,7 +620,9 @@ pub(crate) fn attn_square_map(
     peaks: &mut [f32],
     failures: &mut [u32],
     bad: &mut [u32],
+    qk: &mut [f32],
     #[comptime] bank: usize,
+    #[comptime] peak: bool,
 ) {
     let heads = shift.len() / OFFSETS;
     let width = heads * CHANNELS;
@@ -641,22 +635,17 @@ pub(crate) fn attn_square_map(
     let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     table(shift, head, slots.as_mut_slice());
     let mut probe = 0.0f32;
+    let mut top = 0.0f32;
     let mut board = CUBE_POS / heads;
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
         let base = row_base(first, width);
         let mut a = Array::<f32>::new(32usize);
-        probe += scores(
-            q,
-            k,
-            v,
-            first,
-            width,
-            stage.as_mut_slice(),
-            &landed,
-            slots.as_slice(),
-            &mut a,
-        );
+        scores(q, k, v, first, width, stage.as_mut_slice(), &landed, &mut a);
+        if comptime!(peak) {
+            top = qk_top(&a, top);
+        }
+        probe += shift_rows(&mut a, slots.as_slice());
         if biased {
             bias_rows(&mut a, map, base, width);
             let target = row_base(board * KEYS * WIDTH + head * CHANNELS % WIDTH, WIDTH);
@@ -676,6 +665,9 @@ pub(crate) fn attn_square_map(
             part,
         );
         board += stripes;
+    }
+    if comptime!(peak) {
+        store_top(top, qk);
     }
     report(invalid(probe), bad, UNITS);
 }
@@ -697,7 +689,9 @@ pub(crate) fn attn_square_route(
     peaks: &mut [f32],
     failures: &mut [u32],
     bad: &mut [u32],
+    qk: &mut [f32],
     #[comptime] bank: usize,
+    #[comptime] peak: bool,
 ) {
     let heads = shift.len() / OFFSETS;
     let width = heads * CHANNELS;
@@ -710,23 +704,18 @@ pub(crate) fn attn_square_route(
     let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     table(shift, head, slots.as_mut_slice());
     let mut probe = 0.0f32;
+    let mut top = 0.0f32;
     let mut board = CUBE_POS / heads;
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
         let base = row_base(first, width);
         let target = row_base(board * KEYS * WIDTH + head * CHANNELS % WIDTH, WIDTH);
         let mut a = Array::<f32>::new(32usize);
-        probe += scores(
-            q,
-            k,
-            v,
-            first,
-            width,
-            stage.as_mut_slice(),
-            &landed,
-            slots.as_slice(),
-            &mut a,
-        );
+        scores(q, k, v, first, width, stage.as_mut_slice(), &landed, &mut a);
+        if comptime!(peak) {
+            top = qk_top(&a, top);
+        }
+        probe += shift_rows(&mut a, slots.as_slice());
         if biased {
             probe += store_centered(&a, sc, target);
             bias_rows(&mut a, map, base, width);
@@ -749,6 +738,9 @@ pub(crate) fn attn_square_route(
             part,
         );
         board += stripes;
+    }
+    if comptime!(peak) {
+        store_top(top, qk);
     }
     report(invalid(probe), bad, UNITS);
 }
@@ -782,17 +774,8 @@ pub(crate) fn attn_square_prepare(
         let first = board * KEYS * width + head * CHANNELS;
         let base = row_base(first, width);
         let mut a = Array::<f32>::new(32usize);
-        probe += scores(
-            q,
-            k,
-            v,
-            first,
-            width,
-            stage.as_mut_slice(),
-            &landed,
-            slots.as_slice(),
-            &mut a,
-        );
+        scores(q, k, v, first, width, stage.as_mut_slice(), &landed, &mut a);
+        probe += shift_rows(&mut a, slots.as_slice());
         let mut t = Array::<f32>::new(32usize);
         probe += centered_tanh(&a, &mut t);
         probe += store_bf16(&t, map, base, width);
@@ -814,7 +797,7 @@ pub(crate) fn attn_square_prepare(
     report(invalid(probe), bad, UNITS);
 }
 
-// Panels Q, K, V. Shifted scores of one board; V keeps landing meanwhile.
+// Panels Q, K, V. Unshifted scores Q·K of one board; V keeps landing meanwhile.
 #[cube]
 fn scores(
     q: &[u16],
@@ -824,9 +807,8 @@ fn scores(
     width: usize,
     stage: &mut [u16],
     landed: &Barrier,
-    slots: &[f32],
     a: &mut Array<f32>,
-) -> f32 {
+) {
     fill(q, first, width, &mut stage[0..PADDED]);
     fill(k, first, width, &mut stage[PADDED..2 * PADDED]);
     landed.commit_copy_async();
@@ -840,7 +822,26 @@ fn scores(
         false,
         false,
     );
-    return shift_rows(a, slots);
+}
+
+// Logging only: the running largest |Q·K|/8 before displacement and map
+// bias, from the scores shift_rows reads next.
+#[cube]
+fn qk_top(a: &Array<f32>, mut top: f32) -> f32 {
+    #[unroll]
+    for i in 0..32usize {
+        top = top.max((a[i] / 8.0).abs());
+    }
+    return top;
+}
+
+// Unit zero writes the cube's largest |Q·K|/8.
+#[cube]
+fn store_top(top: f32, qk: &mut [f32]) {
+    let (top, _) = share(top, 0u32, UNITS);
+    if UNIT_POS == 0 {
+        qk[CUBE_POS] = top;
+    }
 }
 
 #[cube]
@@ -1227,8 +1228,9 @@ mod tests {
     use super::*;
     use crate::test_support::{self, BUFFER};
 
-    // Every kernel as launched: 128 units, four planes, bank 1.
-    fn kernels() -> [KernelDefinition; 8] {
+    // Every kernel as launched: 128 units, four planes, bank 1, map and
+    // route with and without score peaks.
+    fn kernels() -> [KernelDefinition; 10] {
         let setup = || test_support::setup(128);
         let (settings, device, target) = setup();
         let forward = attn_square::AttnSquare::new(
@@ -1243,7 +1245,12 @@ mod tests {
         let (settings, device, target) = setup();
         let map = attn_square_map::AttnSquareMap::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-            BUFFER, BUFFER, BUFFER, 1,
+            BUFFER, BUFFER, BUFFER, BUFFER, 1, true,
+        );
+        let (settings, device, target) = setup();
+        let map_plain = attn_square_map::AttnSquareMap::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+            BUFFER, BUFFER, BUFFER, BUFFER, 1, false,
         );
         let (settings, device, target) = setup();
         let map_backward = attn_square_map_backward::AttnSquareMapBackward::new(
@@ -1253,7 +1260,12 @@ mod tests {
         let (settings, device, target) = setup();
         let route = attn_square_route::AttnSquareRoute::new(
             settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
-            BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1,
+            BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1, true,
+        );
+        let (settings, device, target) = setup();
+        let route_plain = attn_square_route::AttnSquareRoute::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+            BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 1, false,
         );
         let (settings, device, target) = setup();
         let route_backward = attn_square_route_backward::AttnSquareRouteBackward::new(
@@ -1274,8 +1286,10 @@ mod tests {
             define_kernel(&forward).unwrap(),
             define_kernel(&backward).unwrap(),
             define_kernel(&map).unwrap(),
+            define_kernel(&map_plain).unwrap(),
             define_kernel(&map_backward).unwrap(),
             define_kernel(&route).unwrap(),
+            define_kernel(&route_plain).unwrap(),
             define_kernel(&route_backward).unwrap(),
             define_kernel(&prepare).unwrap(),
             define_kernel(&prepare_backward).unwrap(),
@@ -1311,14 +1325,16 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn lowers_board_products_to_sm120() {
-        use BufferIOAttr::{ReadOnly, WriteOnly};
+        use BufferIOAttr::{Dead, ReadOnly, WriteOnly};
 
         let [
             forward,
             backward,
             map,
+            map_plain,
             map_backward,
             route,
+            route_plain,
             route_backward,
             prepare,
             prepare_backward,
@@ -1337,12 +1353,23 @@ mod tests {
                 [read.as_slice(), &[ReadOnly], &scanned, &[WriteOnly; 4]].concat(),
             ),
             (
-                "attn_square_map bank=1",
+                "attn_square_map bank=1 peak",
                 map,
                 [
                     read.as_slice(),
                     &[ReadOnly, WriteOnly, WriteOnly],
+                    &[WriteOnly; 4],
+                ]
+                .concat(),
+            ),
+            (
+                "attn_square_map bank=1",
+                map_plain,
+                [
+                    read.as_slice(),
+                    &[ReadOnly, WriteOnly, WriteOnly],
                     &[WriteOnly; 3],
+                    &[Dead],
                 ]
                 .concat(),
             ),
@@ -1352,14 +1379,27 @@ mod tests {
                 [read.as_slice(), &[ReadOnly; 2], &scanned, &[WriteOnly; 5]].concat(),
             ),
             (
-                "attn_square_route bank=1",
+                "attn_square_route bank=1 peak",
                 route,
                 [
                     read.as_slice(),
                     &[ReadOnly],
                     &[WriteOnly; 3],
                     &[WriteOnly],
+                    &[WriteOnly; 4],
+                ]
+                .concat(),
+            ),
+            (
+                "attn_square_route bank=1",
+                route_plain,
+                [
+                    read.as_slice(),
+                    &[ReadOnly],
                     &[WriteOnly; 3],
+                    &[WriteOnly],
+                    &[WriteOnly; 3],
+                    &[Dead],
                 ]
                 .concat(),
             ),

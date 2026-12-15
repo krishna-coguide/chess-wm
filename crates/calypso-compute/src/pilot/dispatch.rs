@@ -28,6 +28,9 @@ pub(crate) struct Dispatch {
     pub(crate) client: Client,
     pub(crate) size: Size,
     pub(super) first_root: u32,
+    // Logging only: while Some, middle attention launches also keep each
+    // cube's largest |Q·K|/8 here, in launch order.
+    pub(super) peaks: Option<Vec<TensorHandle>>,
     writes: Vec<Handle>,
     statuses: Vec<(TensorHandle, Option<u32>)>,
     slab: Option<(TensorHandle, usize)>,
@@ -119,6 +122,7 @@ impl Dispatch {
             client: client.clone(),
             size,
             first_root: 0,
+            peaks: None,
             writes: Vec::new(),
             statuses: Vec::new(),
             slab: None,

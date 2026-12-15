@@ -222,6 +222,7 @@ fn pilot_square(client: Client) {
             [STRIPES, BOARDS, BOARDS, BOARDS].map(|n| trial.upload(vec![f32::NAN; n * N]));
         let grad = trial.upload(vec![0.0f32; SHIFTS]);
         let [by, bd] = [(); 2].map(|()| trial.status(4 * STRIPES, 1, 1));
+        let qk = trial.upload(vec![0.0f32; 4 * STRIPES]);
         let [fp, bp] = [2, 6].map(|scans| trial.upload(vec![f32::NAN; scans * 4 * BOARDS]));
         let [ff, bf] = [2, 6].map(|scans| trial.upload(vec![7u32; scans * 4 * BOARDS]));
         let bg = trial.status(SHIFTS, 1, 1);
@@ -276,7 +277,9 @@ fn pilot_square(client: Client) {
                 arg(&fp),
                 arg(&ff),
                 arg(&by),
+                arg(&qk),
                 0,
+                false,
             );
             square::attn_square_route_backward::launch(
                 &client,
@@ -315,7 +318,9 @@ fn pilot_square(client: Client) {
                 arg(&fp),
                 arg(&ff),
                 arg(&by),
+                arg(&qk),
                 0,
+                false,
             );
             square::attn_square_map_backward::launch(
                 &client,
