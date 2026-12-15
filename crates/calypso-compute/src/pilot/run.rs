@@ -501,9 +501,12 @@ fn weighted(pools: Vec<(u64, u32)>) -> Option<Vec<(u64, u32)>> {
 /// four, the last nonzero). A fresh run needs them; a resume without them
 /// keeps the saved weights. Each game comes from a pool drawn by `pools`
 /// weights: (stage, weight) pairs, needed when no weights are saved, else
-/// kept as saved. At each save `reread` may give new depth and pool weights
-/// (None: no source; an invalid or missing value keeps the old one): the save
-/// records them and the run continues as a resume from it would. The caller
+/// kept as saved. `qkclip` caps each tied middle block's sampled |Q·K|/8 by
+/// QK-Clip after the update; None is off. No save records it. At
+/// each save `reread` may give new depth and pool weights (None: no source;
+/// an invalid or missing value keeps the old one) and a new cap (None: off;
+/// an error keeps the old one): the save records the weights and the run
+/// continues as a resume from it would. The caller
 /// owns the working directory, device, Unix millisecond clock, one-minute
 /// wait, memory checks and startup report.
 pub fn read_write_run(
@@ -516,9 +519,14 @@ pub fn read_write_run(
     until: RunLimit,
     depths: Option<Vec<u32>>,
     pools: Option<Vec<(u64, u32)>>,
+    mut qkclip: Option<f32>,
     clock: impl Fn() -> u64,
     wait: impl Fn(),
-    reread: impl Fn() -> Option<(Option<Vec<u32>>, Option<Vec<(u64, u32)>>)>,
+    reread: impl Fn() -> Option<(
+        Option<Vec<u32>>,
+        Option<Vec<(u64, u32)>>,
+        Result<Option<f32>, ErrorKind>,
+    )>,
     memory: impl Fn(bool) -> io::Result<()>,
     report: impl Fn(String),
 ) -> io::Result<String> {
@@ -578,6 +586,7 @@ pub fn read_write_run(
     let pools = pools.unwrap_or_else(|| std::mem::take(&mut p.pools));
     p.pools = weighted(pools).ok_or(ErrorKind::InvalidInput)?;
     let mut mix = listed(&p.pools);
+    let cap = |tau: Option<f32>| tau.map_or_else(|| String::from("off"), |t| t.to_string());
     let mut list = parse_list(&mut p, text)?;
     if !p.cursors.iter().all(|c| {
         let f = list.files.get(c.file);
@@ -595,11 +604,12 @@ pub fn read_write_run(
     d.read_totals()?;
     let (width, h, blocks, pairs, main) = d.size.shape();
     report(format!(
-        "XL D={width} H={h} heads={}/{} blocks={blocks}/{}/{blocks} values={} pass_roots={pass} update_moves={update} multiplier={multiplier} previous={old} depths={weights} previous_depths={previous_depths} pools={mix} previous_pools={previous_pools}",
+        "XL D={width} H={h} heads={}/{} blocks={blocks}/{}/{blocks} values={} pass_roots={pass} update_moves={update} multiplier={multiplier} previous={old} depths={weights} previous_depths={previous_depths} pools={mix} previous_pools={previous_pools} qkclip={}",
         width / 64,
         h / 64,
         pairs.strict_mul(2),
-        state.layout.values
+        state.layout.values,
+        cap(qkclip)
     ));
     memory(true)?;
     let mut pools = fresh(&p);
@@ -647,7 +657,10 @@ pub fn read_write_run(
             let skipped = u8::from(outcome.is_none());
             let (loss, norm, tail) = if let Some((gradient, mean, norm, losses, diag)) = outcome {
                 drop(model);
-                model = d.read_update(&mut state, gradient, scale, multiplier)?;
+                let clips = qkclip.map_or_else(Vec::new, |tau| {
+                    qk_clips(&diag.peaks, &state.layout, d.size, tau)
+                });
+                model = d.read_update(&mut state, gradient, scale, multiplier, &clips)?;
                 let gains = d.read_gains(&model)?;
                 p.trained = p.trained.strict_add(games);
                 p.moves = p.moves.strict_add(moves);
@@ -770,7 +783,15 @@ pub fn read_write_run(
                 String::new()
             };
             let mut change = String::new();
-            if let Some((new_depths, new_pools)) = reread() {
+            if let Some((new_depths, new_pools, new_qkclip)) = reread() {
+                let tau = new_qkclip.unwrap_or_else(|_| {
+                    report(String::from("qkclip kept an invalid value"));
+                    qkclip
+                });
+                if tau != qkclip {
+                    change = format!(" qkclip={}->{}", cap(qkclip), cap(tau));
+                    qkclip = tau;
+                }
                 let new_depths = new_depths.filter(|w| drawable(w));
                 let new_pools = new_pools.and_then(weighted);
                 if new_depths.is_none() || new_pools.is_none() {
@@ -780,7 +801,8 @@ pub fn read_write_run(
                 let new_pools = new_pools.unwrap_or_else(|| p.pools.clone());
                 if (&new_depths, &new_pools) != (&depths, &p.pools) {
                     let (now_depths, now_mix) = (shown(&new_depths), listed(&new_pools));
-                    change = format!(" depths={weights}->{now_depths} pools={mix}->{now_mix}");
+                    change =
+                        format!("{change} depths={weights}->{now_depths} pools={mix}->{now_mix}");
                     (depths, p.pools, weights, mix) = (new_depths, new_pools, now_depths, now_mix);
                     // Games drawn with the old weights past the committed
                     // cursors are read again, as a resume from this save does.

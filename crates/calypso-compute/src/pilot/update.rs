@@ -242,7 +242,38 @@ fn muon_finish(
     report(invalid(value) || invalid(next), bad, UNITS);
 }
 
+// One exact FP32 product per weight.
+#[cube(launch, no_contraction)]
+fn rescale(weight: &mut [f32], s: f32) {
+    weight[ABSOLUTE_POS] *= s;
+}
+
 impl Dispatch {
+    // Scales whole master groups after an update, before the refresh. The
+    // optimizer moments stay as they are.
+    pub(super) fn scale_groups(
+        &mut self,
+        state: &Training,
+        scales: &[(usize, f32)],
+    ) -> io::Result<()> {
+        for &(group, s) in scales {
+            let [start, n] = [0, 1].map(|i| {
+                let word = state.layout.offsets[group.strict_mul(2).strict_add(i)];
+                usize::try_from(word).expect("model offsets fit in usize")
+            });
+            let w = self.view::<f32>(&state.master, start, n)?;
+            self.write(&w);
+            rescale::launch(
+                &self.client,
+                grid(n / UNITS)?,
+                CubeDim::new_1d(threads(UNITS)),
+                arg(&w),
+                s,
+            );
+        }
+        return Ok(());
+    }
+
     // Batched BF16 products of equal-shape matrices with FP32 sums.
     fn muon_product(
         &mut self,
@@ -491,6 +522,9 @@ mod tests {
             define_kernel(&kernel).unwrap(),
             &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
         );
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = rescale::Rescale::new(settings, device, target, BUFFER, ());
+        compile(define_kernel(&kernel).unwrap(), &[ReadWrite]);
 
         // Short and long axes of every Pilot and XL hidden shape.
         for (rows, width) in [

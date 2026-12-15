@@ -42,7 +42,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
             (path, Some(reserved), Some(prior), None)
         }
         [cmd, action, path, data, rate, pass, update, rest @ ..]
-            if cmd == "xl" && action == "run" && rest.len() <= 4 =>
+            if cmd == "xl" && action == "run" && rest.len() <= 5 =>
         {
             let number = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).ok_or(bad);
             let rate = rate.to_str().ok_or(bad)?.parse::<f64>().map_err(|_| bad)?;
@@ -51,6 +51,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
             let mut stop = RunLimit::Open;
             let mut depths = None;
             let mut pools = None;
+            let mut qkclip = None;
             let mut env_file = None;
             let weight = |w: &str| w.parse::<u32>().map_err(|_| bad);
             // `S<k>:<weight>`
@@ -62,6 +63,10 @@ fn run(args: &[OsString]) -> io::Result<()> {
             };
             let depths_of = move |list: &str| list.split(',').map(weight).collect::<Result<_, _>>();
             let pools_of = move |list: &str| list.split(',').map(pool).collect::<Result<_, _>>();
+            let cap = move |tau: &str| {
+                let tau = tau.parse::<f32>().ok();
+                tau.filter(|t| t.is_finite() && *t > 0.0).ok_or(bad)
+            };
             for arg in rest {
                 let text = arg.to_str().ok_or(bad)?;
                 let open = matches!(stop, RunLimit::Open);
@@ -70,6 +75,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                         depths = Some(depths_of(weights)?);
                     }
                     Some(("pools", list)) if pools.is_none() => pools = Some(pools_of(list)?),
+                    Some(("qkclip", tau)) if qkclip.is_none() => qkclip = Some(cap(tau)?),
                     Some(("env", file)) if env_file.is_none() => env_file = Some(file),
                     Some(("decay", d)) if open => stop = RunLimit::Decay(number(d)?),
                     None if open => stop = RunLimit::Stop(number(text)?),
@@ -85,7 +91,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
             {
                 return Err(bad.into());
             }
-            // The service env file's DEPTHS= and POOLS= lines, read at each save.
+            // The service env file's DEPTHS=, POOLS= and QKCLIP= lines, read at each save.
             let reread = move || {
                 let text = std::fs::read_to_string(env_file?).unwrap_or_default();
                 // The last line wins, as in systemd's EnvironmentFile.
@@ -93,13 +99,14 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 Some((
                     value("DEPTHS=").and_then(|w| depths_of(w).ok()),
                     value("POOLS=").and_then(|p| pools_of(p).ok()),
+                    value("QKCLIP=").map(cap).transpose(),
                 ))
             };
             (
                 path,
                 Some(data),
                 None,
-                Some((rate, roots, moves, stop, depths, pools, reread)),
+                Some((rate, roots, moves, stop, depths, pools, qkclip, reread)),
             )
         }
         _ => return Err(bad.into()),
@@ -161,7 +168,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     memory,
                 );
             }
-            if let Some((rate, roots, moves, stop, depths, pools, reread)) = xl {
+            if let Some((rate, roots, moves, stop, depths, pools, qkclip, reread)) = xl {
                 return calypso_compute::read_write_run(
                     &client,
                     sample,
@@ -172,6 +179,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     stop,
                     depths,
                     pools,
+                    qkclip,
                     || {
                         let now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)

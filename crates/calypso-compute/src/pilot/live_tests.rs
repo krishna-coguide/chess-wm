@@ -296,7 +296,7 @@ fn check_update(d: &mut Dispatch) {
             .gradient_norm(&state.layout, &state.offsets, &values)
             .unwrap();
         d.read_totals().unwrap();
-        d.read_update(&mut state, Gradient { values, total }, 1.0, 1.0)
+        d.read_update(&mut state, Gradient { values, total }, 1.0, 1.0, &[])
             .unwrap();
         assert_eq!(state.step, step);
         // Same moment and Adam bounds as update::tests. The Muon rate and
@@ -599,6 +599,77 @@ fn step() {
     });
 }
 
+// One visit: no middle block's input depends on its own weights. A scale of
+// exactly 1/2 commutes with the BF16 casts, the NVFP4 global scale and the
+// FP32 sums, so the clipped block's peak is exactly tau = peak / 4.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn qk_clip() {
+    check(|d| {
+        let state = initial_training(d);
+        let peaks = |d: &mut Dispatch| {
+            let model = d.read_model(&state.layout, &state.master).unwrap();
+            let mut input = "e2e4 e7e5 g1f3 b8c6\nd2d4 d7d5\n".as_bytes();
+            let batch = read_batch(&mut input, &mut None, 2, BATCH_ROOTS)
+                .unwrap()
+                .unwrap();
+            d.peaks = Some(Vec::new());
+            d.forward(&model, batch, 1).unwrap();
+            let found = d.peaks.take().unwrap();
+            d.read_totals().unwrap();
+            let top = |qk| {
+                d.read_values(qk)
+                    .unwrap()
+                    .into_iter()
+                    .fold(0.0f32, f32::max)
+            };
+            found.iter().map(top).collect::<Vec<_>>()
+        };
+        let before = d.read_values(&state.master).unwrap();
+        let old = peaks(d);
+        let top = old.iter().copied().fold(0.0f32, f32::max);
+        d.scale_groups(&state, &qk_clips(&old, &state.layout, d.size, top))
+            .unwrap();
+        let same = d.read_values(&state.master).unwrap();
+        assert!(
+            before
+                .iter()
+                .zip(&same)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+
+        let last = old.len().strict_sub(1);
+        let tau = old[last] / 4.0;
+        let mut only = vec![0.0f32; last];
+        only.push(old[last]);
+        let clips = qk_clips(&only, &state.layout, d.size, tau);
+        assert_eq!(clips.len(), 2);
+        d.scale_groups(&state, &clips).unwrap();
+        d.sync_writes().unwrap();
+        let after = d.read_values(&state.master).unwrap();
+        let (groups, _) = state.layout.offsets.as_chunks::<2>();
+        let scaled = clips.iter().map(|&(group, s)| {
+            assert_eq!(s.to_bits(), 0.5f32.to_bits());
+            let [start, n] = groups[group].map(|x| usize::try_from(x).unwrap());
+            start..start.strict_add(n)
+        });
+        let scaled = scaled.collect::<Vec<_>>();
+        for (i, (a, b)) in (0..).zip(before.iter().zip(&after)) {
+            let expected = if scaled.iter().any(|r| r.contains(&i)) {
+                a * 0.5
+            } else {
+                *a
+            };
+            assert_eq!(b.to_bits(), expected.to_bits(), "{i}");
+        }
+        let new = peaks(d);
+        for (b, (x, y)) in (0..).zip(old.iter().zip(&new)) {
+            let expected = if b == last { tau } else { *x };
+            assert_eq!(y.to_bits(), expected.to_bits(), "{b}: {x} -> {y}");
+        }
+    });
+}
+
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn uci() {
@@ -736,7 +807,7 @@ fn time_xl_updates(roots: u32) {
                 .expect("XL update vetoed");
             let split = SystemTime::now();
             drop(model);
-            model = d.read_update(&mut state, gradient, 1.0, 1.0).unwrap();
+            model = d.read_update(&mut state, gradient, 1.0, 1.0, &[]).unwrap();
             let end = SystemTime::now();
             assert!(loss.is_finite(), "attempt {attempt}");
             if attempt <= WARMUP {
