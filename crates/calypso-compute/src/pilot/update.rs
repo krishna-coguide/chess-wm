@@ -242,6 +242,42 @@ fn muon_finish(
     report(invalid(value) || invalid(next), bad, UNITS);
 }
 
+// MuonH (Hyperball, arXiv 2606.16899) at the norm before the step: each
+// matrix of `offsets` goes back to the squared norm `radius` that norm_sum
+// read before it, summed in the same order, so an unchanged matrix keeps
+// scale 1 exactly. Unit zero adds |scale - 1| to the matrix's drift slot.
+#[cube(launch, no_contraction)]
+fn muon_sphere(
+    weight: &mut [f32],
+    offsets: &[u32],
+    radius: &[f32],
+    drift: &mut [f32],
+    bad: &mut [u32],
+) {
+    let start = usize::cast_from(offsets[2 * CUBE_POS]);
+    let n = usize::cast_from(offsets[2 * CUBE_POS + 1]);
+    let mut sum = 0.0f32;
+    let mut i = ABSOLUTE_POS % REDUCE;
+    while i < n {
+        let x = weight[start + i];
+        sum += x * x;
+        i += REDUCE;
+    }
+    let s = (radius[CUBE_POS] / cube_sum(sum, REDUCE)).sqrt();
+    let mut failed = invalid(s);
+    let mut i = ABSOLUTE_POS % REDUCE;
+    while i < n {
+        let x = weight[start + i] * s;
+        weight[start + i] = x;
+        failed = failed || invalid(x);
+        i += REDUCE;
+    }
+    if UNIT_POS == 0 {
+        drift[CUBE_POS] += (s - 1.0).abs();
+    }
+    report(failed, bad, REDUCE);
+}
+
 // One exact FP32 product per weight.
 #[cube(launch, no_contraction)]
 fn rescale(weight: &mut [f32], s: f32) {
@@ -334,12 +370,15 @@ impl Dispatch {
     }
 
     // Mutations are disposable until the caller checks read_totals after refresh.
+    // With `sphere`, a drift slot per hidden matrix, MuonH keeps every hidden
+    // matrix at its norm before the step.
     pub(super) fn update(
         &mut self,
         state: &mut Training,
         accumulated: Gradient,
         step: u32,
         scale: f64,
+        sphere: Option<&TensorHandle>,
     ) -> io::Result<()> {
         let layout = &state.layout;
         let weights = &state.master;
@@ -353,9 +392,34 @@ impl Dispatch {
         let step = i32::try_from(step).map_err(io::Error::other)?;
         let reduce = CubeDim::new_1d(threads(REDUCE));
         let units = CubeDim::new_1d(threads(UNITS));
-        let decay = match self.size {
-            Size::Pilot => 0.0,
-            Size::Xl => 0.01,
+        let sphere = match sphere {
+            Some(drift) => {
+                let spans = layout.hidden.iter().flat_map(|&(i, o, matrices, start)| {
+                    let n = i.strict_mul(o);
+                    (0..matrices).flat_map(move |m| [start.strict_add(m.strict_mul(n)), n])
+                });
+                let spans = spans.map(|x| u32::try_from(x).expect("model offsets fit in u32"));
+                let spans = self.upload(spans.collect::<Vec<_>>())?;
+                let count = spans.shape()[0] / 2;
+                let radius = self.empty::<f32>(count)?;
+                let bad = self.bad(count)?;
+                norm_sum::launch(
+                    &self.client,
+                    grid(count)?,
+                    reduce,
+                    arg(weights),
+                    arg(&spans),
+                    arg(&radius),
+                    arg(&bad),
+                );
+                Some((drift, spans, radius))
+            }
+            None => None,
+        };
+        // On the sphere decay is a first-order no-op (HyperP, arXiv 2603.28743).
+        let decay = match (self.size, &sphere) {
+            (Size::Xl, None) => 0.01,
+            _ => 0.0,
         };
         for &(i, o, matrices, start) in &layout.hidden {
             let eta = rate(self.size, &Group::Hidden(i, o), scale);
@@ -428,6 +492,21 @@ impl Dispatch {
                     );
                 }
             }
+        }
+        if let Some((drift, spans, radius)) = sphere {
+            let count = radius.shape()[0];
+            let bad = self.bad(count)?;
+            self.write(drift);
+            muon_sphere::launch(
+                &self.client,
+                grid(count)?,
+                reduce,
+                arg(weights),
+                arg(&spans),
+                arg(&radius),
+                input::<f32>(drift, count)?,
+                arg(&bad),
+            );
         }
 
         let n = layout.values.strict_sub(layout.adam);
@@ -521,6 +600,14 @@ mod tests {
         compile(
             define_kernel(&kernel).unwrap(),
             &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+        let (settings, device, target) = setup(threads(REDUCE));
+        let kernel = muon_sphere::MuonSphere::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadWrite, ReadOnly, ReadOnly, ReadWrite, WriteOnly],
         );
         let (settings, device, target) = setup(threads(UNITS));
         let kernel = rescale::Rescale::new(settings, device, target, BUFFER, ());

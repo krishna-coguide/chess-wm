@@ -640,7 +640,7 @@ the last sealed cursor before resuming.
 private directory and list for probes. The caller verifies every file first.
 
 ```text
-train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...] [qkclip=<cap>] [skipnorm=<cap>] [env=<file>]
+train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...] [qkclip=<cap>] [skipnorm=<cap>] [sphere=on] [env=<file>]
 ```
 
 Use a positive, finite rate multiplier. Set the physical pass limit to
@@ -934,6 +934,15 @@ Write `env` privately (root, mode 0600), one `NAME=value` per line:
   games count as skipped, `skipped=1`) but keeps its loss, norm and
   stability columns and logs `skipped attempt=<n> visits=<d> norm=<x>
   in:<a> fin:<b> out:<c>`. It does not count toward the veto limit.
+- `SPHERE`: optional `on`, passed as `sphere=on` and re-read at each save
+  like `QKCLIP`, with the same restart warning. Unset is off and no save
+  records it. On, each Muon matrix goes back to its Frobenius norm from
+  before every step, and Muon has no decay (MuonH of
+  [Hyperball](https://arxiv.org/abs/2606.16899)): the weights do not change
+  at the switch, and the relative step stops shrinking as weights grow.
+  QK-Clip still scales Q and K after it. Each save then logs
+  `sphere_projected=<n> sphere_drift=<x>`: the matrix updates projected
+  since the last save and their mean |scale − 1|.
 - `CAP_GB`: reserve on `/data` in whole GiB, at least 10. Download only with that
   much plus 4 GiB free, over 100 GiB free and under 90% used.
 

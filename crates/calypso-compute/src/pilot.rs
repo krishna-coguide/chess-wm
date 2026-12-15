@@ -1146,9 +1146,10 @@ impl Dispatch {
         factor: f64,
         multiplier: f64,
         clips: &[(usize, f32)],
+        sphere: Option<&TensorHandle>,
     ) -> io::Result<Model<Projection>> {
         let step = state.step.strict_add(1);
-        self.update(state, gradient, step, factor * multiplier)?;
+        self.update(state, gradient, step, factor * multiplier, sphere)?;
         self.scale_groups(state, clips)?;
         // The entire candidate is disposable until every stage, including
         // regeneration of both packed weight orientations, has passed.
@@ -1170,7 +1171,7 @@ impl Dispatch {
             .read_accumulation(state, &model, vec![batch], attempt, depth)?
             .ok_or(ErrorKind::InvalidData)?;
         drop(model);
-        let next = self.read_update(state, gradient, 1.0, 1.0, &[])?;
+        let next = self.read_update(state, gradient, 1.0, 1.0, &[], None)?;
         return Ok((next, depth, mean));
     }
 }
