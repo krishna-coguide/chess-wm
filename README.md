@@ -821,7 +821,9 @@ defaults to 6 games. The result lines (wins, draws, losses, points and Elo
 difference with a 95% interval) go to stdout, the games to `match.pgn`
 and all engine traffic to `match.log` (about 0.5 GB per 400 games).
 Calypso uses CUDA device 0: run matches on a card the training run does
-not use.
+not use. Each move reads the move history of the game so far, then runs
+the rest of the model on the current board only, so an engine's card
+memory barely grows with the length of the game.
 
 The illegal-choice check of the [XL run](#xl-run) also works offline on
 any `state`, at 1 to 4 visits over the first `<games>` games of a UCI game

@@ -545,7 +545,9 @@ impl Dispatch {
             arg(&board),
             arg(&bad),
         );
-        let n = roots.strict_mul(h);
+        // History covers every slot, boards may cover only the last roots.
+        let slots = bounds.shape()[0] / 2;
+        let n = slots.strict_mul(h);
         let time = self.empty::<u16>(n)?;
         let bad = self.bad(n / UNITS)?;
         history::launch(
@@ -553,8 +555,8 @@ impl Dispatch {
             grid(n / UNITS)?,
             CubeDim::new_1d(threads(UNITS)),
             input::<f32>(&model.events, h.strict_mul(EVENTS))?,
-            input::<u32>(events, roots.strict_mul(4))?,
-            input::<u32>(bounds, roots.strict_mul(2))?,
+            input::<u32>(events, slots.strict_mul(4))?,
+            input::<u32>(bounds, slots.strict_mul(2))?,
             arg(&time),
             arg(&bad),
         );

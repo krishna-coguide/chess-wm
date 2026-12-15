@@ -275,12 +275,14 @@ impl Dispatch {
         let (_, h, ..) = self.size.shape();
         let (slots, _) = bounds.as_chunks::<2>();
         let stride = questions.strict_mul(h);
-        let result = self.empty::<f32>(slots.len().strict_mul(stride))?;
-        let mut first = 0usize;
+        // Q may ask from the last slots only; keys always cover every slot.
+        let base = slots.len().strict_sub(q.shape()[0] / stride);
+        let result = self.empty::<f32>(q.shape()[0])?;
+        let mut first = base;
         while first < slots.len() {
             let (count, pitch) = slab(slots, h / CHANNELS, questions, first);
             let layout = self.upload(timeline(h, bounds, questions, first, count))?;
-            let start = first.strict_mul(stride);
+            let start = first.strict_sub(base).strict_mul(stride);
             let n = count.strict_mul(stride);
             let left = self.view::<u16>(q, start, n)?;
             let out = self.view::<f32>(&result, start, n)?;
@@ -388,7 +390,9 @@ impl Dispatch {
                     past: Option<&TensorHandle>|
          -> io::Result<_> {
             let questions = if past.is_some() { KEYS } else { 1 };
-            let rows = m.strict_mul(questions);
+            // Cross may read the boards of the last slots only.
+            let rows = x.shape()[0] / weights.gain.shape()[0];
+            let asking = rows / questions;
             let (norm, inv) = d.norm(x, &weights.gain, rows)?;
             let n = m.strict_mul(h);
             let kv = past.unwrap_or(&norm);
@@ -413,7 +417,10 @@ impl Dispatch {
                     arg(&q),
                     arg(&bad),
                 );
-                (q, d.upload(timeline(h, bounds, questions, 0, m))?)
+                (
+                    q,
+                    d.upload(timeline(h, bounds, questions, m.strict_sub(asking), asking))?,
+                )
             } else {
                 weights.q.check(&norm, m)?;
                 let q = d.empty::<f32>(n)?;
