@@ -63,7 +63,7 @@ let
       # stalls) per player that had either.
       awk -v name="$calypso" '$NF == name && /Player:/ { p = 1; next }
         p && /Timeouts:/ { t = $NF } p && /Crashed:/ { c = $NF; p = 0 }
-        END { printf "match: calypso crashes=%d time_losses=%d\n", c, t }' match.log
+        END { printf "match: calypso crashes=%d time_losses=%d\n", c, t }' match.log || true
       exit "$status"
     '';
   };
