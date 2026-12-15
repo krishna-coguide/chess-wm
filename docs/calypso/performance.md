@@ -570,14 +570,14 @@ including allocator and pinned host memory. Neither the estimate nor the
 synthetic `pilot::live_tests::step` proves fit, restart or learning.
 
 **XL in the same dispatcher.** The [larger layout](player.md#two-sizes)
-uses 127,612,176 weights. The last of three preparation blocks seeds
+uses 127,617,296 weights. The last of three preparation blocks seeds
 all sixteen maps. Each visit runs four pairs in order, each using
 only its own four-head bank. Of three finishing blocks only the last is
 wide. Native projections use matrix IDs 0–77 and tied visit codes 0–3;
 Pilot retains 0–17 and 1–3. Sum XL's four main-depth gradients in FP32
 as `((fourth + third) + second) + first`. The 100 hidden matrices now
 span eight shapes because the time FF no longer matches cross attention.
-FP32 masters and optimizer state take 1,023,311,040 bytes. The same ignored
+FP32 masters and optimizer state take 1,023,372,480 bytes. The same ignored
 forward and step tests include XL, not a measured training run.
 
 **What would the ignored GPU tests prove?** After the separate score check,

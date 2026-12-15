@@ -31,18 +31,24 @@ impl Size {
     }
 }
 
+// XL learns the recall's per-channel root gain from Pilot's fixed 0.25 and
+// one vector per main visit from -0.0, which x + -0.0 returns bit for bit.
+pub(crate) const RECALL: [f32; 2] = [0.25, -0.0];
+
 enum Group {
     Gain(usize),
     Shift,
     Vectors(usize),
     Matrix(usize, usize),
+    Filled(usize, f32),
 }
 
 // Logical group order. Cross has two input gains and no FF. Each of
 // the full blocks has two gains, Q K V O, up and down, exactly once.
+// XL's recall gain and visit vectors come last.
 fn groups(size: Size) -> Vec<Group> {
-    use Group::{Gain, Matrix, Shift, Vectors};
-    let (d, h, stages, pairs, _) = size.shape();
+    use Group::{Filled, Gain, Matrix, Shift, Vectors};
+    let (d, h, stages, pairs, main) = size.shape();
     let mut groups = vec![
         Matrix(FEATURES, d),
         Vectors(d.strict_mul(64)),
@@ -72,6 +78,9 @@ fn groups(size: Size) -> Vec<Group> {
             Matrix(expanded, c),
         ]);
     }
+    if size == Size::Xl {
+        groups.extend([Filled(d, RECALL[0]), Filled(main.strict_mul(d), RECALL[1])]);
+    }
     return groups;
 }
 
@@ -87,7 +96,7 @@ pub(crate) struct Layout {
 // Keep policy next to the hidden matrices for one BF16 cast. Only the final
 // displacement table has a length that isn't a multiple of 128 floats.
 pub(crate) fn layout(size: Size) -> Layout {
-    use Group::{Gain, Matrix, Shift, Vectors};
+    use Group::{Filled, Gain, Matrix, Shift, Vectors};
     let (d, h, ..) = size.shape();
     let groups = groups(size);
     let ff = d.strict_mul(2);
@@ -118,7 +127,7 @@ pub(crate) fn layout(size: Size) -> Layout {
         .collect::<Vec<_>>();
     let size = |group: &Group| match *group {
         Matrix(i, o) => i.strict_mul(o),
-        Vectors(n) | Gain(n) => n,
+        Vectors(n) | Gain(n) | Filled(n, _) => n,
         Shift => (d / 64).strict_mul(225),
     };
     layout.values = groups.iter().map(size).fold(0, usize::strict_add);
@@ -176,6 +185,9 @@ pub(crate) struct Model<P> {
     pub(crate) prepare: Vec<Block<P>>,
     pub(crate) middle: Vec<Block<P>>,
     pub(crate) finish: Vec<Block<P>>,
+    // Visit k's input is x + recall * root + row k of `visits` (pilot.rs::recall).
+    pub(crate) recall: TensorHandle,
+    pub(crate) visits: TensorHandle,
 }
 
 // Midpoints of 2^23 equal intervals on [-1,1]. A lookup vector has no fan-in.
@@ -196,7 +208,9 @@ fn initialize(offsets: &[u32], initial: &[u32], out: &mut [f32], seed: u32) {
     let start = usize::cast_from(offsets[2 * group]);
     let n = usize::cast_from(offsets[2 * group + 1]);
     let draw = initial[2 * group] != 0;
-    let value = f32::cast_from(initial[2 * group + 1]);
+    // A draw's fan-in, else the bits of the value every element starts at.
+    let word = initial[2 * group + 1];
+    let value = f32::cast_from(word);
     let mut i = ABSOLUTE_POS % UNITS;
     while i < n {
         if draw {
@@ -210,7 +224,7 @@ fn initialize(offsets: &[u32], initial: &[u32], out: &mut [f32], seed: u32) {
             philox(words.as_mut_slice(), u64::cast_from(seed), 0);
             out[start + i] = uniform(u32::cast_from(words[0]), value);
         } else {
-            out[start + i] = value;
+            out[start + i] = f32::from_bits(word);
         }
         i += UNITS;
     }
@@ -341,16 +355,14 @@ impl Dispatch {
     ) -> io::Result<TensorHandle> {
         // Each pair selects either a random radius by fan-in or a constant.
         let initial = groups(self.size).into_iter().flat_map(|group| {
-            let (draw, value) = match group {
-                Group::Gain(_) => (false, 1),
-                Group::Shift => (false, 0),
+            let (draw, word) = match group {
+                Group::Gain(_) => (false, 1.0f32.to_bits()),
+                Group::Shift => (false, 0.0f32.to_bits()),
+                Group::Filled(_, value) => (false, value.to_bits()),
                 Group::Vectors(_) => (true, 0),
-                Group::Matrix(i, _) => (true, i),
+                Group::Matrix(i, _) => (true, u32::try_from(i).expect("model fan-in fits in u32")),
             };
-            [
-                u32::from(draw),
-                u32::try_from(value).expect("model fan-in fits in u32"),
-            ]
+            [u32::from(draw), word]
         });
         let initial = self.upload(initial.collect())?;
         let master = self.empty::<f32>(layout.values)?;
@@ -452,7 +464,7 @@ impl Dispatch {
         else {
             return Err(ErrorKind::InvalidInput.into());
         };
-        let ([spatial, time, blocks @ ..], []) = blocks.as_chunks::<8>() else {
+        let ([spatial, time, blocks @ ..], recall) = blocks.as_chunks::<8>() else {
             return Err(ErrorKind::InvalidInput.into());
         };
         let block = |d: &mut Self,
@@ -476,7 +488,17 @@ impl Dispatch {
                 down: projection(d, down.clone(), expanded, c, id(5))?,
             })
         };
-        let (d, h, stages, pairs, _) = self.size.shape();
+        let (d, h, stages, pairs, main) = self.size.shape();
+        // Pilot recalls with the constants XL starts from; a gradient
+        // written to them is dropped.
+        let (recall, visits) = match recall {
+            [gain, visits] => (gain.clone(), visits.clone()),
+            [] => (
+                self.upload(vec![RECALL[0]; d])?,
+                self.upload(vec![RECALL[1]; main.strict_mul(d)])?,
+            ),
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        };
         let middle = pairs.strict_mul(2);
         if blocks.len() != stages.strict_mul(2).strict_add(middle) {
             return Err(ErrorKind::InvalidInput.into());
@@ -516,6 +538,8 @@ impl Dispatch {
             prepare: stage(self, stages)?,
             middle: stage(self, middle)?,
             finish: stage(self, stages)?,
+            recall,
+            visits,
         };
         return Ok(model);
     }
@@ -688,7 +712,7 @@ mod tests {
             (Size::Pilot, 3_009_540, 2_850_816, &[20, 5, 5, 6, 2, 2][..]),
             (
                 Size::Xl,
-                127_612_176,
+                127_617_296,
                 127_008_768,
                 &[60, 15, 15, 6, 1, 1, 1, 1],
             ),
