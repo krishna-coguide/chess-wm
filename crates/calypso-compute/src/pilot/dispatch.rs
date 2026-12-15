@@ -500,10 +500,12 @@ fn draws(
     let finish = stages.strict_add(pairs.strict_mul(2));
     let end = finish.strict_add(stages).strict_sub(1);
     let tied = (stages..finish).contains(&ordinal);
+    // A finish block's code is its exit's distance from the deepest (AD).
+    let codes = if ordinal >= finish { 3 } else { 0 };
     if step == 0
         || ordinal >= end
         || (tied && !(1..=main).contains(&visit))
-        || (!tied && visit != 0)
+        || (!tied && visit > codes)
     {
         return Err(ErrorKind::InvalidInput.into());
     }
@@ -1645,8 +1647,12 @@ mod tests {
             (Xl, 1, 65, 3, Some([0, 2, 1, 65, 2, 0, 1, 1, 1])),
             (Xl, 1, 65, 4, Some([0, 2, 1, 65, 3, 0, 1, 1, 1])),
             (Xl, 1, 65, 5, None),
-            (Xl, 1, 66, 1, None),
+            (Xl, 1, 66, 1, Some([0, 2, 1, 66, 1, 0, 1, 1, 1])),
             (Xl, 1, 77, 0, Some([0, 2, 1, 77, 0, 0, 1, 1, 1])),
+            (Xl, 1, 66, 3, Some([0, 2, 1, 66, 3, 0, 1, 1, 1])),
+            (Xl, 1, 77, 4, None),
+            (Xl, 1, 17, 0, Some([0, 2, 1, 17, 0, 0, 1, 1, 1])),
+            (Xl, 1, 0, 1, None),
             (Xl, 1, 78, 0, None),
         ] {
             let words = draws(size, step, matrix, visit, 0, 2).ok();

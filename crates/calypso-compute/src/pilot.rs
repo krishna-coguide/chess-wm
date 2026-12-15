@@ -162,10 +162,21 @@ struct Pair {
     use_block: Board,
 }
 
+// The finish blocks, final gain and policy readout on one visit's exit.
+struct Head {
+    finish: Vec<Board>,
+    final_norm: Norm,
+    norm: TensorHandle,
+    uw: TensorHandle,
+    logits: TensorHandle,
+}
+
+// `head` is an earlier exit's (ALLDEPTHS); the deepest is Forward's.
 struct Visit {
     entry: Norm,
     pairs: Vec<Pair>,
     exit: Norm,
+    head: Option<Head>,
 }
 
 struct Forward {
@@ -180,11 +191,7 @@ struct Forward {
     ones: TensorHandle,
     root: Norm,
     visits: Vec<Visit>,
-    finish: Vec<Board>,
-    final_norm: Norm,
-    norm: TensorHandle,
-    uw: TensorHandle,
-    logits: TensorHandle,
+    head: Head,
     targets: TensorHandle,
 }
 
@@ -282,11 +289,13 @@ impl Dispatch {
         });
     }
 
+    // One tied visit per weight. A visit with a nonzero weight is an exit:
+    // its head reads the visit's normed output. The last weight is nonzero.
     fn forward(
         &mut self,
         model: &Model<Projection>,
         batch: Batch,
-        visits: usize,
+        exits: &[u32],
     ) -> io::Result<Forward> {
         let roots = batch.targets.len();
         let rows = roots.strict_mul(KEYS);
@@ -343,6 +352,35 @@ impl Dispatch {
                 };
                 Ok((out, next, Board { read, ff, scores }))
             };
+        let head = |d: &mut Self, x: &TensorHandle| -> io::Result<Head> {
+            let mut x = x.clone();
+            let mut finish = Vec::new();
+            for w in &model.finish {
+                let (out, _, board) = block(d, w, &x, None)?;
+                x = out;
+                finish.push(board);
+            }
+            let (norm, inv) = d.norm(&x, &model.gain, rows)?;
+            let projected = d.project(&norm, &model.policy, rows)?;
+            let uw = d.cast(&projected)?;
+            let logits = d.empty::<f32>(roots.strict_mul(MOVE_COUNT))?;
+            let bad = d.bad(roots)?;
+            policy::scores::launch(
+                &d.client,
+                dispatch::grid(roots)?,
+                CubeDim::new_1d(128),
+                arg(&uw),
+                arg(&logits),
+                arg(&bad),
+            );
+            Ok(Head {
+                finish,
+                final_norm: Norm { x, inv },
+                norm,
+                uw,
+                logits,
+            })
+        };
         let (spatial, _, first) = block(self, &model.spatial, &board, None)?;
         let (combined, history) =
             self.read_history(model, &spatial, &time, &absolute, &batch.bounds)?;
@@ -363,7 +401,7 @@ impl Dispatch {
         let mut saved = Vec::new();
         let (root, root_inv) = self.norm(&prepared, &ones, rows)?;
         let mut x = root.clone();
-        for _ in 0..visits {
+        for (visit, &weight) in (1..).zip(exits) {
             let sum = self.empty::<u16>(n)?;
             let bad = self.bad(n / UNITS)?;
             recall::launch(
@@ -394,6 +432,7 @@ impl Dispatch {
                 });
             }
             let (next_x, exit_inv) = self.norm(&used, &ones, rows)?;
+            let early = weight > 0 && visit < exits.len();
             saved.push(Visit {
                 entry: Norm { x: sum, inv },
                 pairs,
@@ -401,29 +440,11 @@ impl Dispatch {
                     x: used,
                     inv: exit_inv,
                 },
+                head: early.then(|| head(self, &next_x)).transpose()?,
             });
             x = next_x;
         }
-        let mut finish = Vec::new();
-        for w in &model.finish {
-            let (out, _, board) = block(self, w, &x, None)?;
-            x = out;
-            finish.push(board);
-        }
-        let (norm, inv) = self.norm(&x, &model.gain, rows)?;
-        let projected = self.project(&norm, &model.policy, rows)?;
-        let uw = self.cast(&projected)?;
-        let cells = roots.strict_mul(MOVE_COUNT);
-        let logits = self.empty::<f32>(cells)?;
-        let bad = self.bad(roots)?;
-        policy::scores::launch(
-            &self.client,
-            dispatch::grid(roots)?,
-            CubeDim::new_1d(128),
-            arg(&uw),
-            arg(&logits),
-            arg(&bad),
-        );
+        let head = head(self, &x)?;
         return Ok(Forward {
             events,
             bounds,
@@ -439,11 +460,7 @@ impl Dispatch {
                 inv: root_inv,
             },
             visits: saved,
-            finish,
-            final_norm: Norm { x, inv },
-            norm,
-            uw,
-            logits,
+            head,
             targets: self.upload(batch.targets)?,
         });
     }
@@ -518,12 +535,13 @@ fn merge_visits(
 }
 
 impl Dispatch {
+    // `divisor` is the update's roots over the exit's share of the weights.
     fn policy_backward(
         &mut self,
         targets: &TensorHandle,
         p: &TensorHandle,
         uw: &TensorHandle,
-        roots: u32,
+        divisor: f32,
     ) -> io::Result<TensorHandle> {
         let boards = targets.shape()[0];
         input::<f32>(p, boards.strict_mul(MOVE_COUNT))?;
@@ -538,7 +556,7 @@ impl Dispatch {
             arg(uw),
             arg(&duw),
             arg(&bad),
-            roots,
+            divisor,
         );
         self.sync_writes()?;
         return Ok(duw);
@@ -640,6 +658,9 @@ impl Dispatch {
         return Ok(());
     }
 
+    // Each exit's head is reversed before its visit; its dX joins the deeper
+    // visits' dX at the visit's normed output. With `shared` exits every
+    // head writes its visit's zeroed scratch, which merge_tied sums.
     fn reverse(
         &mut self,
         layout: &Layout,
@@ -648,6 +669,8 @@ impl Dispatch {
         mut saved: Forward,
         step: u32,
         roots: u32,
+        exits: &[u32],
+        shared: bool,
     ) -> io::Result<Vec<TensorHandle>> {
         let n = saved.root.x.shape()[0];
         let h = self.zeros(n)?;
@@ -667,34 +690,53 @@ impl Dispatch {
             let shifts = (&model.shift, &grad.shift);
             d.board_backward(w, g, &board, &f, shifts, map, step, visit)
         };
-
-        let duw = self.policy_backward(&saved.targets, &saved.logits, &saved.uw, roots)?;
-        drop((saved.targets, saved.logits, saved.uw));
-        let g = self.cast(&duw)?;
-        let dn = self.project_backward(&saved.norm, &model.policy, &g, &grad.policy, step, 0)?;
-        let last = saved.final_norm;
-        let dy = self.norm_backward(&last.x, &model.gain, &last.inv, &dn, Some(&grad.gain))?;
-        self.sync_writes()?;
-        drop((duw, g, dn, last, saved.norm));
-        let mut dx = dy;
-        for ((w, g), board) in model
-            .finish
-            .iter()
-            .zip(&grad.finish)
-            .zip(saved.finish)
-            .rev()
-        {
-            dx = block(self, w, g, board, &dx, 0, None)?.0;
-        }
+        // Exit k of K has weight W_k / sum W of the update's mean loss and
+        // draw code K - k: the deepest exit draws as an unweighted update.
+        let total = exits.iter().map(|&w| f64::from(w)).sum::<f64>();
+        let reversed = |d: &mut Self,
+                        grads: &Model<TensorHandle>,
+                        head: Head,
+                        weight: u32,
+                        code: usize|
+         -> io::Result<TensorHandle> {
+            let divisor = f64::from(roots) * (total / f64::from(weight));
+            let duw = d.policy_backward(&saved.targets, &head.logits, &head.uw, divisor as f32)?;
+            drop((head.logits, head.uw));
+            let g = d.cast(&duw)?;
+            let dn =
+                d.project_backward(&head.norm, &model.policy, &g, &grads.policy, step, code)?;
+            let last = head.final_norm;
+            let dy = d.norm_backward(&last.x, &model.gain, &last.inv, &dn, Some(&grads.gain))?;
+            d.sync_writes()?;
+            drop((duw, g, dn, last, head.norm));
+            let mut dx = dy;
+            for ((w, g), board) in model
+                .finish
+                .iter()
+                .zip(&grads.finish)
+                .zip(head.finish)
+                .rev()
+            {
+                dx = block(d, w, g, board, &dx, code, None)?.0;
+            }
+            Ok(dx)
+        };
 
         // Each call has distinct scratch only at main depth. Displacement
         // always accumulates directly into the one shared final table.
-        let repeated = saved.visits.len() > 1;
+        let depth = saved.visits.len();
+        let repeated = depth > 1;
+        let mut deepest = Some(saved.head);
+        let mut carried = None;
         let mut contributions = Vec::new();
         while let Some(v) = saved.visits.pop() {
             let visit = saved.visits.len().strict_add(1);
             let scratch = if repeated {
-                let slab = self.empty::<f32>(layout.values)?;
+                let slab = if shared {
+                    self.zeros(layout.values)?
+                } else {
+                    self.empty::<f32>(layout.values)?
+                };
                 self.sync_writes()?;
                 let views = self.gradients(layout, &slab)?;
                 contributions.push(slab);
@@ -703,6 +745,17 @@ impl Dispatch {
                 None
             };
             let grads = scratch.as_ref().unwrap_or(grad);
+            let head = v.head.or_else(|| deepest.take());
+            let into = if shared { grads } else { grad };
+            let weight = exits[visit.strict_sub(1)];
+            let code = depth.strict_sub(visit);
+            let dh = head
+                .map(|head| reversed(self, into, head, weight, code))
+                .transpose()?;
+            let mut dx = match (carried.take(), dh) {
+                (Some(dx), Some(dh)) => self.sum(&dx, &dh)?,
+                (dx, dh) => dx.or(dh).ok_or(ErrorKind::InvalidInput)?,
+            };
             dx = fixed(self, &v.exit, &dx)?;
             let (weights, _) = model.middle.as_chunks::<2>();
             let (grads, _) = grads.middle.as_chunks::<2>();
@@ -740,7 +793,9 @@ impl Dispatch {
                 arg(&root),
                 arg(&bad),
             );
+            carried = Some(dx);
         }
+        let dx = carried.ok_or(ErrorKind::InvalidInput)?;
         let both = self.sum(&dx, &root)?;
         let mut combined = fixed(self, &saved.root, &both)?;
         // Only the last prepare block wrote the map.
@@ -789,6 +844,7 @@ impl Dispatch {
         slab: &TensorHandle,
         grad: &Model<TensorHandle>,
         calls: &[TensorHandle],
+        heads: bool,
     ) -> io::Result<()> {
         if calls.is_empty() {
             return Ok(());
@@ -803,13 +859,21 @@ impl Dispatch {
         let visits = u32::try_from(calls.len()).expect("at most four visits");
         // Only adjacent written views can share a launch. In physical order
         // the views form four spans: square matrices, up, down and gains.
+        // Shared exits add the finish blocks, final gain and policy.
+        let (finish, readout) = if heads {
+            (&grad.finish[..], vec![&grad.gain, &grad.policy])
+        } else {
+            (&[][..], Vec::new())
+        };
         let mut ranges = grad
             .middle
             .iter()
+            .chain(finish)
             .flat_map(|w| {
                 let r = &w.read;
                 [&r.gain, &w.gain, &r.q, &r.k, &r.v, &r.o, &w.up, &w.down]
             })
+            .chain(readout)
             .map(|v| {
                 let offset = v.handle.offset_start.unwrap_or(0);
                 let start =
@@ -847,6 +911,11 @@ impl Dispatch {
         }
         return Ok(());
     }
+}
+
+// One exit after `visits` visits: a scoring forward or a drawn-depth update.
+fn deepest(visits: usize) -> Vec<u32> {
+    return (1..=visits).map(|k| u32::from(k == visits)).collect();
 }
 
 // XL depth weights: at most four, the deepest nonzero (dispatch.rs::draws
@@ -898,12 +967,14 @@ struct Gradient {
 // Logging only: pre-clip norms of the tied middle and of all other groups,
 // the largest |Q·K|/8 per visit and middle block (visit by visit; empty
 // unless the attempt is a multiple of PEAK_ATTEMPTS), and the mean
-// log-sum-exp of the move scores.
+// log-sum-exp of the deepest exit's move scores, and each exit's visit, mean
+// loss per move and losses in packed order.
 struct Diagnostics {
     middle: f32,
     rest: [f32; 3],
     peaks: Vec<f32>,
     log_z: f64,
+    exits: Vec<(usize, f64, Vec<f32>)>,
 }
 
 // The summed gradient, mean loss per move and gradient norm, each move's
@@ -1000,8 +1071,10 @@ impl Dispatch {
             };
             remaining = remaining.strict_sub(batch.games);
             let Forward {
-                logits, targets, ..
-            } = self.forward(model, batch, depth)?;
+                head: Head { logits, .. },
+                targets,
+                ..
+            } = self.forward(model, batch, &deepest(depth))?;
             let loss = self.loss(&logits, &targets)?;
             let values = self.read_phase(&[loss])?.ok_or(ErrorKind::InvalidData)?;
             count = count.strict_add(u32::try_from(values.len()).expect("a batch fits in u32"));
@@ -1011,15 +1084,16 @@ impl Dispatch {
         return Ok((scored, count, total, total / f64::from(count)));
     }
 
-    // One exit per attempt. Each pass uses the full update divisor before
-    // BF16 rounding and addresses draws by its offset in the packed update.
+    // One pass forward and back per batch, each with every exit. Each pass
+    // uses the full update divisor before BF16 rounding and addresses draws
+    // by its offset in the packed update.
     fn read_accumulation(
         &mut self,
         state: &Training,
         model: &Model<Projection>,
         passes: Vec<Batch>,
         attempt: u32,
-        depth: usize,
+        exits: &[u32],
     ) -> io::Result<Option<Accumulation>> {
         let count = passes
             .iter()
@@ -1030,7 +1104,13 @@ impl Dispatch {
         // ff_add needs whole cubes. Every pass zeros the displacement table
         // and the unused tail, which is never exposed to the norm or optimizer.
         let padded = layout.values.div_ceil(UNITS).strict_mul(UNITS);
-        let mut losses = Vec::new();
+        // Exits in visit order with their weights; the last is the deepest.
+        let weighted = (1..)
+            .zip(exits)
+            .filter(|&(_, &w)| w > 0)
+            .collect::<Vec<_>>();
+        let shared = weighted.len() > 1;
+        let mut losses = weighted.iter().map(|_| Vec::new()).collect::<Vec<_>>();
         let mut scores = Vec::new();
         let mut peaks = Vec::new();
         let sampled = attempt.is_multiple_of(PEAK_ATTEMPTS);
@@ -1039,18 +1119,21 @@ impl Dispatch {
         for batch in passes {
             let n = u32::try_from(batch.targets.len()).expect("a pass fits in u32");
             self.peaks = sampled.then_some(Vec::new());
-            let saved = self.forward(model, batch, depth);
+            let saved = self.forward(model, batch, exits);
             if let Some(found) = self.peaks.take() {
                 peaks.extend(found);
             }
             let saved = saved?;
-            scores.push(self.target_logits(&saved.logits, &saved.targets)?);
-            losses.push(self.loss(&saved.logits, &saved.targets)?);
+            scores.push(self.target_logits(&saved.head.logits, &saved.targets)?);
+            let heads = saved.visits.iter().filter_map(|v| v.head.as_ref());
+            for (exit, head) in losses.iter_mut().zip(heads.chain([&saved.head])) {
+                exit.push(self.loss(&head.logits, &saved.targets)?);
+            }
             let slab = self.zeros(padded)?;
             self.sync_writes()?;
             let grad = self.gradients(layout, &slab)?;
-            let calls = self.reverse(layout, model, &grad, saved, attempt, roots)?;
-            self.merge_tied(&slab, &grad, &calls)?;
+            let calls = self.reverse(layout, model, &grad, saved, attempt, roots, exits, shared)?;
+            self.merge_tied(&slab, &grad, &calls, shared)?;
             drop(calls);
             accumulated = Some(if let Some(prior) = accumulated {
                 self.sum(&prior, &slab)?
@@ -1064,6 +1147,7 @@ impl Dispatch {
         let (partials, total) = self.gradient_norm(layout, &state.offsets, &values)?;
         // A diagnostic is nonfinite only if a checked status already vetoes.
         let lengths = peaks.iter().map(|p| p.shape()[0]).collect::<Vec<_>>();
+        let mut losses = losses.concat();
         losses.extend(scores);
         losses.extend(peaks);
         losses.extend([partials, total.clone()]);
@@ -1073,12 +1157,25 @@ impl Dispatch {
         // Reporting only: clip still uses the device's FP32 sum of squares.
         let norm = results.pop().expect("one norm total").sqrt();
         let sum = |values: &[f32]| values.iter().map(|&x| f64::from(x)).sum::<f64>();
-        let mean = sum(&results[..count]) / f64::from(roots);
-        let scored = count.strict_mul(2);
+        let scored = count.strict_mul(weighted.len());
+        let per_exit = results[..scored].chunks(count).collect::<Vec<_>>();
+        // Each move's loss is the weighted mean over the exits, so the update's
+        // mean is sum W_k L_k / sum W. One exit's weight share is exactly 1.
+        let all = weighted.iter().map(|&(_, &w)| f64::from(w)).sum::<f64>();
+        let moves = (0..count)
+            .map(|i| {
+                let exits = weighted.iter().zip(&per_exit);
+                exits
+                    .map(|(&(_, &w), l)| f64::from(l[i]) * (f64::from(w) / all))
+                    .sum::<f64>()
+            })
+            .collect::<Vec<_>>();
+        let mean = moves.iter().sum::<f64>() / f64::from(roots);
+        let logits = scored.strict_add(count);
         // A sampled pass gives one peak tensor per visit and middle block, in order.
-        let calls = depth.strict_mul(model.middle.len());
+        let calls = exits.len().strict_mul(model.middle.len());
         let mut peaks = vec![0.0f32; if sampled { calls } else { 0 }];
-        let mut start = scored;
+        let mut start = logits;
         for (call, n) in (0..).zip(lengths) {
             let end = start.strict_add(n);
             let peak = &mut peaks[call % calls];
@@ -1087,14 +1184,21 @@ impl Dispatch {
         }
         let groups = results.len().strict_sub(layout.offsets.len() / 2);
         let (middle, rest) = split_norm(&results[groups..], self.size);
+        let exits = weighted
+            .iter()
+            .zip(&per_exit)
+            .map(|(&(visit, _), l)| (visit, sum(l) / f64::from(roots), l.to_vec()))
+            .collect::<Vec<_>>();
+        let (_, deepest, _) = exits.last().expect("the last weight is nonzero");
         let diagnostics = Diagnostics {
             middle,
             rest,
             peaks,
-            log_z: mean + sum(&results[count..scored]) / f64::from(roots),
+            log_z: deepest + sum(&results[scored..logits]) / f64::from(roots),
+            exits,
         };
         let gradient = Gradient { values, total };
-        let losses = results[..count].to_vec();
+        let losses = moves.into_iter().map(|x| x as f32).collect();
         return Ok(Some((gradient, mean, norm, losses, diagnostics)));
     }
 
@@ -1170,7 +1274,7 @@ impl Dispatch {
         let attempt = state.step.strict_add(1);
         let depth = draw(attempt, 0, &PILOT_DEPTHS);
         let (gradient, mean, ..) = self
-            .read_accumulation(state, &model, vec![batch], attempt, depth)?
+            .read_accumulation(state, &model, vec![batch], attempt, &deepest(depth))?
             .ok_or(ErrorKind::InvalidData)?;
         drop(model);
         let next = self.read_update(state, gradient, 1.0, 1.0, &[], None)?;

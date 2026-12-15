@@ -124,7 +124,7 @@ impl Dispatch {
                 .map_or(0, |(record, _)| record.decisions.len());
             if !records.is_empty() && (next.is_none() || moves.strict_add(n) > roots) {
                 let batch = pack(std::mem::take(&mut records), moves)?.expect("games were read");
-                let Forward { logits, .. } = self.forward(model, batch, depth)?;
+                let logits = self.forward(model, batch, &deepest(depth))?.head.logits;
                 let scores = self.read_phase(&[logits])?.ok_or(ErrorKind::InvalidData)?;
                 let (rows, _) = scores.as_chunks::<MOVE_COUNT>();
                 for (row, cells) in rows.iter().zip(legal.drain(..)) {
@@ -167,7 +167,7 @@ impl Dispatch {
         batch.features.drain(..earlier.strict_mul(width));
         batch.absolute.drain(..earlier.strict_mul(KEYS));
         batch.targets.drain(..earlier);
-        let Forward { logits, .. } = self.forward(model, batch, depth)?;
+        let logits = self.forward(model, batch, &deepest(depth))?.head.logits;
         let scores = self.read_phase(&[logits])?.ok_or(ErrorKind::InvalidData)?;
         return Ok(scores);
     }
@@ -301,7 +301,11 @@ mod live_tests {
     ) -> Vec<f32> {
         let roots = record.decisions.len();
         let batch = pack(vec![record], roots).unwrap().unwrap();
-        let Forward { logits, .. } = d.forward(model, batch, depth).unwrap();
+        let logits = d
+            .forward(model, batch, &deepest(depth))
+            .unwrap()
+            .head
+            .logits;
         let start = roots.strict_sub(1).strict_mul(MOVE_COUNT);
         let last = d.view::<f32>(&logits, start, MOVE_COUNT).unwrap();
         return d.read_phase(&[last]).unwrap().unwrap();

@@ -63,7 +63,11 @@ fn forward() {
                 let batch = read_batch(&mut line.as_bytes(), &mut None, 2, BATCH_ROOTS)
                     .unwrap()
                     .unwrap();
-                let Forward { logits, .. } = d.forward(&model, batch, visits).unwrap();
+                let logits = d
+                    .forward(&model, batch, &deepest(visits))
+                    .unwrap()
+                    .head
+                    .logits;
                 d.read_totals().unwrap();
                 let scores = d.read_values(&logits).unwrap();
                 assert!(scores.iter().all(|x| x.is_finite()));
@@ -193,7 +197,7 @@ fn check_policy(d: &mut Dispatch) {
     let targets = d.upload(vec![20_479u32, 0]).unwrap();
     let scores = d.zeros(2 * MOVE_COUNT).unwrap();
     d.loss(&scores, &targets).unwrap();
-    let duw = d.policy_backward(&targets, &scores, &uw, 2).unwrap();
+    let duw = d.policy_backward(&targets, &scores, &uw, 2.0).unwrap();
     d.read_totals().unwrap();
     let values = d.read_values(&duw).unwrap();
     // BF16 rounding of (1/20480 - indicator)/16.
@@ -361,13 +365,16 @@ fn check_training(d: &mut Dispatch) {
     };
     // Independent pre-clip probe. Do not split the real train_step's
     // terminal check or read intermediate results while an update is pending.
-    let saved = d.forward(&model, batch(), d.size.shape().4).unwrap();
-    d.loss(&saved.logits, &saved.targets).unwrap();
+    let exits = deepest(d.size.shape().4);
+    let saved = d.forward(&model, batch(), &exits).unwrap();
+    d.loss(&saved.head.logits, &saved.targets).unwrap();
     let slab = d.zeros(layout.values).unwrap();
     d.sync_writes().unwrap();
     let grad = d.gradients(layout, &slab).unwrap();
-    let calls = d.reverse(layout, &model, &grad, saved, 1, 6).unwrap();
-    d.merge_tied(&slab, &grad, &calls).unwrap();
+    let calls = d
+        .reverse(layout, &model, &grad, saved, 1, 6, &exits, false)
+        .unwrap();
+    d.merge_tied(&slab, &grad, &calls, false).unwrap();
     d.read_totals().unwrap();
     // Read each logical group independently of the physical merge spans.
     // train_step draws the Pilot mix for both sizes: 3 then 1 visits.
@@ -438,7 +445,7 @@ fn check_passes(d: &mut Dispatch, state: &Training, model: &Model<Projection>) {
     let mut poison = batch(short);
     poison.features[0] = f32::NAN;
     let veto = d
-        .read_accumulation(state, model, vec![poison], 2, 1)
+        .read_accumulation(state, model, vec![poison], 2, &[1])
         .unwrap();
     assert!(veto.is_none());
     for (tensor, old) in tensors.into_iter().zip(before) {
@@ -454,7 +461,7 @@ fn check_passes(d: &mut Dispatch, state: &Training, model: &Model<Projection>) {
     let split = vec![batch(short), batch(long)];
     let [a, b] = [whole, split].map(|passes| {
         let (gradient, mean, norm, _, diag) = d
-            .read_accumulation(state, model, passes, PEAK_ATTEMPTS, 2)
+            .read_accumulation(state, model, passes, PEAK_ATTEMPTS, &[0, 1])
             .unwrap()
             .unwrap();
         (d.read_values(&gradient.values).unwrap(), mean, norm, diag)
@@ -544,9 +551,9 @@ fn check_diagnostics(
         "{parts} vs {total}"
     );
 
-    let saved = d.forward(model, batch, 2).unwrap();
+    let saved = d.forward(model, batch, &[0, 1]).unwrap();
     d.read_totals().unwrap();
-    let logits = d.read_values(&saved.logits).unwrap();
+    let logits = d.read_values(&saved.head.logits).unwrap();
     let (rows, _) = logits.as_chunks::<MOVE_COUNT>();
     let sum = rows
         .iter()
@@ -614,7 +621,7 @@ fn qk_clip() {
                 .unwrap()
                 .unwrap();
             d.peaks = Some(Vec::new());
-            d.forward(&model, batch, 1).unwrap();
+            d.forward(&model, batch, &[1]).unwrap();
             let found = d.peaks.take().unwrap();
             d.read_totals().unwrap();
             let top = |qk| {
@@ -670,6 +677,83 @@ fn qk_clip() {
     });
 }
 
+// ALLDEPTHS is linear in its exits: the gradient for weights W is the sum
+// over exits k of W_k / sum W times the gradient with exit k alone (K = k
+// visits; the forward up to exit k is the same). Shares that are powers of
+// two scale BF16 G exactly, so a group differs only by NVFP4 stochastic
+// rounding of G: an exit's draw code, and in a tied visit one rounding of
+// the exits' summed G instead of one per exit. Each group's L2 error is held
+// to twice the L2 gap between two draws of the reference (attempts 3 and 5),
+// plus four FP32 ulps of each merged term. A group with no NVFP4 product in
+// its backward (policy, final gain, last finish block) has no gap, so it
+// must match to those ulps.
+#[test]
+#[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+fn exits_sum_gradients() {
+    check(|d| {
+        let state = initial_training(d);
+        let model = d.read_model(&state.layout, &state.master).unwrap();
+        let weights = match d.size {
+            Size::Pilot => &[1, 0, 1][..],
+            Size::Xl => &[1, 0, 2, 1],
+        };
+        let total = weights.iter().sum::<u32>();
+        let gradient = |d: &mut Dispatch, attempt, exits: &[u32]| {
+            let mut input = "e2e4 e7e5 g1f3 b8c6\nd2d4 d7d5\n".as_bytes();
+            let batch = read_batch(&mut input, &mut None, 2, BATCH_ROOTS)
+                .unwrap()
+                .unwrap();
+            let (g, ..) = d
+                .read_accumulation(&state, &model, vec![batch], attempt, exits)
+                .unwrap()
+                .unwrap();
+            d.read_values(&g.values).unwrap()
+        };
+        // The deepest exit first, as merge_visits adds them.
+        let reference = |d: &mut Dispatch, attempt| {
+            let mut sum = vec![0.0f32; state.layout.values];
+            let mut size = sum.clone();
+            for (i, &w) in weights.iter().enumerate().rev().filter(|&(_, &w)| w > 0) {
+                let share =
+                    f32::from(u16::try_from(w).unwrap()) / f32::from(u16::try_from(total).unwrap());
+                let g = gradient(d, attempt, &deepest(i.strict_add(1)));
+                for ((s, a), x) in sum.iter_mut().zip(&mut size).zip(g) {
+                    *s += x * share;
+                    *a += (x * share).abs();
+                }
+            }
+            (sum, size)
+        };
+        let all = gradient(d, 3, weights);
+        let (a, size) = reference(d, 3);
+        let (b, _) = reference(d, 5);
+        let l2 = |x: &[f32], y: &[f32]| {
+            let squares = x
+                .iter()
+                .zip(y)
+                .map(|(&p, &q)| (f64::from(p) - f64::from(q)).powi(2));
+            squares.sum::<f64>().sqrt()
+        };
+        let eps = f64::from(f32::EPSILON);
+        let (groups, _) = state.layout.offsets.as_chunks::<2>();
+        for (group, pair) in (0..).zip(groups) {
+            let [start, n] = pair.map(|x| usize::try_from(x).unwrap());
+            let r = start..start.strict_add(n);
+            let error = l2(&all[r.clone()], &a[r.clone()]);
+            let gap = l2(&a[r.clone()], &b[r.clone()]);
+            let ulps = 4.0 * eps * l2(&size[r], &vec![0.0; n]);
+            println!(
+                "width {} group {group}: error {error:e} gap {gap:e}",
+                d.size.shape().0
+            );
+            assert!(
+                error <= 2.0 * gap + ulps,
+                "group {group}: {error} > 2 * {gap} + {ulps}"
+            );
+        }
+    });
+}
+
 // One update from the initial weights, without and with MuonH. Moments and
 // AdamW weights do not depend on it. With it every hidden matrix keeps its
 // FP64 norm up to the FP32 sums of both squared norms (k = n/256 terms per
@@ -689,7 +773,7 @@ fn sphere() {
             .unwrap()
             .unwrap();
         let (gradient, ..) = d
-            .read_accumulation(&state, &model, vec![batch], 1, 1)
+            .read_accumulation(&state, &model, vec![batch], 1, &[1])
             .unwrap()
             .unwrap();
         drop(model);
@@ -774,7 +858,11 @@ fn uci() {
             let batch = read_batch(&mut line.as_bytes(), &mut None, 1, BATCH_ROOTS)
                 .unwrap()
                 .unwrap();
-            let Forward { logits, .. } = d.forward(&model, batch, depth).unwrap();
+            let logits = d
+                .forward(&model, batch, &deepest(depth))
+                .unwrap()
+                .head
+                .logits;
             d.read_totals().unwrap();
             let rows = d.read_values(&logits).unwrap();
             let (decisions, mass, top) = d
@@ -831,31 +919,38 @@ fn uci() {
 #[test]
 #[ignore = "requires an SM120 GPU"]
 fn xl_update_timing() {
-    time_xl_updates(1024, false);
+    time_xl_updates(1024, false, None);
 }
 
 #[test]
 #[ignore = "requires an SM120 GPU"]
 fn xl_update_timing_sphere() {
-    time_xl_updates(1024, true);
+    time_xl_updates(1024, true, None);
 }
 
 #[test]
 #[ignore = "requires an SM120 GPU"]
 fn xl_update_timing_2048() {
-    time_xl_updates(2048, false);
+    time_xl_updates(2048, false, None);
 }
 
 #[test]
 #[ignore = "requires an SM120 GPU"]
 fn xl_update_timing_4096() {
-    time_xl_updates(4096, false);
+    time_xl_updates(4096, false, None);
+}
+
+// ALLDEPTHS at the run's pass: four visits with an exit after each.
+#[test]
+#[ignore = "requires an SM120 GPU"]
+fn xl_update_timing_alldepths() {
+    time_xl_updates(1088, false, Some(&[1, 1, 1, 1]));
 }
 
 // One pass of `roots` real moves per update on the training path, with or
-// without MuonH. The projection is a real 8,192-move update: 8,192 / roots
-// passes, one update.
-fn time_xl_updates(roots: u32, sphere: bool) {
+// without MuonH, at drawn depths or with fixed ALLDEPTHS exits. The
+// projection is a real 8,192-move update: 8,192 / roots passes, one update.
+fn time_xl_updates(roots: u32, sphere: bool, exits: Option<&[u32]>) {
     use cubecl::MemoryScope;
     use std::fmt::Write;
     use std::time::SystemTime;
@@ -864,17 +959,25 @@ fn time_xl_updates(roots: u32, sphere: bool) {
     const TIMED: u32 = 10;
 
     // As in whole_game_batches, the knights return together only every 40 plies.
-    let mut game = String::from("f2f3 d7d5 g2g4 e7e5");
-    let white = "b1a3 a3c4 c4e3 e3g2 g2f4 f4d3 d3f2 f2e4 e4c3 c3b1";
-    let black = "b8a6 a6c5 c5d7 d7b8";
-    let pairs = white.split(' ').cycle().zip(black.split(' ').cycle());
-    for (w, b) in pairs.take(62) {
-        write!(game, " {w} {b}").unwrap();
-    }
-    game.push('\n');
-    // Each game has 128 plies.
+    let game = |plies: u32| {
+        let mut game = String::from("f2f3 d7d5 g2g4 e7e5");
+        let white = "b1a3 a3c4 c4e3 e3g2 g2f4 f4d3 d3f2 f2e4 e4c3 c3b1";
+        let black = "b8a6 a6c5 c5d7 d7b8";
+        let pairs = white.split(' ').cycle().zip(black.split(' ').cycle());
+        for (w, b) in pairs.take(usize::try_from(plies.strict_sub(4) / 2).unwrap()) {
+            write!(game, " {w} {b}").unwrap();
+        }
+        game.push('\n');
+        game
+    };
+    // Games of 128 plies, then one with the rest.
+    let rest = roots % 128;
     let count = usize::try_from(roots / 128).unwrap();
-    let games = game.repeat(count);
+    let mut games = game(128).repeat(count);
+    if rest > 0 {
+        games.push_str(&game(rest));
+    }
+    let count = count.strict_add(usize::from(rest > 0));
     check(|d| {
         if d.size == Size::Pilot {
             return;
@@ -895,9 +998,11 @@ fn time_xl_updates(roots: u32, sphere: bool) {
                 .unwrap();
             assert_eq!(batch.targets.len(), usize::try_from(roots).unwrap());
             let start = SystemTime::now();
-            let depth = draw(attempt, 0, &[1, 0, 0, 2]);
+            let exits =
+                exits.map_or_else(|| deepest(draw(attempt, 0, &[1, 0, 0, 2])), <[_]>::to_vec);
+            let depth = exits.len();
             let (gradient, loss, ..) = d
-                .read_accumulation(&state, &model, vec![batch], attempt, depth)
+                .read_accumulation(&state, &model, vec![batch], attempt, &exits)
                 .unwrap()
                 .expect("XL update vetoed");
             let split = SystemTime::now();
@@ -935,7 +1040,10 @@ fn time_xl_updates(roots: u32, sphere: bool) {
             "XL roots={roots} mean_ms={mean:.3} min_ms={min:.3} max_ms={max:.3} moves/s={moves_s:.1} mean_passes_ms={passes_ms:.3} mean_update_ms={update_ms:.3} projected_{pass_count}_pass_moves/s={projected:.1}"
         );
         let [(fast, fast_n), (main, main_n)] = by_visits;
-        assert!(fast_n >= 3 && main_n >= 3, "{fast_n} fast, {main_n} main");
+        assert!(
+            exits.is_some() || (fast_n >= 3 && main_n >= 3),
+            "{fast_n} fast, {main_n} main"
+        );
         println!(
             "XL roots={roots} fast_passes_ms={:.3} fast_attempts={fast_n} main_passes_ms={:.3} main_attempts={main_n} in_use_bytes={} reserved_bytes={}",
             fast / f64::from(fast_n),
