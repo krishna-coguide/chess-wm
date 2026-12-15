@@ -68,7 +68,7 @@ let
     [[ -f go ]] || exit 0
     /nix/var/nix/profiles/calypso-train/bin/train xl run ${root}/run.list ${data} \
       "$MULTIPLIER" "$PASS_ROOTS" "$UPDATE_MOVES" ''${DEPTHS:+"depths=$DEPTHS"} ''${POOLS:+"pools=$POOLS"} \
-      ''${QKCLIP:+"qkclip=$QKCLIP"} env=${root}/env
+      ''${QKCLIP:+"qkclip=$QKCLIP"} ''${SKIPNORM:+"skipnorm=$SKIPNORM"} env=${root}/env
     if [[ $(awk 'NR == 1 { print $1 }' status) == complete ]]; then rm -f go; fi
   '';
   alert = script "alert" ''

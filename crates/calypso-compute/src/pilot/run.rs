@@ -112,6 +112,12 @@ fn factor(moves: u64, k: u32, limit: RunLimit) -> (f64, bool) {
     return (stable * f64::from(remaining) / f64::from(d), remaining == 1);
 }
 
+// SKIPNORM: an update whose pre-clip gradient norm exceeds the cap is
+// skipped. Clip-to-1 would still take a full unit step in its direction.
+fn capped(norm: f32, cap: Option<f32>) -> bool {
+    return cap.is_some_and(|cap| norm > cap);
+}
+
 fn veto(times: &mut [u64; 3], now: u64) -> bool {
     let [first, b, c] = *times;
     *times = [b, c, now];
@@ -502,9 +508,11 @@ fn weighted(pools: Vec<(u64, u32)>) -> Option<Vec<(u64, u32)>> {
 /// keeps the saved weights. Each game comes from a pool drawn by `pools`
 /// weights: (stage, weight) pairs, needed when no weights are saved, else
 /// kept as saved. `qkclip` caps each tied middle block's sampled |Q·K|/8 by
-/// QK-Clip after the update; None is off. No save records it. At
+/// QK-Clip after the update; None is off. `skipnorm` skips and counts an
+/// update whose pre-clip gradient norm exceeds it, outside the veto limit;
+/// None is off. No save records either. At
 /// each save `reread` may give new depth and pool weights (None: no source;
-/// an invalid or missing value keeps the old one) and a new cap (None: off;
+/// an invalid or missing value keeps the old one) and new caps (None: off;
 /// an error keeps the old one): the save records the weights and the run
 /// continues as a resume from it would. The caller
 /// owns the working directory, device, Unix millisecond clock, one-minute
@@ -520,11 +528,13 @@ pub fn read_write_run(
     depths: Option<Vec<u32>>,
     pools: Option<Vec<(u64, u32)>>,
     mut qkclip: Option<f32>,
+    mut skipnorm: Option<f32>,
     clock: impl Fn() -> u64,
     wait: impl Fn(),
     reread: impl Fn() -> Option<(
         Option<Vec<u32>>,
         Option<Vec<(u64, u32)>>,
+        Result<Option<f32>, ErrorKind>,
         Result<Option<f32>, ErrorKind>,
     )>,
     memory: impl Fn(bool) -> io::Result<()>,
@@ -604,12 +614,13 @@ pub fn read_write_run(
     d.read_totals()?;
     let (width, h, blocks, pairs, main) = d.size.shape();
     report(format!(
-        "XL D={width} H={h} heads={}/{} blocks={blocks}/{}/{blocks} values={} pass_roots={pass} update_moves={update} multiplier={multiplier} previous={old} depths={weights} previous_depths={previous_depths} pools={mix} previous_pools={previous_pools} qkclip={}",
+        "XL D={width} H={h} heads={}/{} blocks={blocks}/{}/{blocks} values={} pass_roots={pass} update_moves={update} multiplier={multiplier} previous={old} depths={weights} previous_depths={previous_depths} pools={mix} previous_pools={previous_pools} qkclip={} skipnorm={}",
         width / 64,
         h / 64,
         pairs.strict_mul(2),
         state.layout.values,
-        cap(qkclip)
+        cap(qkclip),
+        cap(skipnorm)
     ));
     memory(true)?;
     let mut pools = fresh(&p);
@@ -654,16 +665,26 @@ pub fn read_write_run(
             let depth = draw(attempt, 0, &depths);
             let outcome = d.read_accumulation(&state, &model, passes, attempt, depth)?;
             let passed = clock();
-            let skipped = u8::from(outcome.is_none());
+            let skipped = outcome.as_ref().is_none_or(|o| capped(o.2, skipnorm));
             let (loss, norm, tail) = if let Some((gradient, mean, norm, losses, diag)) = outcome {
-                drop(model);
-                let clips = qkclip.map_or_else(Vec::new, |tau| {
-                    qk_clips(&diag.peaks, &state.layout, d.size, tau)
-                });
-                model = d.read_update(&mut state, gradient, scale, multiplier, &clips)?;
-                let gains = d.read_gains(&model)?;
-                p.trained = p.trained.strict_add(games);
-                p.moves = p.moves.strict_add(moves);
+                // Over the cap: no update, and the row keeps its finite values.
+                let gains = if skipped {
+                    let [a, b, c] = diag.rest;
+                    report(format!(
+                        "skipped attempt={attempt} visits={depth} norm={norm} in:{a:.4} fin:{b:.4} out:{c:.4}"
+                    ));
+                    Vec::new()
+                } else {
+                    drop(model);
+                    let clips = qkclip.map_or_else(Vec::new, |tau| {
+                        qk_clips(&diag.peaks, &state.layout, d.size, tau)
+                    });
+                    model = d.read_update(&mut state, gradient, scale, multiplier, &clips)?;
+                    let gains = d.read_gains(&model)?;
+                    p.trained = p.trained.strict_add(games);
+                    p.moves = p.moves.strict_add(moves);
+                    gains
+                };
                 let pools = pool_losses(&order, &losses);
                 (
                     mean.to_string(),
@@ -671,14 +692,17 @@ pub fn read_write_run(
                     format!("{pools},{}", diagnostics(&diag, &gains)),
                 )
             } else {
-                p.skips = p.skips.strict_add(1);
-                p.skipped = p.skipped.strict_add(games);
-                p.skipped_moves = p.skipped_moves.strict_add(moves);
                 if veto(&mut p.vetoes, passed) {
                     halt = Some("stopped: veto limit");
                 }
                 (String::new(), String::new(), String::from(",,,,,"))
             };
+            if skipped {
+                p.skips = p.skips.strict_add(1);
+                p.skipped = p.skipped.strict_add(games);
+                p.skipped_moves = p.skipped_moves.strict_add(moves);
+            }
+            let skipped = u8::from(skipped);
             p.cursors = pools.next.clone();
             memory(attempt == newest.unwrap_or(0).strict_add(1))?;
             let now = clock();
@@ -783,7 +807,7 @@ pub fn read_write_run(
                 String::new()
             };
             let mut change = String::new();
-            if let Some((new_depths, new_pools, new_qkclip)) = reread() {
+            if let Some((new_depths, new_pools, new_qkclip, new_skipnorm)) = reread() {
                 let tau = new_qkclip.unwrap_or_else(|_| {
                     report(String::from("qkclip kept an invalid value"));
                     qkclip
@@ -791,6 +815,14 @@ pub fn read_write_run(
                 if tau != qkclip {
                     change = format!(" qkclip={}->{}", cap(qkclip), cap(tau));
                     qkclip = tau;
+                }
+                let limit = new_skipnorm.unwrap_or_else(|_| {
+                    report(String::from("skipnorm kept an invalid value"));
+                    skipnorm
+                });
+                if limit != skipnorm {
+                    change = format!("{change} skipnorm={}->{}", cap(skipnorm), cap(limit));
+                    skipnorm = limit;
                 }
                 let new_depths = new_depths.filter(|w| drawable(w));
                 let new_pools = new_pools.and_then(weighted);
@@ -1183,6 +1215,18 @@ mod tests {
                 (expected.to_bits(), stop),
                 "{moves} {k}"
             );
+        }
+    }
+
+    #[test]
+    fn skips_over_cap() {
+        for (norm, cap, skip) in [
+            (43.7, None, false),
+            (2.7, Some(10.0), false),
+            (10.0, Some(10.0), false),
+            (10.5, Some(10.0), true),
+        ] {
+            assert_eq!(capped(norm, cap), skip, "{norm} {cap:?}");
         }
     }
 
