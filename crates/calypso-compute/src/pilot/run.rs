@@ -354,9 +354,11 @@ fn diagnostics(diag: &Diagnostics, gains: &[f64]) -> String {
     let peaks = diag.peaks.iter().map(|x| format!("{x:.3}"));
     let gains = gains.iter().map(|x| format!("{x:.4}"));
     return format!(
-        "{:.4},{:.4},{},{},{:.4}",
+        "{:.4},in:{:.4} fin:{:.4} out:{:.4},{},{},{:.4}",
         diag.middle,
-        diag.rest,
+        diag.rest[0],
+        diag.rest[1],
+        diag.rest[2],
         peaks.collect::<Vec<_>>().join(" "),
         gains.collect::<Vec<_>>().join(" "),
         diag.log_z
@@ -1132,13 +1134,13 @@ mod tests {
     fn diagnostic_columns() {
         let diag = Diagnostics {
             middle: 2.5,
-            rest: 0.125,
+            rest: [0.125, 3.0, 0.5],
             peaks: vec![12.0, 7.25],
             log_z: 9.927_204,
         };
         assert_eq!(
             diagnostics(&diag, &[1.0, 0.996_26]),
-            "2.5000,0.1250,12.000 7.250,1.0000 0.9963,9.9272"
+            "2.5000,in:0.1250 fin:3.0000 out:0.5000,12.000 7.250,1.0000 0.9963,9.9272"
         );
     }
 

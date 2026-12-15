@@ -761,7 +761,10 @@ space-separated in first-read order, the stage with its game count
 have no such column.
 The last five columns are stability logs; training is the same without
 them. `norm_middle` and `norm_rest` split the pre-clip `norm` into the
-tied middle blocks and all other weights, from the same group sums.
+tied middle blocks and all other weights, from the same group sums;
+`norm_rest` gives the input side (embeddings, history, spatial, time and
+prepare blocks), the finish blocks and the readout (final gain and
+policy) as `in:x fin:y out:z`. Rows before the split hold one number.
 `qk_max` lists the largest |Q·K|/8 of each middle block over the update's
 boards, before displacement and map bias, visit by visit (eight per visit).
 The middle attention kernels keep it as they form the scores, only on

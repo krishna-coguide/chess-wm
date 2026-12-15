@@ -530,12 +530,15 @@ fn check_diagnostics(
     let bits = |x: &Diagnostics| x.peaks.iter().map(|p| p.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(a), bits(b));
     assert_eq!(a.log_z.to_bits(), b.log_z.to_bits());
-    // Three ordered sums of at most 141 nonnegative FP32 partials (140 units
-    // each), plus a root and a square per norm (3 units each).
+    // The total and the four part sums cover at most 141 nonnegative FP32
+    // partials each way (140 units each), plus a root and a square per norm
+    // (3 units each).
     let total = f64::from(norm).powi(2);
-    let parts = f64::from(a.middle).powi(2) + f64::from(a.rest).powi(2);
+    let parts = a.rest.iter().fold(f64::from(a.middle).powi(2), |s, &x| {
+        s + f64::from(x).powi(2)
+    });
     let eps = f64::from(f32::EPSILON);
-    assert!(a.middle > 0.0 && a.rest > 0.0);
+    assert!(a.middle > 0.0 && a.rest.iter().all(|&x| x > 0.0));
     assert!(
         (parts - total).abs() <= 429.0 * eps * total,
         "{parts} vs {total}"
