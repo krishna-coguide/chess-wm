@@ -5,6 +5,7 @@ mod model;
 mod norms;
 mod run;
 mod selfplay;
+mod stockfish;
 mod uci;
 mod update;
 
@@ -27,6 +28,9 @@ pub use selfplay::read_write_selfplay;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;
+pub use stockfish::{
+    Answer, Job, Limit, Stockfish, TEMPERATURE, open_stockfish, pentanomial_elo, read_jobs,
+};
 pub use uci::{read_legal, read_write_uci};
 
 const SEED: u32 = 0;
