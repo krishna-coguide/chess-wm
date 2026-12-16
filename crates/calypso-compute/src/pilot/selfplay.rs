@@ -2,7 +2,7 @@ use super::*;
 use game::{DrawReason, Game, Outcome};
 
 // A game stops uncounted as a result at this many plies.
-const PLY_CAP: usize = 512;
+pub(super) const PLY_CAP: usize = 512;
 // Lock-step plies between progress lines.
 const REPORT_STEPS: usize = 64;
 // Default depth weights for visits 1 to 4.
@@ -31,7 +31,7 @@ struct Stats {
 
 // splitmix64 (Steele, Lea and Flood 2014): the seeded source of depth draws
 // and move samples. Wrapping arithmetic is the method.
-fn splitmix(state: &mut u64) -> u64 {
+pub(super) fn splitmix(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -85,7 +85,7 @@ fn sample(scores: &[f32], tau: f64, state: &mut u64) -> usize {
 }
 
 // A forced ending, else a draw the side to move can claim.
-fn outcome(game: &Game) -> Option<Outcome> {
+pub(super) fn outcome(game: &Game) -> Option<Outcome> {
     let Some(claims) = game::claims(game, None) else {
         return game::ending(game);
     };
