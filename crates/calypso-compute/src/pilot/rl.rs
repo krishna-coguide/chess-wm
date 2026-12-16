@@ -75,6 +75,13 @@ pub struct RlKnobs {
     pub k: usize,
     /// Inverse temperature η of the target over Q.
     pub eta: f64,
+    /// Exponent w of π_t in the target over C: π_t^w·e^{ηQ}; 0 drops the
+    /// prior.
+    pub prior_weight: f64,
+    /// Temperature of Calypso's moves; 0 plays the argmax.
+    pub play_tau: f64,
+    /// Searched roots play from π' at `play_tau` instead of the raw policy.
+    pub play_target: bool,
     pub pg_weight: f32,
     pub kl_beta: f32,
     pub mult: f64,
@@ -137,7 +144,8 @@ struct Gen {
 
 // One undecided own-move root of live game `i`: the mover's depth, π_t
 // over its legal moves, the candidate legal indices (d1 argmax first), the
-// played index and at depth 4 the d4 argmax.
+// played index, its move's place in the step's plays and at depth 4 the d4
+// argmax.
 struct Found {
     i: usize,
     depth: usize,
@@ -146,6 +154,7 @@ struct Found {
     cells: Vec<u32>,
     c: Vec<usize>,
     played: usize,
+    at: usize,
     deep: Option<usize>,
 }
 
@@ -200,6 +209,15 @@ fn policy(scores: &[f32]) -> Vec<f64> {
     return weights.into_iter().map(|w| w / total).collect();
 }
 
+// A legal index from the softmax of raw legal scores at `tau`; 0 is the
+// argmax.
+fn play(scores: &[f32], cells: &[u32], tau: f64, rng: &mut u64) -> usize {
+    if tau == 0.0 {
+        return argmax(scores, cells);
+    }
+    return sample(scores, tau, rng);
+}
+
 // The index of the largest probability, ties to the lowest cell.
 fn best(p: &[f64], cells: &[u32]) -> usize {
     return (0..p.len())
@@ -227,15 +245,21 @@ fn candidates(
 }
 
 // π' on every legal index from π_t = `pi`, the candidate indices `c` and
-// their values `q` (stage 2 design, target construction), and KL(π'‖π_t)
-// in nats. Q̄ = max Q cancels; it keeps every exponent at most 0. Off C,
-// π' = π_t, so only C adds to the KL.
-fn target(pi: &[f64], c: &[usize], q: &[f64], eta: f64) -> (Vec<f64>, f64) {
+// their values `q` (stage 2 design, target construction) with π_t^w over C,
+// and KL(π'‖π_t) in nats. Q̄ = max Q cancels; it keeps every exponent at
+// most 0. Off C, π' = π_t, so only C adds to the KL. w = 1 multiplies π_t
+// itself, bit for bit as before w (powf does not promise x^1 = x); 0^0 is
+// 1, so w = 0 weighs every candidate.
+fn target(pi: &[f64], c: &[usize], q: &[f64], eta: f64, w: f64) -> (Vec<f64>, f64) {
     let top = q.iter().copied().fold(f64::MIN, f64::max);
+    let prior = |p: f64| match w {
+        1.0 => p,
+        _ => p.powf(w),
+    };
     let weights = c
         .iter()
         .zip(q)
-        .map(|(&a, &v)| pi[a] * (eta * (v - top)).exp())
+        .map(|(&a, &v)| prior(pi[a]) * (eta * (v - top)).exp())
         .collect::<Vec<_>>();
     let mass = c.iter().map(|&a| pi[a]).sum::<f64>();
     let total = weights.iter().sum::<f64>();
@@ -329,10 +353,12 @@ fn scores(
 
 // One ply of every live game: Stockfish's replies, then Calypso's moves by
 // mover depth, each group one forward with the d1 exit and its deepest.
-// Calypso samples at τ = 1 from the deepest exit. Its undecided roots
-// (max π_t ≤ FORCED) get Q over C from one tree call per tree depth, then
-// decided roots keep at KEEP_DECIDED and targets within MIN_KL drop. Kept
-// rows take the anchor's top REFERENCE cells from one forward.
+// Calypso plays at `play_tau` from the deepest exit. Its undecided roots
+// (max π_t ≤ FORCED) get Q over C from one tree call per tree depth and
+// π'; with `play_target` they play from π' at `play_tau` instead, and the
+// row records that move. Then decided roots keep at KEEP_DECIDED and
+// targets within MIN_KL drop. Kept rows take the anchor's top REFERENCE
+// cells from one forward.
 fn step(
     generator: &mut Gen,
     openings: &[Game],
@@ -382,7 +408,8 @@ fn step(
         let scores = scores(gpu, Call::Score(exits), &games, &cells)?;
         let (first, last) = (&scores[0], scores.last().expect("the deepest exit"));
         for (j, ((&i, moves), cells)) in group.iter().zip(legal).zip(cells).enumerate() {
-            let played = sample(&last[j], 1.0, &mut generator.rng);
+            let played = play(&last[j], &cells, knobs.play_tau, &mut generator.rng);
+            let at = plays.len();
             plays.push((i, moves[played].0));
             let pi = policy(&first[j]);
             if pi.iter().copied().fold(0.0, f64::max) > FORCED {
@@ -398,6 +425,7 @@ fn step(
                 cells,
                 c,
                 played,
+                at,
                 deep,
             });
         }
@@ -444,7 +472,7 @@ fn step(
     }
 
     let mut kept = Vec::new();
-    for (r, (f, q)) in found.iter().zip(&q).enumerate() {
+    for (r, (f, q)) in found.iter_mut().zip(&q).enumerate() {
         if let Some(deep) = f.deep {
             generator.gauged = generator.gauged.strict_add(1);
             let at =
@@ -459,11 +487,16 @@ fn step(
                 );
             }
         }
+        let (pt, divergence) = target(&f.pi, &f.c, q, knobs.eta, knobs.prior_weight);
+        if knobs.play_target {
+            let logs = pt.iter().map(|&p| p.ln() as f32).collect::<Vec<_>>();
+            f.played = play(&logs, &f.cells, knobs.play_tau, &mut generator.rng);
+            plays[f.at].1 = f.moves[f.played].0;
+        }
         let value = q.iter().copied().fold(f64::MIN, f64::max);
         if (value - 0.5).abs() > DECIDED && uniform(&mut generator.rng) >= KEEP_DECIDED {
             continue;
         }
-        let (pt, divergence) = target(&f.pi, &f.c, q, knobs.eta);
         if divergence >= MIN_KL {
             kept.push((r, pt));
         }
@@ -640,6 +673,7 @@ pub fn read_write_rl(
     report: impl Fn(String),
 ) -> io::Result<String> {
     let share = 0.0..=1.0;
+    let finite = 0.0..f64::INFINITY;
     let valid = knobs.games > 0
         && knobs.rows > 0
         && knobs.pass > 0
@@ -649,6 +683,8 @@ pub fn read_write_rl(
         && share.contains(&knobs.hard_ply4_frac)
         && share.contains(&knobs.sf_share)
         && knobs.eta.is_finite()
+        && finite.contains(&knobs.prior_weight)
+        && finite.contains(&knobs.play_tau)
         && !knobs.sf_nodes.is_empty()
         && !knobs.sf_nodes.contains(&0)
         && (knobs.max_updates > 0 || knobs.save_every > 0);
@@ -727,6 +763,9 @@ mod tests {
             hard_ply4_frac: 0.5,
             k: 4,
             eta: 10.0,
+            prior_weight: 1.0,
+            play_tau: 1.0,
+            play_target: false,
             pg_weight: 0.15,
             kl_beta: 0.01,
             mult: 0.1,
@@ -784,7 +823,7 @@ mod tests {
                 false,
             ),
         ] {
-            let (target, kl) = target(&pi, &c, &q, 10.0);
+            let (target, kl) = target(&pi, &c, &q, 10.0, 1.0);
             // A few exps, products and one division per cell, near 1.
             if let Some(expected) = expected {
                 for (t, e) in target.iter().zip(expected) {
@@ -1037,5 +1076,105 @@ mod tests {
             lines[1].starts_with(&format!("1,0.0,{},", seen[0].0)),
             "{csv}"
         );
+    }
+
+    #[test]
+    fn prior_weight_lets_q_overrule_the_prior() {
+        // A blunder (index 0, prior 0.70) and a winner 0.3 ahead (index 2)
+        // at η = 10; index 1 is off C and keeps its prior. A zero prior
+        // weighs 0 at w > 0 and 1 at w = 0.
+        let e3 = (-3.0f64).exp();
+        let (low, zero) = ([0.7, 0.27, 0.03], [0.7, 0.3, 0.0]);
+        for (pi, w, blunder, winner, best_at) in [
+            (low, 1.0, 0.7 * e3, 0.03, 0),
+            (low, 0.15, 0.7f64.powf(0.15) * e3, 0.03f64.powf(0.15), 2),
+            (low, 0.0, e3, 1.0, 2),
+            (zero, 0.15, 0.7f64.powf(0.15) * e3, 0.0, 0),
+            (zero, 0.0, e3, 1.0, 2),
+        ] {
+            let (target, _) = target(&pi, &[0, 2], &[0.4, 0.7], 10.0, w);
+            let (mass, total) = (pi[0] + pi[2], blunder + winner);
+            let expected = [mass * blunder / total, pi[1], mass * winner / total];
+            // One exp, power, product and division per cell, below 1.
+            for (t, e) in target.iter().zip(expected) {
+                assert!((t - e).abs() <= 1e-15, "{pi:?}, w {w}: {target:?}");
+            }
+            assert_eq!(best(&target, &[0, 1, 2]), best_at, "{pi:?}, w {w}");
+        }
+    }
+
+    #[test]
+    fn target_play_advances_the_tree_move() {
+        // From the start the raw policy prefers a2a3 (π_t 0.49) and ranks
+        // e2e4 second (0.07); leaves after e2e4 are worth 0.7, others 0.4,
+        // so π' prefers e2e4.
+        let start = game::initial();
+        let legal = game::legal_cells(&start);
+        let cell = |text| {
+            let mv = game::parse_uci(&start, text).unwrap();
+            let (_, cell) = legal.iter().find(|&&(m, _)| m == mv).unwrap();
+            return u32::try_from(*cell).unwrap();
+        };
+        let (blunder, winner) = (cell("a2a3"), cell("e2e4"));
+        let mut gpu = |call: Call, games: &[&Game], cells: &[Vec<u32>]| {
+            let (Call::Score(_) | Call::Anchor) = call else {
+                unreachable!("one step does not learn");
+            };
+            let rows = games.iter().zip(cells).map(|(game, cells)| {
+                let score = |c| match game.events.is_empty() {
+                    true if c == blunder => 3.0,
+                    true if c == winner => 1.0,
+                    _ => 0.0,
+                };
+                return cells.iter().map(|&c| score(c)).collect();
+            });
+            return Ok(Done::Scores(vec![rows.collect()]));
+        };
+        let mut stockfish = |jobs: &[Job]| {
+            let answers = jobs.iter().map(|job| {
+                let Job::Leaf { fen, .. } = job else {
+                    panic!("leaves only");
+                };
+                let e4 = fen.split('/').nth(4) == Some("4P3");
+                return Answer::Leaf {
+                    expected: if e4 { 0.7 } else { 0.4 },
+                    depth: 1,
+                    nodes: 20,
+                };
+            });
+            return Ok(answers.collect());
+        };
+        for (play_target, expected) in [(false, "a2a3"), (true, "e2e4")] {
+            let knobs = RlKnobs {
+                hard_ply4_frac: 0.0,
+                play_tau: 0.0,
+                play_target,
+                ..knobs()
+            };
+            let mut generator = Gen {
+                live: vec![Live {
+                    game: start.clone(),
+                    depths: [1, 1],
+                    nodes: None,
+                    rows: Vec::new(),
+                }],
+                baseline: [[[0.5; 4]; 2]; 2],
+                rng: 1,
+                ready: Vec::new(),
+                rows: 0,
+                roots: 0,
+                kept: 0,
+                gauged: 0,
+                gap: (0.0, 0),
+            };
+            let openings = [start.clone()];
+            step(&mut generator, &openings, &knobs, &mut gpu, &mut stockfish).unwrap();
+            let live = &generator.live[0];
+            assert_eq!(uci_moves(&live.game), [expected], "{play_target}");
+            let [(root, 1)] = live.rows.as_slice() else {
+                panic!("one kept root");
+            };
+            assert_eq!(root.played, cell(expected), "{play_target}");
+        }
     }
 }
