@@ -1,5 +1,6 @@
-//! Stockfish 19 as a UCI child process over pipes: leaf values and opponent
-//! moves (stage 1 design (d) leaf backend A and (e) ladder opponent).
+//! Stockfish 19 as a UCI child process over pipes: leaf values, opponent
+//! moves (stage 1 design (d) leaf backend A and (e) ladder opponent) and
+//! oracle moves for RL targets.
 
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::Path;
@@ -30,6 +31,8 @@ pub enum Job {
     /// Stockfish's move after UCI `moves` from the start position, after
     /// `ucinewgame`.
     Reply { moves: Vec<String>, nodes: u64 },
+    /// Stockfish's move and value at a FEN, searched as a leaf is.
+    Oracle { fen: String, nodes: u64 },
 }
 
 /// The answer to one `Job`, same variant.
@@ -45,6 +48,8 @@ pub enum Answer {
     },
     /// The UCI `bestmove`.
     Reply(String),
+    /// The UCI `bestmove` and the expected score of its search, as a leaf's.
+    Oracle { mv: String, expected: f64 },
 }
 
 /// One Stockfish process at Threads 1, Hash 1 and UCI_ShowWDL. Dropping it
@@ -158,13 +163,16 @@ fn read_info(line: &str, temperature: f64) -> Option<Answer> {
 }
 
 fn read_job(stockfish: &mut Stockfish, job: &Job, temperature: f64) -> io::Result<Answer> {
-    // ucinewgame clears the hash and histories, about 12 ms. Leaves skip it,
-    // so their answers depend on earlier jobs of the same process.
+    // ucinewgame clears the hash and histories, about 12 ms. Leaves and
+    // oracles skip it, so their answers depend on earlier jobs of the same
+    // process: the hash only reorders a search, and the clear would cost
+    // more than an oracle search of a few thousand nodes.
     let commands = match job {
         Job::Leaf {
             fen,
             limit: Limit::Nodes(n),
-        } => format!("position fen {fen}\ngo nodes {n}\n"),
+        }
+        | Job::Oracle { fen, nodes: n } => format!("position fen {fen}\ngo nodes {n}\n"),
         Job::Leaf {
             fen,
             limit: Limit::Depth(d),
@@ -179,18 +187,33 @@ fn read_job(stockfish: &mut Stockfish, job: &Job, temperature: f64) -> io::Resul
     };
     write_command(stockfish, &commands)?;
     let lines = read_lines(stockfish, "bestmove")?;
-    return match job {
-        Job::Leaf { .. } => lines
+    let leaf = || {
+        lines
             .iter()
             .rev()
             .find(|line| line.starts_with("info ") && line.contains(" score "))
             .and_then(|line| read_info(line, temperature))
-            .ok_or_else(|| invalid("stockfish gave no info line with depth, nodes, score and wdl")),
-        Job::Reply { .. } => lines
+            .ok_or_else(|| invalid("stockfish gave no info line with depth, nodes, score and wdl"))
+    };
+    let best = || {
+        lines
             .last()
             .and_then(|line| line.split_whitespace().nth(1))
-            .map(|word| Answer::Reply(String::from(word)))
-            .ok_or_else(|| invalid("stockfish gave no move after bestmove")),
+            .map(String::from)
+            .ok_or_else(|| invalid("stockfish gave no move after bestmove"))
+    };
+    return match job {
+        Job::Leaf { .. } => leaf(),
+        Job::Reply { .. } => best().map(Answer::Reply),
+        Job::Oracle { .. } => {
+            let Answer::Leaf { expected, .. } = leaf()? else {
+                unreachable!("info lines read as leaves");
+            };
+            Ok(Answer::Oracle {
+                mv: best()?,
+                expected,
+            })
+        }
     };
 }
 
@@ -384,5 +407,31 @@ mod live_tests {
                 println!("{limit:?} {fen} first={first:?} last={last:?} ms_per_leaf={ms:.3}");
             }
         }
+    }
+
+    // A mate in one plays the mate at exactly 1; a queen up or down reads
+    // above 0.9 or below 0.1 at T = 1 (T = 4 tops out at 0.888 short of a
+    // mate score).
+    #[test]
+    #[ignore = "requires stockfish on PATH"]
+    fn oracle() {
+        let mut pool = [open_stockfish(Path::new("stockfish")).unwrap()];
+        let up = "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let down = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 1";
+        let jobs = [MATE_IN_ONE, up, down].map(|fen| Job::Oracle {
+            fen: String::from(fen),
+            nodes: 2000,
+        });
+        let answers = read_jobs(&mut pool, &jobs, 1.0).unwrap();
+        let [
+            Answer::Oracle { mv, expected: mate },
+            Answer::Oracle { expected: up, .. },
+            Answer::Oracle { expected: down, .. },
+        ] = answers.as_slice()
+        else {
+            panic!("{answers:?}");
+        };
+        assert_eq!((mv.as_str(), mate.to_bits()), ("a1a8", 1.0f64.to_bits()));
+        assert!(*up > 0.9 && *down < 0.1, "{answers:?}");
     }
 }
