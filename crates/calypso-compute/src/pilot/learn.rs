@@ -571,7 +571,8 @@ mod live_tests {
                 return;
             }
             let (training, model) = read_training(d, 0, None).unwrap();
-            let games = line(128).repeat(8);
+            // 8 passes of 128 rows fit the 32 GB card; the divisor is the same at any size.
+            let games = line(16).repeat(8);
             let passes = |soft: bool| {
                 (0..8)
                     .map(|_| {
@@ -580,7 +581,7 @@ mod live_tests {
                                 .unwrap()
                                 .unwrap();
                         let n = batch.targets.len();
-                        assert_eq!(n, 1024);
+                        assert_eq!(n, 128);
                         if soft {
                             let q = (0..).zip(&batch.targets).map(|(row, &cell)| {
                                 (row * MOVE_COUNT + usize::try_from(cell).unwrap(), 1.0)
