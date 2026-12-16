@@ -210,13 +210,22 @@ pub fn legal_moves(game: &Game) -> MoveList {
     return movegen::legal::gen_all(&game.board);
 }
 
+/// Legal absolute moves with their mover-frame target cells, as `play`
+/// returns them, empty after an ending (docs/calypso/player.md).
+pub fn legal_cells(game: &Game) -> Vec<(Move, usize)> {
+    let side = game.board.side();
+    return legal_moves(game)
+        .iter()
+        .map(|&mv| (mv, notation(side, mv).1))
+        .collect();
+}
+
 /// Resolve a mover-frame target cell to its legal absolute move, if any
 /// (docs/calypso/player.md). Apply it with `play` against the current board.
 pub fn resolve(game: &Game, cell: usize) -> Option<Move> {
-    return legal_moves(game)
-        .iter()
-        .copied()
-        .find(|mv| notation(game.board.side(), *mv).1 == cell);
+    return legal_cells(game)
+        .into_iter()
+        .find_map(|(mv, target)| (target == cell).then_some(mv));
 }
 
 /// Highest scoring legal absolute move for `play` (docs/calypso/player.md).
@@ -224,13 +233,12 @@ pub fn resolve(game: &Game, cell: usize) -> Option<Move> {
 /// On None, check `ending`: live games require exactly `MOVE_COUNT` finite
 /// raw scores in `play` target order, even for illegal cells.
 pub fn choose(game: &Game, scores: &[f32]) -> Option<Move> {
-    let moves = legal_moves(game);
+    let moves = legal_cells(game);
     if moves.is_empty() || scores.len() != MOVE_COUNT || scores.iter().any(|s| !s.is_finite()) {
         return None;
     }
     return moves
-        .iter()
-        .map(|&mv| (mv, notation(game.board.side(), mv).1))
+        .into_iter()
         .max_by(|(_, a), (_, b)| {
             scores[*a]
                 .partial_cmp(&scores[*b])
@@ -466,8 +474,8 @@ mod tests {
         ] {
             let game = replay(line);
             assert_eq!(resolve(&game, alias), None, "{text}");
-            for &mv in &legal_moves(&game) {
-                let cell = play(&mut game.clone(), mv).unwrap();
+            for (mv, cell) in legal_cells(&game) {
+                assert_eq!(play(&mut game.clone(), mv), Some(cell), "{text} {cell}");
                 assert_eq!(resolve(&game, cell), Some(mv), "{text} {cell}");
             }
             for &(suffix, letter) in choices {
