@@ -221,6 +221,7 @@ impl Dispatch {
                 events: Vec::new(),
                 targets: vec![0; chunk.len()],
                 asks: Vec::new(),
+                soft: None,
             };
             let (mut roots, mut flat) = (Vec::new(), Vec::<u32>::new());
             for (root, &i) in (0u32..).zip(chunk) {

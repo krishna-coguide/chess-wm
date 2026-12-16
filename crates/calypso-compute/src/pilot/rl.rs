@@ -1,0 +1,1041 @@
+//! RL Phase A driver (stage 2 design, 2-2): XL plays itself and Stockfish
+//! from book openings in lock step. Undecided own-move roots get micro-tree
+//! targets over a candidate set; rows wait for their game's result, and one
+//! learner update runs per `rows` kept rows.
+
+use super::ladder::{leaf_values, read_book, uci_moves};
+use super::learn::{Learn, LearnReport, Root, Sample, read_learner};
+use super::selfplay::{DEPTHS, PLY_CAP, argmax, outcome, sample, splitmix};
+use super::tree::{FOUR_PLY, TWO_PLY, top, values};
+use super::*;
+use game::{Game, Move, Outcome};
+use std::path::PathBuf;
+
+// A root whose top legal d1 probability is above this is nearly forced.
+const FORCED: f64 = 0.97;
+// A root value this far from ½ is decided; such roots keep at this rate.
+const DECIDED: f64 = 0.4;
+const KEEP_DECIDED: f64 = 0.2;
+// Rows whose target is closer than this KL (nats) to π_t are dropped.
+const MIN_KL: f64 = 0.01;
+// Anchor cells in a row's reference.
+const REFERENCE: usize = 16;
+// Decay of the outcome baselines, which start at ½.
+const DECAY: f64 = 0.99;
+// Book positions of the anchor KL probe, read every PROBE_EVERY updates.
+const PROBE: usize = 1024;
+const PROBE_EVERY: u32 = 25;
+const HEADER: &str = "update,wall_s,kept_rows,keep_frac,targets_per_h,target_ce,kl_16724,entropy_d1,entropy_d2,entropy_d3,entropy_d4,flip_pct,skipped,d4_vs_d1,d4_d1_disagree,visit_rms,lg_state,probe_kl";
+
+/// The value of a tree leaf for its side to move.
+#[derive(Clone, Copy)]
+pub enum Leaf {
+    /// Stockfish `go depth 1`.
+    NnueDepth1,
+    /// Stockfish `go depth 2`.
+    NnueDepth2,
+    /// Own material quiescence.
+    Material4,
+}
+
+impl Leaf {
+    pub const ALL: [Self; 3] = [Self::NnueDepth1, Self::NnueDepth2, Self::Material4];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NnueDepth1 => "nnue-depth1",
+            Self::NnueDepth2 => "nnue-depth2",
+            Self::Material4 => "material4",
+        }
+    }
+
+    pub fn from_str_value(value: &str) -> Option<Self> {
+        return Self::ALL.into_iter().find(|leaf| leaf.as_str() == value);
+    }
+}
+
+/// Knobs of `read_write_rl` (stage 2 design, 2-2 knobs).
+pub struct RlKnobs {
+    /// Start the learner with zero Muon momentum and Adam moments.
+    pub reset_momentum: bool,
+    /// Updates before the run stops; 0 is open.
+    pub max_updates: u32,
+    /// Live games.
+    pub games: usize,
+    /// Kept rows per update.
+    pub rows: usize,
+    /// Rows per learner pass.
+    pub pass: usize,
+    pub leaf: Leaf,
+    /// Plies of the tree below each candidate move plus one: 2 or 4.
+    pub tree_ply: usize,
+    /// Share of roots of a 2-ply run that take the 4-ply tree.
+    pub hard_ply4_frac: f64,
+    /// Candidates by the d1 policy.
+    pub k: usize,
+    /// Inverse temperature η of the target over Q.
+    pub eta: f64,
+    pub pg_weight: f32,
+    pub kl_beta: f32,
+    pub mult: f64,
+    pub lg_after: u32,
+    /// Share of games against Stockfish.
+    pub sf_share: f64,
+    /// Stockfish's node counts, one drawn per game.
+    pub sf_nodes: Vec<u64>,
+    /// Stockfish processes.
+    pub pool: usize,
+    /// Updates between saves; 0 saves only at `max_updates`.
+    pub save_every: u32,
+    pub seed: u64,
+}
+
+// One request to the model side, beside its games and their legal cells.
+enum Call {
+    // The current model's raw legal scores at these exit weights.
+    Score(Vec<u32>),
+    // The anchor's d1 raw legal scores.
+    Anchor,
+    // One learner update, then a save into this new directory.
+    Learn(Vec<Sample>, Option<PathBuf>),
+}
+
+// The answer to one `Call`: [weighted exit][game][cell] scores or the report.
+enum Done {
+    Scores(Vec<Vec<Vec<f32>>>),
+    Learned(LearnReport),
+}
+
+// One live game: Calypso's visit depth per side (White first), 0 for the
+// side Stockfish plays at `nodes` (None in self-play), and its kept roots
+// with their depths.
+struct Live {
+    game: Game,
+    depths: [usize; 2],
+    nodes: Option<u64>,
+    rows: Vec<(Root, usize)>,
+}
+
+// Outcome baselines by opponent (self-play, Stockfish), Calypso's side
+// and depth.
+type Baseline = [[[f64; 4]; 2]; 2];
+
+// Live games, baselines and the finished samples with their row count;
+// since the last update, the roots treed and kept, the d4 roots treed and
+// the summed Q gap of those whose d4 and d1 argmaxes differ with its count.
+struct Gen {
+    live: Vec<Live>,
+    baseline: Baseline,
+    rng: u64,
+    ready: Vec<Sample>,
+    rows: usize,
+    roots: u32,
+    kept: u32,
+    gauged: u32,
+    gap: (f64, u32),
+}
+
+// One undecided own-move root of live game `i`: the mover's depth, π_t
+// over its legal moves, the candidate legal indices (d1 argmax first), the
+// played index and at depth 4 the d4 argmax.
+struct Found {
+    i: usize,
+    depth: usize,
+    pi: Vec<f64>,
+    moves: Vec<(Move, usize)>,
+    cells: Vec<u32>,
+    c: Vec<usize>,
+    played: usize,
+    deep: Option<usize>,
+}
+
+// A uniform draw in [0, 1) from 53 random bits.
+fn uniform(rng: &mut u64) -> f64 {
+    return (splitmix(rng) >> 11) as f64 / (1u64 << 53) as f64;
+}
+
+// An index below `n`. The modulo bias is below 2^-47 for these counts.
+fn below(n: usize, rng: &mut u64) -> usize {
+    let n = u64::try_from(n).expect("counts fit in u64");
+    return usize::try_from(splitmix(rng) % n).expect("below the count");
+}
+
+// A seeded opening with depths drawn per side; a share of games gives one
+// side, drawn, to Stockfish at a drawn node count.
+fn fresh(openings: &[Game], knobs: &RlKnobs, rng: &mut u64) -> Live {
+    let game = openings[below(openings.len(), rng)].clone();
+    let word = u32::try_from(splitmix(rng) >> 32).expect("the high half fits in u32");
+    let mut depths = [0, 1].map(|side| draw(word, side, &DEPTHS));
+    let mut nodes = None;
+    if uniform(rng) < knobs.sf_share {
+        depths[below(2, rng)] = 0;
+        nodes = Some(knobs.sf_nodes[below(knobs.sf_nodes.len(), rng)]);
+    }
+    return Live {
+        game,
+        depths,
+        nodes,
+        rows: Vec::new(),
+    };
+}
+
+// The mover's depth; 0 is Stockfish. White moves after even plies.
+fn mover(live: &Live) -> usize {
+    return live.depths[live.game.events.len() % 2];
+}
+
+fn legal_u32(legal: &[(Move, usize)]) -> Vec<u32> {
+    let index = |cell: usize| u32::try_from(cell).expect("cells fit in u32");
+    return legal.iter().map(|&(_, cell)| index(cell)).collect();
+}
+
+// Softmax over legal raw scores in FP64, relative to the top score.
+fn policy(scores: &[f32]) -> Vec<f64> {
+    let top = f64::from(scores.iter().copied().fold(f32::MIN, f32::max));
+    let weights = scores
+        .iter()
+        .map(|&s| (f64::from(s) - top).exp())
+        .collect::<Vec<_>>();
+    let total = weights.iter().sum::<f64>();
+    return weights.into_iter().map(|w| w / total).collect();
+}
+
+// The index of the largest probability, ties to the lowest cell.
+fn best(p: &[f64], cells: &[u32]) -> usize {
+    return (0..p.len())
+        .max_by(|&a, &b| p[a].total_cmp(&p[b]).then_with(|| cells[b].cmp(&cells[a])))
+        .expect("a live game has a legal move");
+}
+
+// The candidate set C: the top `k` legal indices by d1 score, then the
+// played index and, at depth 4, the d4 argmax, each once (the d1 argmax
+// leads the top k).
+fn candidates(
+    d1: &[f32],
+    cells: &[u32],
+    k: usize,
+    played: usize,
+    deep: Option<usize>,
+) -> Vec<usize> {
+    let mut c = top(d1, cells, k);
+    for i in [Some(played), deep].into_iter().flatten() {
+        if !c.contains(&i) {
+            c.push(i);
+        }
+    }
+    return c;
+}
+
+// π' on every legal index from π_t = `pi`, the candidate indices `c` and
+// their values `q` (stage 2 design, target construction), and KL(π'‖π_t)
+// in nats. Q̄ = max Q cancels; it keeps every exponent at most 0. Off C,
+// π' = π_t, so only C adds to the KL.
+fn target(pi: &[f64], c: &[usize], q: &[f64], eta: f64) -> (Vec<f64>, f64) {
+    let top = q.iter().copied().fold(f64::MIN, f64::max);
+    let weights = c
+        .iter()
+        .zip(q)
+        .map(|(&a, &v)| pi[a] * (eta * (v - top)).exp())
+        .collect::<Vec<_>>();
+    let mass = c.iter().map(|&a| pi[a]).sum::<f64>();
+    let total = weights.iter().sum::<f64>();
+    let mut out = pi.to_vec();
+    for (&a, w) in c.iter().zip(weights) {
+        out[a] = mass * w / total;
+    }
+    let divergence = kl(&out, pi);
+    return (out, divergence);
+}
+
+// KL(p‖q) in nats over the same legal cells.
+fn kl(p: &[f64], q: &[f64]) -> f64 {
+    return p
+        .iter()
+        .zip(q)
+        .filter(|(a, _)| **a > 0.0)
+        .map(|(a, b)| a * (a / b).ln())
+        .sum();
+}
+
+// The sample of a finished game: each kept root's advantage is its
+// mover's score z (1, ½ or 0; the cap draws) less the baseline of its
+// opponent kind, side and depth before this game. Then each Calypso side's
+// baseline moves toward its z.
+fn finish(live: Live, end: Option<Outcome>, baseline: &mut Baseline) -> Sample {
+    let white = game::initial().board.side();
+    let z = |side: usize| {
+        let winner = end.and_then(|o| o.winner());
+        return winner.map_or(0.5, |w| f64::from(u8::from((w == white) == (side == 0))));
+    };
+    let kind = usize::from(live.nodes.is_some());
+    let roots = live
+        .rows
+        .into_iter()
+        .map(|(mut root, depth)| {
+            let side = usize::try_from(root.slot % 2).expect("a side fits");
+            let gap = z(side) - baseline[kind][side][depth.strict_sub(1)];
+            root.advantage = gap as f32;
+            return root;
+        })
+        .collect();
+    for (side, &depth) in live.depths.iter().enumerate() {
+        if depth > 0 {
+            let b = &mut baseline[kind][side][depth.strict_sub(1)];
+            *b = DECAY * *b + (1.0 - DECAY) * z(side);
+        }
+    }
+    return Sample {
+        game: live.game,
+        roots,
+    };
+}
+
+// Play `mv` in live game `i`. A finished game hands its rows over as a
+// sample and a fresh game takes its place. None for an illegal move.
+fn advance(
+    generator: &mut Gen,
+    i: usize,
+    mv: Move,
+    openings: &[Game],
+    knobs: &RlKnobs,
+) -> Option<()> {
+    let game = &mut generator.live[i].game;
+    game::play(game, mv)?;
+    let end = outcome(game);
+    if end.is_none() && game.events.len() < PLY_CAP {
+        return Some(());
+    }
+    let next = fresh(openings, knobs, &mut generator.rng);
+    let done = std::mem::replace(&mut generator.live[i], next);
+    let sample = finish(done, end, &mut generator.baseline);
+    if !sample.roots.is_empty() {
+        generator.rows = generator.rows.strict_add(sample.roots.len());
+        generator.ready.push(sample);
+    }
+    return Some(());
+}
+
+fn scores(
+    gpu: &mut impl FnMut(Call, &[&Game], &[Vec<u32>]) -> io::Result<Done>,
+    call: Call,
+    games: &[&Game],
+    cells: &[Vec<u32>],
+) -> io::Result<Vec<Vec<Vec<f32>>>> {
+    let Done::Scores(scores) = gpu(call, games, cells)? else {
+        unreachable!("score calls answer scores");
+    };
+    return Ok(scores);
+}
+
+// One ply of every live game: Stockfish's replies, then Calypso's moves by
+// mover depth, each group one forward with the d1 exit and its deepest.
+// Calypso samples at τ = 1 from the deepest exit. Its undecided roots
+// (max π_t ≤ FORCED) get Q over C from one tree call per tree depth, then
+// decided roots keep at KEEP_DECIDED and targets within MIN_KL drop. Kept
+// rows take the anchor's top REFERENCE cells from one forward.
+fn step(
+    generator: &mut Gen,
+    openings: &[Game],
+    knobs: &RlKnobs,
+    gpu: &mut impl FnMut(Call, &[&Game], &[Vec<u32>]) -> io::Result<Done>,
+    stockfish: &mut impl FnMut(&[Job]) -> io::Result<Vec<Answer>>,
+) -> io::Result<()> {
+    let theirs = (0..generator.live.len())
+        .filter(|&i| mover(&generator.live[i]) == 0)
+        .collect::<Vec<_>>();
+    let jobs = theirs
+        .iter()
+        .map(|&i| Job::Reply {
+            moves: uci_moves(&generator.live[i].game),
+            nodes: generator.live[i]
+                .nodes
+                .expect("Stockfish plays at its nodes"),
+        })
+        .collect::<Vec<_>>();
+    for (&i, answer) in theirs.iter().zip(stockfish(&jobs)?) {
+        let Answer::Reply(text) = answer else {
+            unreachable!("reply jobs answer replies");
+        };
+        let mv = game::parse_uci(&generator.live[i].game, &text).ok_or(ErrorKind::InvalidData)?;
+        advance(generator, i, mv, openings, knobs).ok_or(ErrorKind::InvalidData)?;
+    }
+
+    let (mut found, mut plays) = (Vec::new(), Vec::new());
+    for depth in 1..=DEPTHS.len() {
+        let group = (0..generator.live.len())
+            .filter(|&i| mover(&generator.live[i]) == depth)
+            .collect::<Vec<_>>();
+        if group.is_empty() {
+            continue;
+        }
+        let legal = group
+            .iter()
+            .map(|&i| game::legal_cells(&generator.live[i].game))
+            .collect::<Vec<_>>();
+        let cells = legal.iter().map(|l| legal_u32(l)).collect::<Vec<_>>();
+        let mut exits = deepest(depth);
+        exits[0] = 1;
+        let games = group
+            .iter()
+            .map(|&i| &generator.live[i].game)
+            .collect::<Vec<_>>();
+        let scores = scores(gpu, Call::Score(exits), &games, &cells)?;
+        let (first, last) = (&scores[0], scores.last().expect("the deepest exit"));
+        for (j, ((&i, moves), cells)) in group.iter().zip(legal).zip(cells).enumerate() {
+            let played = sample(&last[j], 1.0, &mut generator.rng);
+            plays.push((i, moves[played].0));
+            let pi = policy(&first[j]);
+            if pi.iter().copied().fold(0.0, f64::max) > FORCED {
+                continue;
+            }
+            let deep = (depth == 4).then(|| argmax(&last[j], &cells));
+            let c = candidates(&first[j], &cells, knobs.k, played, deep);
+            found.push(Found {
+                i,
+                depth,
+                pi,
+                moves,
+                cells,
+                c,
+                played,
+                deep,
+            });
+        }
+    }
+
+    let four = found
+        .iter()
+        .map(|_| knobs.tree_ply == 4 || uniform(&mut generator.rng) < knobs.hard_ply4_frac)
+        .collect::<Vec<_>>();
+    let mut q = vec![Vec::new(); found.len()];
+    let mut d1 = |games: &[&Game], cells: &[Vec<u32>]| {
+        let mut d1 = scores(gpu, Call::Score(vec![1]), games, cells)?;
+        return Ok(d1.pop().expect("one exit"));
+    };
+    let mut leaf = |games: &[&Game]| match knobs.leaf {
+        Leaf::NnueDepth1 => leaf_values(games, Limit::Depth(1), stockfish),
+        Leaf::NnueDepth2 => leaf_values(games, Limit::Depth(2), stockfish),
+        Leaf::Material4 => Ok(games
+            .iter()
+            .map(|game| game::material_expected(game::material_qsearch(game)))
+            .collect()),
+    };
+    for (widths, ply4) in [(&TWO_PLY[1..], false), (&FOUR_PLY[1..], true)] {
+        let at = (0..found.len())
+            .filter(|&r| four[r] == ply4)
+            .collect::<Vec<_>>();
+        if at.is_empty() {
+            continue;
+        }
+        let roots = at
+            .iter()
+            .map(|&r| &generator.live[found[r].i].game)
+            .collect::<Vec<_>>();
+        let moves = at
+            .iter()
+            .map(|&r| found[r].c.iter().map(|&a| found[r].moves[a].0).collect())
+            .collect::<Vec<Vec<Move>>>();
+        for (&r, v) in at
+            .iter()
+            .zip(values(&roots, &moves, widths, &mut d1, &mut leaf)?)
+        {
+            q[r] = v;
+        }
+    }
+
+    let mut kept = Vec::new();
+    for (r, (f, q)) in found.iter().zip(&q).enumerate() {
+        if let Some(deep) = f.deep {
+            generator.gauged = generator.gauged.strict_add(1);
+            let at =
+                f.c.iter()
+                    .position(|&a| a == deep)
+                    .expect("C holds the d4 argmax");
+            // C starts with the d1 argmax.
+            if at != 0 {
+                generator.gap = (
+                    generator.gap.0 + q[at] - q[0],
+                    generator.gap.1.strict_add(1),
+                );
+            }
+        }
+        let value = q.iter().copied().fold(f64::MIN, f64::max);
+        if (value - 0.5).abs() > DECIDED && uniform(&mut generator.rng) >= KEEP_DECIDED {
+            continue;
+        }
+        let (pt, divergence) = target(&f.pi, &f.c, q, knobs.eta);
+        if divergence >= MIN_KL {
+            kept.push((r, pt));
+        }
+    }
+    let count = |n: usize| u32::try_from(n).expect("roots fit in u32");
+    generator.roots = generator.roots.strict_add(count(found.len()));
+    generator.kept = generator.kept.strict_add(count(kept.len()));
+    if !kept.is_empty() {
+        let games = kept
+            .iter()
+            .map(|&(r, _)| &generator.live[found[r].i].game)
+            .collect::<Vec<_>>();
+        let cells = kept
+            .iter()
+            .map(|&(r, _)| found[r].cells.clone())
+            .collect::<Vec<_>>();
+        let anchor = scores(gpu, Call::Anchor, &games, &cells)?
+            .pop()
+            .expect("one exit");
+        for ((r, pt), anchor) in kept.into_iter().zip(anchor) {
+            let f = &found[r];
+            let reference = top(&anchor, &f.cells, REFERENCE);
+            let p = policy(&reference.iter().map(|&a| anchor[a]).collect::<Vec<_>>());
+            let live = &mut generator.live[f.i];
+            let root = Root {
+                slot: u32::try_from(live.game.events.len()).expect("plies fit in u32"),
+                target: f
+                    .cells
+                    .iter()
+                    .zip(&pt)
+                    .map(|(&c, &p)| (c, p as f32))
+                    .collect(),
+                reference: reference
+                    .iter()
+                    .zip(p)
+                    .map(|(&a, p)| (f.cells[a], p as f32))
+                    .collect(),
+                played: f.cells[f.played],
+                advantage: 0.0,
+                reversal: best(&pt, &f.cells) != best(&f.pi, &f.cells),
+            };
+            live.rows.push((root, f.depth));
+        }
+    }
+
+    for (i, mv) in plays {
+        advance(generator, i, mv, openings, knobs).expect("sampled moves are legal");
+    }
+    return Ok(());
+}
+
+// Updates until `max_updates` (0 is open): generate until at least `rows`
+// kept rows are in finished games, then one learner update over them, a
+// save every `save_every` updates and at the last into `rundir/<update>`,
+// and one `csv` line. Every PROBE_EVERY updates the mean KL(anchor‖current)
+// of d1 over the first PROBE openings. Returns the last line.
+fn train(
+    knobs: &RlKnobs,
+    openings: &[Game],
+    rundir: &Path,
+    csv: &mut impl Write,
+    gpu: &mut impl FnMut(Call, &[&Game], &[Vec<u32>]) -> io::Result<Done>,
+    stockfish: &mut impl FnMut(&[Job]) -> io::Result<Vec<Answer>>,
+    clock: &impl Fn() -> u64,
+    report: &impl Fn(String),
+) -> io::Result<String> {
+    writeln!(csv, "{HEADER}")?;
+    let probe = openings.iter().take(PROBE).collect::<Vec<_>>();
+    let probe_cells = probe
+        .iter()
+        .map(|game| legal_u32(&game::legal_cells(game)))
+        .collect::<Vec<_>>();
+    let anchor = scores(gpu, Call::Anchor, &probe, &probe_cells)?
+        .pop()
+        .expect("one exit");
+    let anchor = anchor.iter().map(|s| policy(s)).collect::<Vec<_>>();
+    let mut rng = knobs.seed;
+    let live = (0..knobs.games)
+        .map(|_| fresh(openings, knobs, &mut rng))
+        .collect();
+    let mut generator = Gen {
+        live,
+        baseline: [[[0.5; 4]; 2]; 2],
+        rng,
+        ready: Vec::new(),
+        rows: 0,
+        roots: 0,
+        kept: 0,
+        gauged: 0,
+        gap: (0.0, 0),
+    };
+    let ratio = |n: f64, d: f64| if d > 0.0 { n / d } else { 0.0 };
+    let start = clock();
+    let mut update = 0u32;
+    loop {
+        update = update.strict_add(1);
+        let begun = clock();
+        while generator.rows < knobs.rows {
+            step(&mut generator, openings, knobs, gpu, stockfish)?;
+        }
+        let samples = std::mem::take(&mut generator.ready);
+        let last = update == knobs.max_updates;
+        let save = (update.is_multiple_of(knobs.save_every) || last)
+            .then(|| rundir.join(update.to_string()));
+        let Done::Learned(r) = gpu(Call::Learn(samples, save), &[], &[])? else {
+            unreachable!("learn calls answer reports");
+        };
+        let mut probe_kl = String::new();
+        if update.is_multiple_of(PROBE_EVERY) {
+            let current = scores(gpu, Call::Score(vec![1]), &probe, &probe_cells)?
+                .pop()
+                .expect("one exit");
+            let total = anchor
+                .iter()
+                .zip(&current)
+                .map(|(p, s)| kl(p, &policy(s)))
+                .sum::<f64>();
+            probe_kl = format!("{:.6}", total / probe.len() as f64);
+        }
+        // A wall clock can step back.
+        let now = clock();
+        let hours = now.saturating_sub(begun) as f64 / 3.6e9;
+        let rows = r.rows as f64;
+        let [e1, e2, e3, e4] = r.entropy;
+        let line = format!(
+            "{update},{:.1},{},{:.4},{:.0},{:.6},{:.6},{e1:.4},{e2:.4},{e3:.4},{e4:.4},{:.4},{},{:.6},{:.4},{:.6},{},{probe_kl}",
+            now.saturating_sub(start) as f64 / 1e6,
+            r.rows,
+            ratio(f64::from(generator.kept), f64::from(generator.roots)),
+            ratio(rows, hours),
+            r.target_ce,
+            r.kl_anchor,
+            r.flip_pct,
+            u8::from(r.skipped),
+            ratio(generator.gap.0, f64::from(generator.gap.1)),
+            ratio(f64::from(generator.gap.1), f64::from(generator.gauged)),
+            r.visit_rms,
+            r.lg_state.as_str(),
+        );
+        writeln!(csv, "{line}")?;
+        csv.flush()?;
+        report(line.clone());
+        (
+            generator.rows,
+            generator.roots,
+            generator.kept,
+            generator.gauged,
+            generator.gap,
+        ) = (0, 0, 0, 0, (0.0, 0));
+        if last {
+            return Ok(line);
+        }
+    }
+}
+
+/// Phase A RL of XL (stage 2 design, 2-2) from the version 5 `state` with
+/// the frozen version 5 `anchor` as the reference, both only read. Plays
+/// `knobs.games` games in lock step from seeded openings of the PGN `book`
+/// against itself and Stockfish at `stockfish`, which runs as `knobs.pool`
+/// processes for its moves and the tree's leaves. Creates `rundir`, which
+/// must not exist, with `rl.csv` (one line per update) and saves in
+/// `<update>/state`. Returns the last line. The caller owns and drains the
+/// client and supplies a microsecond clock.
+pub fn read_write_rl(
+    client: &Client,
+    state: &Path,
+    anchor: &Path,
+    rundir: &Path,
+    book: &Path,
+    stockfish: &Path,
+    knobs: &RlKnobs,
+    clock: impl Fn() -> u64,
+    memory: impl Fn(bool) -> io::Result<()>,
+    report: impl Fn(String),
+) -> io::Result<String> {
+    let share = 0.0..=1.0;
+    let valid = knobs.games > 0
+        && knobs.rows > 0
+        && knobs.pass > 0
+        && knobs.k > 0
+        && knobs.pool > 0
+        && matches!(knobs.tree_ply, 2 | 4)
+        && share.contains(&knobs.hard_ply4_frac)
+        && share.contains(&knobs.sf_share)
+        && knobs.eta.is_finite()
+        && !knobs.sf_nodes.is_empty()
+        && !knobs.sf_nodes.contains(&0)
+        && (knobs.max_updates > 0 || knobs.save_every > 0);
+    if !valid {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let openings = read_book(&std::fs::read_to_string(book)?).ok_or(ErrorKind::InvalidData)?;
+    if openings.is_empty() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut d = Dispatch::new(client, Size::Xl)?;
+    let (mut learner, model) = read_learner(&mut d, state, knobs.reset_momentum)?;
+    let (values, ..) = checkpoint::read_masters(anchor)?;
+    let master = d.upload(values)?;
+    let frozen = d.read_model(&layout(d.size), &master)?;
+    d.read_totals()?;
+    memory(true)?;
+    let learn = Learn {
+        pass: knobs.pass,
+        multiplier: knobs.mult,
+        pg_weight: knobs.pg_weight,
+        kl_beta: knobs.kl_beta,
+        lg_after: knobs.lg_after,
+    };
+    let mut model = Some(model);
+    let mut gpu = |call: Call, games: &[&Game], cells: &[Vec<u32>]| match call {
+        Call::Score(exits) => {
+            let current = model.as_ref().expect("the model is back after each update");
+            Ok(Done::Scores(
+                d.read_legal_scores(current, games, cells, &exits, 0.0)?,
+            ))
+        }
+        Call::Anchor => Ok(Done::Scores(d.read_legal_scores(
+            &frozen,
+            games,
+            cells,
+            &[1],
+            0.0,
+        )?)),
+        Call::Learn(samples, save) => {
+            let current = model.take().expect("the model is back after each update");
+            let (next, report) = d.read_rl_update(&mut learner, current, samples, &learn)?;
+            model = Some(next);
+            if let Some(dir) = save {
+                d.write_rl_save(&learner, &dir)?;
+            }
+            Ok(Done::Learned(report))
+        }
+    };
+    let mut processes = (0..knobs.pool)
+        .map(|_| open_stockfish(stockfish))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut jobs = |jobs: &[Job]| read_jobs(&mut processes, jobs, TEMPERATURE);
+    std::fs::create_dir(rundir)?;
+    let mut csv = File::create_new(rundir.join("rl.csv"))?;
+    return train(
+        knobs, &openings, rundir, &mut csv, &mut gpu, &mut jobs, &clock, &report,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pilot::learn::Lg;
+    use std::cell::Cell;
+
+    fn knobs() -> RlKnobs {
+        return RlKnobs {
+            reset_momentum: true,
+            max_updates: 2,
+            games: 8,
+            rows: 24,
+            pass: 768,
+            leaf: Leaf::NnueDepth1,
+            tree_ply: 2,
+            hard_ply4_frac: 0.5,
+            k: 4,
+            eta: 10.0,
+            pg_weight: 0.15,
+            kl_beta: 0.01,
+            mult: 0.1,
+            lg_after: 200,
+            sf_share: 0.5,
+            sf_nodes: vec![60, 120, 250],
+            pool: 1,
+            save_every: 0,
+            seed: 5,
+        };
+    }
+
+    fn replay(line: &str) -> Game {
+        let mut game = game::initial();
+        for text in line.split(' ') {
+            let mv = game::parse_uci(&game, text).unwrap();
+            game::play(&mut game, mv).unwrap();
+        }
+        return game;
+    }
+
+    #[test]
+    fn targets_by_hand() {
+        let pi = [0.5, 0.3, 0.15, 0.05];
+        let c = [0, 1, 3];
+        // q = (0.5, 0.6, 0.4), η = 10: weights π·e^{10(Q - 0.6)} over C,
+        // rescaled to M_C = 0.85; index 2 is off C and keeps 0.15.
+        let (e1, e2) = ((-1.0f64).exp(), (-2.0f64).exp());
+        let sum = 0.5 * e1 + 0.3 + 0.05 * e2;
+        let moved = [
+            0.85 * 0.5 * e1 / sum,
+            0.85 * 0.3 / sum,
+            0.15,
+            0.85 * 0.05 * e2 / sum,
+        ];
+        let moved_kl = (0..4)
+            .map(|a| moved[a] * (moved[a] / pi[a]).ln())
+            .sum::<f64>();
+        // Small gains: 0.52 moves the target by KL 0.0040, 0.55 by 0.026.
+        for (q, expected, divergence, keeps, reversal) in [
+            ([0.5, 0.6, 0.4], Some(moved), moved_kl, true, true),
+            ([0.5, 0.5, 0.5], Some(pi), 0.0, false, false),
+            (
+                [0.5, 0.52, 0.5],
+                None,
+                0.004_019_208_405_718_28,
+                false,
+                false,
+            ),
+            (
+                [0.5, 0.55, 0.5],
+                None,
+                0.025_990_294_029_726_236,
+                true,
+                false,
+            ),
+        ] {
+            let (target, kl) = target(&pi, &c, &q, 10.0);
+            // A few exps, products and one division per cell, near 1.
+            if let Some(expected) = expected {
+                for (t, e) in target.iter().zip(expected) {
+                    assert!((t - e).abs() <= 1e-15, "{q:?}: {target:?}");
+                }
+            }
+            assert!((target.iter().sum::<f64>() - 1.0).abs() <= 1e-15, "{q:?}");
+            assert!((kl - divergence).abs() <= 1e-15, "{q:?}: {kl}");
+            assert_eq!(kl >= MIN_KL, keeps, "{q:?}");
+            let cells = [3, 1, 2, 0];
+            assert_eq!(
+                best(&target, &cells) != best(&pi, &cells),
+                reversal,
+                "{q:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn candidates_add_the_deep_argmax() {
+        let cells = [10, 11, 12, 13, 14, 15];
+        let d1 = [1.0, 4.0, 3.0, 2.0, 5.0, 0.0];
+        for (k, played, deep, expected) in [
+            (4, 2, None, &[4, 1, 2, 3][..]),
+            (4, 5, None, &[4, 1, 2, 3, 5]),
+            (4, 5, Some(0), &[4, 1, 2, 3, 5, 0]),
+            (2, 4, Some(3), &[4, 1, 3]),
+            (2, 0, Some(0), &[4, 1, 0]),
+        ] {
+            let c = candidates(&d1, &cells, k, played, deep);
+            assert_eq!(c, expected, "k {k}, played {played}, deep {deep:?}");
+        }
+    }
+
+    // A root at `slot` with a placeholder target.
+    fn root(slot: u32) -> Root {
+        return Root {
+            slot,
+            target: vec![(0, 1.0)],
+            reference: vec![(0, 1.0)],
+            played: 0,
+            advantage: 9.0,
+            reversal: false,
+        };
+    }
+
+    #[test]
+    fn rows_wait_for_the_result() {
+        let knobs = knobs();
+        let openings = [game::initial()];
+        let mut baseline = [[[0.5; 4]; 2]; 2];
+        baseline[0][1][2] = 0.3;
+        // White at depth 2 against Stockfish; Black mates next with Qh4.
+        let against = Live {
+            game: replay("f2f3 e7e5 g2g4"),
+            depths: [2, 0],
+            nodes: Some(60),
+            rows: vec![(root(2), 2)],
+        };
+        // Self-play, White at depth 1 and Black at depth 3.
+        let selfplay = Live {
+            game: replay("e2e4 e7e5 g1f3"),
+            depths: [1, 3],
+            nodes: None,
+            rows: vec![(root(1), 3), (root(2), 1)],
+        };
+        let mut generator = Gen {
+            live: vec![against, selfplay],
+            baseline,
+            rng: 1,
+            ready: Vec::new(),
+            rows: 0,
+            roots: 0,
+            kept: 0,
+            gauged: 0,
+            gap: (0.0, 0),
+        };
+        let mv = |generator: &Gen, i: usize, text| {
+            game::parse_uci(&generator.live[i].game, text).unwrap()
+        };
+        for (i, text) in [(0, "a7a6"), (1, "b8c6")] {
+            let mv = mv(&generator, i, text);
+            advance(&mut generator, i, mv, &openings, &knobs).unwrap();
+        }
+        assert!(generator.ready.is_empty() && generator.rows == 0);
+        assert_eq!(generator.live[1].rows.len(), 2);
+        assert_eq!(generator.baseline, baseline);
+
+        let mut generator = Gen {
+            live: vec![Live {
+                game: replay("f2f3 e7e5 g2g4"),
+                depths: [2, 0],
+                nodes: Some(60),
+                rows: vec![(root(2), 2)],
+            }],
+            ..generator
+        };
+        let mate = mv(&generator, 0, "d8h4");
+        advance(&mut generator, 0, mate, &openings, &knobs).unwrap();
+        assert_eq!(generator.rows, 1);
+        assert!(generator.live[0].rows.is_empty() && generator.live[0].game.events.is_empty());
+        let [sample] = generator.ready.as_slice() else {
+            panic!("one sample");
+        };
+        assert_eq!(sample.game.events.len(), 4);
+        assert_eq!(sample.roots[0].advantage, -0.5);
+        let mut expected = baseline;
+        expected[1][0][1] = 0.99 * 0.5;
+        assert_eq!(generator.baseline, expected);
+
+        // A capped self-play game draws: Black's depth-3 baseline 0.3 gives
+        // its row +0.2 and moves to 0.302; White's depth 1 stays at ½.
+        let capped = Live {
+            game: replay("e2e4 e7e5 g1f3 b8c6"),
+            depths: [1, 3],
+            nodes: None,
+            rows: vec![(root(1), 3), (root(2), 1)],
+        };
+        let sample = finish(capped, None, &mut generator.baseline);
+        let advantages = sample.roots.iter().map(|r| r.advantage).collect::<Vec<_>>();
+        assert_eq!(advantages, [(0.5f64 - 0.3) as f32, 0.0]);
+        expected[0][1][2] = 0.99 * 0.3 + 0.01 * 0.5;
+        assert_eq!(generator.baseline, expected);
+    }
+
+    // A value in [0, 1) from a hash of the text and a salt.
+    fn hash(text: &str, salt: u64) -> f64 {
+        let mut key = text
+            .bytes()
+            .fold(salt, |h, b| h.rotate_left(8) ^ u64::from(b));
+        return uniform(&mut key);
+    }
+
+    // Raw scores from a hash of the position, exit and cell.
+    fn fake_scores(games: &[&Game], cells: &[Vec<u32>], exits: usize) -> Vec<Vec<Vec<f32>>> {
+        return (0u64..u64::try_from(exits).unwrap())
+            .map(|exit| {
+                let rows = games.iter().zip(cells).map(|(game, cells)| {
+                    assert_eq!(legal_u32(&game::legal_cells(game)), *cells);
+                    let fen = game.board.to_string();
+                    let row = cells.iter().map(|&c| {
+                        return (4.0 * hash(&fen, (exit << 32) ^ u64::from(c))) as f32;
+                    });
+                    return row.collect();
+                });
+                return rows.collect();
+            })
+            .collect();
+    }
+
+    #[test]
+    fn trains_at_the_threshold() {
+        let knobs = knobs();
+        let openings = ["e2e4 e7e5", "d2d4 d7d5 c2c4", "g1f3"].map(replay);
+        let updates = Cell::new(Vec::new());
+        let mut gpu = |call: Call, games: &[&Game], cells: &[Vec<u32>]| match call {
+            Call::Score(exits) => {
+                let weighted = exits.iter().filter(|&&w| w > 0).count();
+                assert!(exits[0] == 1 && exits.last() == Some(&1), "{exits:?}");
+                Ok(Done::Scores(fake_scores(games, cells, weighted)))
+            }
+            Call::Anchor => Ok(Done::Scores(fake_scores(games, cells, 1))),
+            Call::Learn(samples, save) => {
+                let rows = samples.iter().map(|s| s.roots.len()).sum::<usize>();
+                assert!(rows >= knobs.rows);
+                for sample in &samples {
+                    let ended =
+                        outcome(&sample.game).is_some() || sample.game.events.len() >= PLY_CAP;
+                    assert!(ended);
+                    let moves = uci_moves(&sample.game);
+                    for root in &sample.roots {
+                        let slot = usize::try_from(root.slot).unwrap();
+                        let game = replay(&moves[..slot].join(" "));
+                        let legal = legal_u32(&game::legal_cells(&game));
+                        let cells = root.target.iter().map(|&(c, _)| c).collect::<Vec<_>>();
+                        assert_eq!(cells, legal);
+                        assert!(legal.contains(&root.played));
+                        let mass = root.target.iter().map(|&(_, p)| f64::from(p)).sum::<f64>();
+                        // f32 rounding of each probability.
+                        assert!((mass - 1.0).abs() < 1e-5, "{mass}");
+                        assert!(root.reference.len() <= REFERENCE);
+                        assert!(root.reference.iter().all(|(c, _)| legal.contains(c)));
+                        assert!((-1.0..=1.0).contains(&root.advantage));
+                    }
+                }
+                let mut seen = updates.take();
+                seen.push((rows, save));
+                updates.set(seen);
+                Ok(Done::Learned(LearnReport {
+                    rows,
+                    target_ce: 1.0,
+                    kl_anchor: 0.0,
+                    entropy: [1.0; 4],
+                    norm: 1.0,
+                    skipped: false,
+                    flip_pct: 0.0,
+                    visit_rms: 1.0,
+                    lg_state: Lg::Frozen,
+                }))
+            }
+        };
+        let mut stockfish = |jobs: &[Job]| {
+            let answers = jobs.iter().map(|job| match job {
+                Job::Leaf {
+                    fen,
+                    limit: Limit::Depth(1),
+                } => Answer::Leaf {
+                    expected: hash(fen, 7),
+                    depth: 1,
+                    nodes: 20,
+                },
+                Job::Reply { moves, nodes } => {
+                    assert!(knobs.sf_nodes.contains(nodes));
+                    let game = replay(&moves.join(" "));
+                    let legal = game::legal_moves(&game);
+                    Answer::Reply(legal[legal.len() / 2].to_string())
+                }
+                Job::Leaf { .. } => panic!("depth 1 leaves only"),
+            });
+            return Ok(answers.collect());
+        };
+        let ticks = Cell::new(0u64);
+        let clock = || {
+            ticks.set(ticks.get().strict_add(1000));
+            return ticks.get();
+        };
+        let mut csv = Vec::new();
+        let rundir = Path::new("run");
+        train(
+            &knobs,
+            &openings,
+            rundir,
+            &mut csv,
+            &mut gpu,
+            &mut stockfish,
+            &clock,
+            &|_| {},
+        )
+        .unwrap();
+        let seen = updates.take();
+        let saves = seen
+            .iter()
+            .map(|(_, save)| save.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(saves, [None, Some(rundir.join("2"))]);
+        let csv = String::from_utf8(csv).unwrap();
+        let lines = csv.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3, "{csv}");
+        assert!(
+            lines[1].starts_with(&format!("1,0.0,{},", seen[0].0)),
+            "{csv}"
+        );
+    }
+}

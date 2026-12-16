@@ -434,7 +434,7 @@ fn read_missing(data: &Path, list: &List, cursors: &[Cursor]) -> io::Result<(Vec
     return Ok((missing, bad));
 }
 
-fn write_file(
+pub(super) fn write_file(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -803,6 +803,7 @@ pub fn read_write_run(
                         multiplier,
                         &clips,
                         drift.as_ref(),
+                        1.0,
                     )?;
                     sphered = sphered.strict_add(u32::from(drift.is_some()));
                     let gains = d.read_gains(&model)?;
@@ -1363,6 +1364,7 @@ mod tests {
             peaks: vec![12.0, 7.25],
             log_z: 9.927_204,
             exits: Vec::new(),
+            soft: Vec::new(),
         };
         assert_eq!(
             diagnostics(&diag, &[1.0, 0.996_26]),

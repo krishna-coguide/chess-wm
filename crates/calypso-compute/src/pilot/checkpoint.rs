@@ -328,25 +328,48 @@ pub(super) fn read_header(
     return Ok((progress, [version, roots, limit, step], rate, depths));
 }
 
-/// FP32 masters, deepest weighted depth, pass roots, optimizer step and
-/// rate multiplier of a version 2 to 5 XL state, after checking its header
-/// and the whole finite payload through EOF. The counts and list can't
-/// exceed what the smaller, pre-version 5 payload leaves of the file.
-pub(super) fn read_masters(path: &Path) -> io::Result<(Vec<f32>, usize, usize, u32, f64)> {
+// An XL state's pass roots, update moves, optimizer step, rate multiplier
+// and depth weights.
+pub(super) struct Header {
+    pub(super) roots: u32,
+    pub(super) moves: u32,
+    pub(super) step: u32,
+    pub(super) multiplier: f64,
+    pub(super) depths: Vec<u32>,
+}
+
+// A whole XL state file: its header and the three slabs.
+pub(super) fn read_state(path: &Path) -> io::Result<(Header, Vec<f32>)> {
     let file = File::open(path)?;
     let bytes = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
     let old = values(Size::Xl).strict_sub(recall()?.1.strict_mul(3));
     let room = bytes.saturating_sub(old.strict_mul(size_of::<f32>()));
     let mut input = BufReader::new(file);
-    let (_, [version, roots, _, step], multiplier, depths) = read_header(&mut input, room)?;
+    let (_, [version, roots, moves, step], multiplier, depths) = read_header(&mut input, room)?;
     let values = read_slabs(&mut input, version)?;
-    let roots = usize::try_from(roots).expect("u32 fits");
-    return Ok((
-        values[..layout(Size::Xl).values].to_vec(),
-        depths.len(),
+    let header = Header {
         roots,
+        moves,
         step,
         multiplier,
+        depths,
+    };
+    return Ok((header, values));
+}
+
+/// FP32 masters, deepest weighted depth, pass roots, optimizer step and
+/// rate multiplier of a version 2 to 5 XL state, after checking its header
+/// and the whole finite payload through EOF. The counts and list can't
+/// exceed what the smaller, pre-version 5 payload leaves of the file.
+pub(super) fn read_masters(path: &Path) -> io::Result<(Vec<f32>, usize, usize, u32, f64)> {
+    let (header, values) = read_state(path)?;
+    let roots = usize::try_from(header.roots).expect("u32 fits");
+    return Ok((
+        values[..layout(Size::Xl).values].to_vec(),
+        header.depths.len(),
+        roots,
+        header.step,
+        header.multiplier,
     ));
 }
 

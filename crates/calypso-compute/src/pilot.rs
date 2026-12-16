@@ -2,8 +2,10 @@ mod block;
 mod checkpoint;
 mod dispatch;
 mod ladder;
+mod learn;
 mod model;
 mod norms;
+mod rl;
 mod run;
 mod selfplay;
 mod stockfish;
@@ -26,6 +28,7 @@ use game_records::{Record, read_game};
 pub use ladder::{Variant, read_write_ladder};
 use model::{Block, Layout, Model, Size, layout};
 pub use norms::read_norms;
+pub use rl::{Leaf, RlKnobs, read_write_rl};
 pub use run::{RunLimit, read_heldout, read_write_run};
 pub use selfplay::read_write_selfplay;
 use std::fs::File;
@@ -51,6 +54,7 @@ const PEAK_ATTEMPTS: u32 = 8;
 // board's scores keeps every slot's history but only the asking roots' rows
 // and targets: the history read alone joins boards (forward). `asks` holds
 // each root's slot in root order; empty, the roots are the last slots.
+// `soft` replaces the one-hot targets in the update (learn.rs).
 struct Batch {
     games: usize,
     features: Vec<f32>,
@@ -59,6 +63,18 @@ struct Batch {
     events: Vec<u32>,
     targets: Vec<u32>,
     asks: Vec<u32>,
+    soft: Option<Soft>,
+}
+
+// A pass's soft targets: q's terms as (root · MOVE_COUNT + cell, value),
+// summed into a dense table only when the pass runs, then per exit in visit
+// order (c, s) per root (policy.rs::coefficient). `cells` lists the cells
+// whose raw scores the update reports, at root `roots[j]` for entry j.
+struct Soft {
+    q: Vec<(usize, f32)>,
+    scales: Vec<Vec<f32>>,
+    roots: Vec<u32>,
+    cells: Vec<u32>,
 }
 
 // Stop at the sample boundary before sorting. Every single read_game record
@@ -103,6 +119,7 @@ fn pack(games: Vec<Record>, roots: usize) -> io::Result<Option<Batch>> {
         events: Vec::new(),
         targets: Vec::new(),
         asks: Vec::new(),
+        soft: None,
     };
     let rows = &first.decisions[0].rows;
     let squares = roots.strict_mul(rows.len());
@@ -207,6 +224,7 @@ struct Forward {
     events: TensorHandle,
     bounds: TensorHandle,
     slots: Vec<u32>,
+    asks: Vec<u32>,
     absolute: TensorHandle,
     padded: TensorHandle,
     spatial: Option<Board>,
@@ -531,6 +549,7 @@ impl Dispatch {
             events,
             bounds,
             slots: batch.bounds,
+            asks: batch.asks,
             absolute,
             padded,
             spatial: first,
@@ -585,6 +604,22 @@ impl Dispatch {
             arg(&bad),
         );
         return Ok(losses);
+    }
+
+    // Each root's entropy from the probabilities `loss` left in place.
+    fn entropy(&mut self, p: &TensorHandle) -> io::Result<TensorHandle> {
+        let roots = p.shape()[0] / MOVE_COUNT;
+        let out = self.empty::<f32>(roots)?;
+        let bad = self.bad(roots)?;
+        policy::entropy::launch(
+            &self.client,
+            dispatch::grid(roots)?,
+            CubeDim::new_1d(128),
+            arg(p),
+            arg(&out),
+            arg(&bad),
+        );
+        return Ok(out);
     }
 
     fn read_values(&self, tensor: &TensorHandle) -> io::Result<Vec<f32>> {
@@ -681,10 +716,12 @@ fn merge_visits(
 }
 
 impl Dispatch {
-    // `divisor` is the update's roots over the exit's share of the weights.
+    // `divisor` is the update's roots, over the exit's share of the weights
+    // unless `soft` gives this exit's dense q and (c, s) per root.
     fn policy_backward(
         &mut self,
         targets: &TensorHandle,
+        soft: Option<(&TensorHandle, &TensorHandle)>,
         p: &TensorHandle,
         uw: &TensorHandle,
         divisor: f32,
@@ -693,16 +730,26 @@ impl Dispatch {
         input::<f32>(p, boards.strict_mul(MOVE_COUNT))?;
         let duw = self.empty::<f32>(uw.shape()[0])?;
         let bad = self.bad(boards)?;
+        let (q, scales) = match soft {
+            Some((q, scales)) => (
+                input::<f32>(q, boards.strict_mul(MOVE_COUNT))?,
+                input::<f32>(scales, boards.strict_mul(2))?,
+            ),
+            None => (arg(p), arg(p)),
+        };
         policy::policy_backward::launch(
             &self.client,
             dispatch::grid(boards)?,
             CubeDim::new_1d(128),
             arg(targets),
+            q,
+            scales,
             arg(p),
             arg(uw),
             arg(&duw),
             arg(&bad),
             divisor,
+            soft.is_some(),
         );
         self.sync_writes()?;
         return Ok(duw);
@@ -817,6 +864,7 @@ impl Dispatch {
         roots: u32,
         exits: &[u32],
         shared: bool,
+        soft: Option<(&TensorHandle, &[TensorHandle])>,
     ) -> io::Result<Vec<TensorHandle>> {
         let (Some(first), Some(history), Some(prepared)) = (
             saved.spatial.take(),
@@ -848,15 +896,21 @@ impl Dispatch {
         };
         // Exit k of K has weight W_k / sum W of the update's mean loss and
         // draw code K - k: the deepest exit draws as an unweighted update.
+        // Soft targets carry each root's exit share in s instead.
         let total = exits.iter().map(|&w| f64::from(w)).sum::<f64>();
         let reversed = |d: &mut Self,
                         grads: &Model<TensorHandle>,
                         head: Head,
-                        weight: u32,
+                        visit: usize,
                         code: usize|
          -> io::Result<TensorHandle> {
-            let divisor = f64::from(roots) * (total / f64::from(weight));
-            let duw = d.policy_backward(&saved.targets, &head.logits, &head.uw, divisor as f32)?;
+            let weight = f64::from(exits[visit.strict_sub(1)]);
+            let (soft, divisor) = match soft {
+                Some((q, scales)) => (Some((q, &scales[visit.strict_sub(1)])), f64::from(roots)),
+                None => (None, f64::from(roots) * (total / weight)),
+            };
+            let (targets, logits, uw) = (&saved.targets, &head.logits, &head.uw);
+            let duw = d.policy_backward(targets, soft, logits, uw, divisor as f32)?;
             drop((head.logits, head.uw));
             let g = d.cast(&duw)?;
             let dn =
@@ -903,10 +957,9 @@ impl Dispatch {
             let grads = scratch.as_ref().unwrap_or(grad);
             let head = v.head.or_else(|| deepest.take());
             let into = if shared { grads } else { grad };
-            let weight = exits[visit.strict_sub(1)];
             let code = depth.strict_sub(visit);
             let dh = head
-                .map(|head| reversed(self, into, head, weight, code))
+                .map(|head| reversed(self, into, head, visit, code))
                 .transpose()?;
             let mut dx = match (carried.take(), dh) {
                 (Some(dx), Some(dh)) => self.sum(&dx, &dh)?,
@@ -964,6 +1017,7 @@ impl Dispatch {
             &history,
             &saved.absolute,
             &saved.slots,
+            &saved.asks,
             &combined,
             step,
         )?;
@@ -1202,13 +1256,15 @@ struct Gradient {
 // the largest |Q·K|/8 per visit and middle block (visit by visit; empty
 // unless the attempt is a multiple of PEAK_ATTEMPTS), and the mean
 // log-sum-exp of the deepest exit's move scores, and each exit's visit, mean
-// loss per move and losses in packed order.
+// loss per move and losses in packed order. With soft targets, per exit the
+// raw scores at the reported cells and each root's entropy, else empty.
 struct Diagnostics {
     middle: f32,
     rest: [f32; 3],
     peaks: Vec<f32>,
     log_z: f64,
     exits: Vec<(usize, f64, Vec<f32>)>,
+    soft: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
 // The summed gradient, mean loss per move and gradient norm, each move's
@@ -1353,13 +1409,21 @@ impl Dispatch {
             .collect::<Vec<_>>();
         let shared = weighted.len() > 1;
         let mut losses = weighted.iter().map(|_| Vec::new()).collect::<Vec<_>>();
+        // Soft passes: per exit the raw scores at the reported cells and
+        // each root's entropy, in packed order.
+        let mut reported = weighted
+            .iter()
+            .map(|_| (Vec::new(), Vec::new()))
+            .collect::<Vec<_>>();
+        let mut cells = 0usize;
         let mut scores = Vec::new();
         let mut peaks = Vec::new();
         let sampled = attempt.is_multiple_of(PEAK_ATTEMPTS);
         let mut accumulated = None;
         self.first_root = 0;
-        for batch in passes {
+        for mut batch in passes {
             let n = u32::try_from(batch.targets.len()).expect("a pass fits in u32");
+            let soft = batch.soft.take();
             self.peaks = sampled.then_some(Vec::new());
             let saved = self.forward(model, batch, exits, true, 0.0);
             if let Some(found) = self.peaks.take() {
@@ -1368,13 +1432,44 @@ impl Dispatch {
             let saved = saved?;
             let order = self.upload((0..n).collect())?;
             scores.push(self.legal_scores(&saved.head.logits, &order, &saved.targets)?);
-            for (exit, logits) in losses.iter_mut().zip(&saved.scores) {
+            let soft = soft
+                .map(|soft| -> io::Result<_> {
+                    cells = cells.strict_add(soft.cells.len());
+                    let scales = soft.scales.into_iter().map(|s| self.upload(s));
+                    let scales = scales.collect::<io::Result<Vec<_>>>()?;
+                    let cells = usize::try_from(n).expect("u32 fits in usize");
+                    let cells = cells.strict_mul(MOVE_COUNT);
+                    let mut dense = Vec::new();
+                    dense.try_reserve(cells)?;
+                    dense.resize(cells, 0.0f32);
+                    soft.q.iter().for_each(|&(i, value)| dense[i] += value);
+                    let q = self.upload(dense)?;
+                    Ok((
+                        q,
+                        scales,
+                        self.upload(soft.roots)?,
+                        self.upload(soft.cells)?,
+                    ))
+                })
+                .transpose()?;
+            for ((exit, logits), (raw, entropy)) in
+                losses.iter_mut().zip(&saved.scores).zip(&mut reported)
+            {
+                if let Some((_, _, roots, cells)) = &soft {
+                    raw.push(self.legal_scores(logits, roots, cells)?);
+                }
                 exit.push(self.loss(logits, &saved.targets)?);
+                if soft.is_some() {
+                    entropy.push(self.entropy(logits)?);
+                }
             }
             let slab = self.zeros(padded)?;
             self.sync_writes()?;
             let grad = self.gradients(layout, &slab)?;
-            let calls = self.reverse(layout, model, &grad, saved, attempt, roots, exits, shared)?;
+            let targets = soft.as_ref().map(|(q, scales, ..)| (q, scales.as_slice()));
+            let calls = self.reverse(
+                layout, model, &grad, saved, attempt, roots, exits, shared, targets,
+            )?;
             self.merge_tied(&slab, &grad, &calls, shared)?;
             drop(calls);
             accumulated = Some(if let Some(prior) = accumulated {
@@ -1391,6 +1486,11 @@ impl Dispatch {
         let lengths = peaks.iter().map(|p| p.shape()[0]).collect::<Vec<_>>();
         let mut losses = losses.concat();
         losses.extend(scores);
+        let soft = !reported[0].1.is_empty();
+        for (raw, entropy) in reported {
+            losses.extend(raw);
+            losses.extend(entropy);
+        }
         losses.extend(peaks);
         losses.extend([partials, total.clone()]);
         let Some(mut results) = self.read_phase(&losses)? else {
@@ -1414,10 +1514,19 @@ impl Dispatch {
             .collect::<Vec<_>>();
         let mean = moves.iter().sum::<f64>() / f64::from(roots);
         let logits = scored.strict_add(count);
+        let width = if soft { cells.strict_add(count) } else { 0 };
+        let stats = logits.strict_add(width.strict_mul(weighted.len()));
+        let soft = results[logits..stats]
+            .chunks(width.max(1))
+            .map(|exit| {
+                let (raw, entropy) = exit.split_at(cells);
+                (raw.to_vec(), entropy.to_vec())
+            })
+            .collect();
         // A sampled pass gives one peak tensor per visit and middle block, in order.
         let calls = exits.len().strict_mul(model.middle.len());
         let mut peaks = vec![0.0f32; if sampled { calls } else { 0 }];
-        let mut start = logits;
+        let mut start = stats;
         for (call, n) in (0..).zip(lengths) {
             let end = start.strict_add(n);
             let peak = &mut peaks[call % calls];
@@ -1438,6 +1547,7 @@ impl Dispatch {
             peaks,
             log_z: deepest + sum(&results[scored..logits]) / f64::from(roots),
             exits,
+            soft,
         };
         let gradient = Gradient { values, total };
         let losses = moves.into_iter().map(|x| x as f32).collect();
@@ -1498,9 +1608,10 @@ impl Dispatch {
         multiplier: f64,
         clips: &[(usize, f32)],
         sphere: Option<&TensorHandle>,
+        lg: f32,
     ) -> io::Result<Model<Projection>> {
         let step = state.step.strict_add(1);
-        self.update(state, gradient, step, factor * multiplier, sphere)?;
+        self.update(state, gradient, step, factor * multiplier, sphere, lg)?;
         self.scale_groups(state, clips)?;
         // The entire candidate is disposable until every stage, including
         // regeneration of both packed weight orientations, has passed.
@@ -1522,7 +1633,7 @@ impl Dispatch {
             .read_accumulation(state, &model, vec![batch], attempt, &deepest(depth))?
             .ok_or(ErrorKind::InvalidData)?;
         drop(model);
-        let next = self.read_update(state, gradient, 1.0, 1.0, &[], None)?;
+        let next = self.read_update(state, gradient, 1.0, 1.0, &[], None, 1.0)?;
         return Ok((next, depth, mean));
     }
 }

@@ -276,7 +276,9 @@ fn check_policy(d: &mut Dispatch) {
     let targets = d.upload(vec![20_479u32, 0]).unwrap();
     let scores = d.zeros(2 * MOVE_COUNT).unwrap();
     d.loss(&scores, &targets).unwrap();
-    let duw = d.policy_backward(&targets, &scores, &uw, 2.0).unwrap();
+    let duw = d
+        .policy_backward(&targets, None, &scores, &uw, 2.0)
+        .unwrap();
     d.read_totals().unwrap();
     let values = d.read_values(&duw).unwrap();
     // BF16 rounding of (1/20480 - indicator)/16.
@@ -379,8 +381,16 @@ fn check_update(d: &mut Dispatch) {
             .gradient_norm(&state.layout, &state.offsets, &values)
             .unwrap();
         d.read_totals().unwrap();
-        d.read_update(&mut state, Gradient { values, total }, 1.0, 1.0, &[], None)
-            .unwrap();
+        d.read_update(
+            &mut state,
+            Gradient { values, total },
+            1.0,
+            1.0,
+            &[],
+            None,
+            1.0,
+        )
+        .unwrap();
         assert_eq!(state.step, step);
         // Same moment and Adam bounds as update::tests. The Muon rate and
         // its square root add at most a few FP32 ulps to the emulated weight.
@@ -451,7 +461,7 @@ fn check_training(d: &mut Dispatch) {
     d.sync_writes().unwrap();
     let grad = d.gradients(layout, &slab).unwrap();
     let calls = d
-        .reverse(layout, &model, &grad, saved, 1, 6, &exits, false)
+        .reverse(layout, &model, &grad, saved, 1, 6, &exits, false, None)
         .unwrap();
     d.merge_tied(&slab, &grad, &calls, false).unwrap();
     d.read_totals().unwrap();
@@ -884,7 +894,7 @@ fn sphere() {
                 .unwrap();
             d.read_totals().unwrap();
             let gradient = Gradient { values, total };
-            d.read_update(&mut state, gradient, 1.0, 1.0, &[], sphere)
+            d.read_update(&mut state, gradient, 1.0, 1.0, &[], sphere, 1.0)
                 .unwrap();
             [&state.master, &state.first, &state.second].map(|t| d.read_values(t).unwrap())
         });
@@ -1087,7 +1097,7 @@ fn time_xl_updates(roots: u32, sphere: bool, exits: Option<&[u32]>) {
             let split = SystemTime::now();
             drop(model);
             model = d
-                .read_update(&mut state, gradient, 1.0, 1.0, &[], drift.as_ref())
+                .read_update(&mut state, gradient, 1.0, 1.0, &[], drift.as_ref(), 1.0)
                 .unwrap();
             let end = SystemTime::now();
             assert!(loss.is_finite(), "attempt {attempt}");
