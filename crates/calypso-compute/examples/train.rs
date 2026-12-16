@@ -153,7 +153,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => None,
     };
-    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [save_every=N] [seed=S]`
+    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [save_every=N] [seed=S]`
     let rl = match args {
         [cmd, action, _, _, rest @ ..] if cmd == "xl" && action == "rl" => {
             let mut knobs = calypso_compute::RlKnobs {
@@ -167,6 +167,9 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 hard_ply4_frac: 0.0,
                 k: 4,
                 eta: 10.0,
+                prior_weight: 1.0,
+                play_tau: 1.0,
+                play_target: false,
                 pg_weight: 0.15,
                 kl_beta: 0.01,
                 mult: 0.10,
@@ -196,6 +199,9 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     "hard_ply4_frac" => knobs.hard_ply4_frac = parse(value)?,
                     "k" => knobs.k = parse(value)?,
                     "eta" => knobs.eta = parse(value)?,
+                    "prior_weight" => knobs.prior_weight = parse(value)?,
+                    "play_tau" => knobs.play_tau = parse(value)?,
+                    "play_target" => knobs.play_target = parse(value)?,
                     "pg_weight" => knobs.pg_weight = parse(value)?,
                     "kl_beta" => knobs.kl_beta = parse(value)?,
                     "mult" => knobs.mult = parse(value)?,
