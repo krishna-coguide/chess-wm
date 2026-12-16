@@ -174,13 +174,13 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 .ok_or(ErrorKind::Unsupported)?;
             eprintln!("CUDA device 0: {pci}");
             let memory = |phase| {
-                let usage = client.memory_report(MemoryScope::CurrentStream).usage();
-                let used = usage.in_use_bytes;
-                let reserved = usage.reserved_bytes;
+                // Only at phases, not after each update or move: freeing the slack
+                // made the next one regrow the pool. CubeCL reclaims and retries by
+                // itself when an allocation fails.
                 if phase {
+                    let usage = client.memory_report(MemoryScope::CurrentStream).usage();
+                    let (used, reserved) = (usage.in_use_bytes, usage.reserved_bytes);
                     eprintln!("CUDA bytes: in_use={used} reserved={reserved}");
-                }
-                if phase || reserved > used.strict_add(used / 10) {
                     client.memory_cleanup().map_err(io::Error::other)?;
                 }
                 Ok(())
