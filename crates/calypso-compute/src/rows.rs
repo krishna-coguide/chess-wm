@@ -1,4 +1,6 @@
-use crate::expansion::{GROUP, REDUCE, TILE, UNITS, count, invalid, narrow, screen, settle, widen};
+use crate::expansion::{
+    GROUP, REDUCE, TILE, UNITS, count, invalid, narrow, pack_group, rounded, screen, settle, widen,
+};
 use cubecl::prelude::*;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
@@ -718,23 +720,27 @@ pub(crate) fn ff_gelu_backward_scanned(
 }
 
 // `ff_norm` of one board in 16-row chunks, each row summed in `ff_norm`'s
-// order, with one scan of the stored rows for their pack.
+// order, scanned as `ff_scan` scans its stored rows. The rows are never
+// stored: a second pass rebuilds the same BF16 values and packs them as
+// `ff_inputs` would.
 #[cube(launch, no_contraction)]
-pub(crate) fn ff_norm_scanned(
+pub(crate) fn ff_norm_packed(
     x: &[u16],
     gain: &[f32],
-    y: &mut [u16],
     inv: &mut [f32],
     bad: &mut [u32],
     g: &mut [f32],
     g_bad: &mut [u32],
+    codes: &mut [u32],
+    scales: &mut [u8],
+    counts: &mut [u32],
     #[comptime] rotated: bool,
 ) {
     let width = gain.len();
     let unit = ABSOLUTE_POS % REDUCE;
     let lane = unit % UNITS;
     let mut slots = Shared::<[f32]>::new_slice(GROUP * UNITS);
-    let mut scales = Shared::<[f32]>::new_slice(TILE);
+    let mut factors = Shared::<[f32]>::new_slice(TILE);
     let mut rejected = Shared::<[u32]>::new_slice(TILE);
     let mut failed = false;
     for chunk in 0..TILE / GROUP {
@@ -758,7 +764,7 @@ pub(crate) fn ff_norm_scanned(
             let row = chunk * GROUP + unit;
             let a = inverse_rms(total, f32::cast_from(width));
             inv[CUBE_POS * TILE + row] = a;
-            scales[row] = a;
+            factors[row] = a;
             rejected[row] = select(invalid(total), 1u32, 0u32);
             failed = failed || invalid(total) || invalid(a);
         }
@@ -768,15 +774,18 @@ pub(crate) fn ff_norm_scanned(
     let mut failures = 0u32;
     for step in 0..4 * width / REDUCE {
         let h = step * REDUCE + unit;
-        let first = h / width * GROUP;
-        let c = h % width;
         let mut values = Array::<f32>::new(GROUP);
         for j in 0..GROUP {
-            let row = first + j;
-            let i = (CUBE_POS * TILE + row) * width + c;
-            let value = scaled(widen(x[i]), scales[row], gain[c]);
-            let reject = rejected[row] != 0;
-            failed = keep(value, reject, y, i, values.as_mut_slice(), j) || failed;
+            let row = h / width * GROUP + j;
+            let (value, lost) = normalized(
+                x,
+                gain,
+                (row, h % width),
+                factors.as_slice(),
+                rejected.as_slice(),
+            );
+            values[j] = value;
+            failed = failed || lost;
         }
         let (top, lost) = screen(values.as_mut_slice(), rotated);
         maximum = maximum.max(top);
@@ -784,6 +793,63 @@ pub(crate) fn ff_norm_scanned(
     }
     report(failed, bad, REDUCE);
     settle(maximum, failures, g, g_bad, CUBE_POS, REDUCE);
+    // Unit zero wrote the board's scale and failures; it alone broadcasts them.
+    let mut board = Shared::<[f32]>::new_slice(1usize);
+    let mut lost = Shared::<[u32]>::new_slice(1usize);
+    if UNIT_POS == 0 {
+        board[0] = g[CUBE_POS];
+        lost[0] = g_bad[CUBE_POS];
+    }
+    sync_cube();
+    let valid = lost[0] == 0;
+    let scale = board[0];
+    for step in 0..4 * width / REDUCE {
+        let h = step * REDUCE + unit;
+        let mut values = Array::<f32>::new(GROUP);
+        if valid {
+            for j in 0..GROUP {
+                let at = if comptime!(rotated) {
+                    (h / width * GROUP + j, h % width)
+                } else {
+                    (h * GROUP / width, h * GROUP % width + j)
+                };
+                values[j] = normalized(x, gain, at, factors.as_slice(), rejected.as_slice()).0;
+            }
+        }
+        pack_group(
+            &mut values,
+            (valid, scale),
+            (CUBE_POS * 4 * width + h, width),
+            // X packs take no draws: this slice stays unread.
+            rejected.as_slice(),
+            codes,
+            scales,
+            counts,
+            rotated,
+            false,
+        );
+    }
+}
+
+// Row `row` of this cube's board at channel `c` as `ff_norm` stores it,
+// read back from BF16, and whether storing it fails.
+#[cube]
+fn normalized(
+    x: &[u16],
+    gain: &[f32],
+    at: (usize, usize),
+    factors: &[f32],
+    rejected: &[u32],
+) -> (f32, bool) {
+    let (row, c) = at;
+    let width = gain.len();
+    let value = scaled(
+        widen(x[(CUBE_POS * TILE + row) * width + c]),
+        factors[row],
+        gain[c],
+    );
+    let (bits, failed) = rounded(value, rejected[row] != 0);
+    (select(failed, 0.0, widen(bits)), failed)
 }
 
 #[cfg(test)]
@@ -904,7 +970,7 @@ mod tests {
     #[test]
     fn lowers_rows_to_sm120() {
         use crate::test_support::{compile, setup};
-        use BufferIOAttr::{Dead, ReadOnly, WriteOnly};
+        use BufferIOAttr::{Dead, ReadOnly, ReadWrite, WriteOnly};
         let units = u32::try_from(UNITS).unwrap();
         let (settings, device, target) = setup(units);
         let kernel = ff_norm::FfNorm::new(
@@ -915,6 +981,22 @@ mod tests {
             define_kernel(&kernel).unwrap(),
             &[ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly],
         );
+        for rotated in [false, true] {
+            let (settings, device, target) = setup(u32::try_from(REDUCE).unwrap());
+            let kernel = ff_norm_packed::FfNormPacked::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                BUFFER, BUFFER, rotated,
+            );
+            println!("ff_norm_packed rotated={rotated}");
+            // Unit zero reads back the scale and failures it settled.
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[
+                    ReadOnly, ReadOnly, WriteOnly, WriteOnly, ReadWrite, ReadWrite, WriteOnly,
+                    WriteOnly, WriteOnly,
+                ],
+            );
+        }
         for (terms, residual, cast, narrow) in [
             (1, false, false, false),
             (2, true, false, false),

@@ -16,7 +16,7 @@ use block::{Board, Feed, History, MapFeedback, SavedRead, Scores};
 use checkpoint::Checkpoint;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
-use dispatch::{Dispatch, Projection, Then, arg, grid, input, threads};
+use dispatch::{Dispatch, Prior, Projection, Then, arg, grid, input, threads};
 use game::MOVE_COUNT;
 use game_records::{Record, read_game};
 use model::{Block, Layout, Model, Size, layout};
@@ -329,8 +329,9 @@ impl Dispatch {
             self.read_inputs(model, batch.features, &events, &bounds, roots)?;
         let block =
             |d: &mut Self, weights: &Block<Projection>, x: &TensorHandle, map| -> io::Result<_> {
-                let (norm, inv) = d.norm(x, &weights.read.gain, rows)?;
-                let (q, k, v) = d.project_read(&norm, &weights.read, rows)?;
+                let (norm, inv, prior) =
+                    d.norm_for(x, &weights.read.gain, rows, &weights.read.q, false)?;
+                let (q, k, v) = d.project_read(&norm, &weights.read, rows, prior)?;
                 let (joined, [plain, turned], scores, next) = match map {
                     None => {
                         let (y, scans) = d.board_read(&model.shift, &q, &k, &v)?;
@@ -354,7 +355,7 @@ impl Dispatch {
                 };
                 let middle = d.empty::<u16>(x.shape()[0])?;
                 let o = [(&weights.read.o, Then::Skip(x, &middle))];
-                d.project_shared(&joined, &o, rows, Some(plain))?;
+                d.project_shared(&joined, &o, rows, Some(Prior::Scanned(plain)))?;
                 let (out, ff_inv, z) =
                     d.feed_forward(&middle, &weights.gain, &weights.up, &weights.down, rows)?;
                 let read = SavedRead {
