@@ -12,6 +12,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PASS: std::ops::RangeInclusive<u32> = 599..=4096;
 const WAIT: Duration = Duration::from_mins(1);
+// Ladder defaults: book pairs per rung and Stockfish processes.
+const PAIRS: usize = 200;
+const POOL: usize = 14;
+
+fn micros() -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    return u64::try_from(now.as_micros()).expect("Unix microseconds fit");
+}
 
 fn run(args: &[OsString]) -> io::Result<()> {
     // `xl norms <state>...` reads one save at a time on the CPU.
@@ -88,11 +98,61 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => None,
     };
+    // `xl ladder <state> <book> [pairs] variant=V nodes=a,b,.. [depth=D] [omega=W] [sf=PATH] [pool=N] [seed=S]`
+    let ladder = match args {
+        [cmd, action, _, _, rest @ ..] if cmd == "xl" && action == "ladder" => {
+            let (mut pairs, mut variant, mut nodes, mut depth) = (None, None, None, None);
+            let (mut omega, mut sf, mut pool, mut seed) = (None, None, None, None);
+            let positive = |n: &str| n.parse::<u64>().ok().filter(|&n| n > 0).ok_or(bad);
+            for arg in rest {
+                let text = arg.to_str().ok_or(bad)?;
+                match text.split_once('=') {
+                    None if pairs.is_none() => pairs = Some(count(arg).ok_or(bad)?),
+                    Some(("variant", v)) if variant.is_none() => {
+                        variant = Some(calypso_compute::Variant::from_str_value(v).ok_or(bad)?);
+                    }
+                    Some(("nodes", list)) if nodes.is_none() => {
+                        nodes = Some(
+                            list.split(',')
+                                .map(positive)
+                                .collect::<Result<Vec<_>, _>>()?,
+                        );
+                    }
+                    Some(("depth", d)) if depth.is_none() => {
+                        depth = Some(d.parse::<usize>().map_err(|_| bad)?);
+                    }
+                    Some(("omega", w)) if omega.is_none() => {
+                        omega = Some(w.parse::<f32>().map_err(|_| bad)?);
+                    }
+                    Some(("sf", path)) if sf.is_none() => sf = Some(Path::new(path)),
+                    Some(("pool", n)) if pool.is_none() => {
+                        pool = Some(n.parse::<usize>().map_err(|_| bad)?);
+                    }
+                    Some(("seed", s)) if seed.is_none() => {
+                        seed = Some(s.parse::<u64>().map_err(|_| bad)?);
+                    }
+                    _ => return Err(bad.into()),
+                }
+            }
+            Some((
+                pairs.unwrap_or(PAIRS),
+                variant.ok_or(bad)?,
+                nodes.ok_or(bad)?,
+                depth,
+                omega.unwrap_or(0.0),
+                sf.unwrap_or(Path::new("stockfish")),
+                pool.unwrap_or(POOL),
+                seed,
+            ))
+        }
+        _ => None,
+    };
     let seeded = OsString::new();
     let (sample, reserved, prior, xl) = match args {
         [_, _, state, games, ..] if legal.is_some() => (state, Some(games), None, None),
         [_, _, state, list, ..] if heldout.is_some() => (state, Some(list), None, None),
         [_, _, state, ..] if selfplay.is_some() => (state, None, None, None),
+        [_, _, state, book, ..] if ladder.is_some() => (state, Some(book), None, None),
         [_, state @ ..] if uci && state.len() <= 1 => {
             (state.first().unwrap_or(&seeded), None, None, None)
         }
@@ -255,12 +315,25 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     omega,
                     tau,
                     seed,
-                    || {
-                        let now = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default();
-                        u64::try_from(now.as_micros()).expect("Unix microseconds fit")
-                    },
+                    micros,
+                    memory,
+                    |line| eprintln!("{line}"),
+                );
+            }
+            if let Some((pairs, variant, nodes, depth, omega, sf, pool, seed)) = ladder {
+                return calypso_compute::read_write_ladder(
+                    &client,
+                    sample,
+                    reserved.expect("book"),
+                    pairs,
+                    variant,
+                    &nodes,
+                    depth,
+                    omega,
+                    sf,
+                    pool,
+                    seed,
+                    micros,
                     memory,
                     |line| eprintln!("{line}"),
                 );

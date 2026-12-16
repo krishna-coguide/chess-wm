@@ -307,6 +307,112 @@ pub fn square_rows(game: &Game) -> Vec<SquareRow> {
         .collect();
 }
 
+/// Search score in pawns of a checkmated side to move (`material_qsearch`).
+pub const MATE: i32 = 1_000;
+// Bounds per material_qsearch call. They end every capture and evasion
+// chain, including any cycle of evasions that give check.
+const QSEARCH_NODES: u32 = 2_000;
+const QSEARCH_PLIES: u32 = 16;
+
+fn value(piece: Piece) -> i32 {
+    return match piece {
+        Piece::Pawn => 1,
+        Piece::Knight | Piece::Bishop => 3,
+        Piece::Rook => 5,
+        Piece::Queen => 9,
+        Piece::King => 0,
+    };
+}
+
+fn material(board: &Board) -> i32 {
+    let side = board.side();
+    return [
+        Piece::Pawn,
+        Piece::Knight,
+        Piece::Bishop,
+        Piece::Rook,
+        Piece::Queen,
+    ]
+    .into_iter()
+    .map(|piece| {
+        let count = |color| board.piece2(color, piece).len().cast_signed();
+        value(piece).strict_mul(count(side).strict_sub(count(side.inv())))
+    })
+    .sum();
+}
+
+// Fail-soft negamax. A node out of bounds returns stand pat; only a node
+// without legal moves is exact.
+fn qsearch(board: &Board, mut alpha: i32, beta: i32, ply: u32, nodes: &mut u32) -> i32 {
+    *nodes = nodes.strict_add(1);
+    let moves = movegen::legal::gen_all(board);
+    let check = board.is_check();
+    if moves.is_empty() {
+        return if check { MATE.strict_neg() } else { 0 };
+    }
+    let stand = material(board);
+    if ply == QSEARCH_PLIES || *nodes >= QSEARCH_NODES {
+        return stand;
+    }
+    let mut best = if check { MATE.strict_neg() } else { stand };
+    // MVV-LVA: most gained material first, then the cheapest mover.
+    let mut tries = moves
+        .iter()
+        .filter_map(|&mv| {
+            let victim = match mv.kind() {
+                MoveKind::Enpassant => 1,
+                _ => board.get(mv.dst()).piece().map_or(0, value),
+            };
+            let promotion = mv
+                .kind()
+                .promote()
+                .map_or(0, |piece| value(piece).strict_sub(1));
+            let gain = victim.strict_add(promotion);
+            let mover = mv.src_cell().piece().map_or(0, value);
+            (check || gain > 0).then_some((std::cmp::Reverse(gain), mover, mv))
+        })
+        .collect::<Vec<_>>();
+    tries.sort_unstable_by_key(|&(gain, mover, _)| (gain, mover));
+    for (_, _, mv) in tries {
+        if best >= beta {
+            break;
+        }
+        alpha = alpha.max(best);
+        let next = board.make_move(mv).expect("legal moves apply");
+        let score = qsearch(
+            &next,
+            beta.strict_neg(),
+            alpha.strict_neg(),
+            ply.strict_add(1),
+            nodes,
+        );
+        best = best.max(score.strict_neg());
+    }
+    return best;
+}
+
+/// Material quiescence score in pawns for the side to move (P1 N3 B3 R5
+/// Q9): stand pat, then captures and promotions in MVV-LVA order; in check
+/// every evasion and no stand pat.
+/// No legal move scores exactly: `-MATE` for mate, 0 for stalemate. Bounded
+/// by 2,000 nodes and 16 plies, where it stands pat. Check `ending` first.
+pub fn material_qsearch(game: &Game) -> i32 {
+    let mut nodes = 0;
+    return qsearch(&game.board, MATE.strict_neg(), MATE, 0, &mut nodes);
+}
+
+/// Expected score of a `material_qsearch` score in pawns, σ(score / 2.5).
+/// `MATE` and `-MATE` give exactly 1 and 0.
+pub fn material_expected(score: i32) -> f64 {
+    if score == MATE {
+        return 1.0;
+    }
+    if score == MATE.strict_neg() {
+        return 0.0;
+    }
+    return 1.0 / (1.0 + (-f64::from(score) / 2.5).exp());
+}
+
 #[cfg(test)]
 mod test_support;
 
@@ -527,6 +633,35 @@ mod tests {
         let mut pairs = scores.iter().zip(before);
         assert!(pairs.all(|(a, b)| a.to_bits() == b.to_bits()));
         assert_eq!(game, initial());
+    }
+
+    #[test]
+    fn material_quiescence() {
+        for (fen, expected) in [
+            // Rxd5 takes the hanging queen.
+            ("4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1", 5),
+            // Qxd5 exd5 loses the queen for a pawn: stand pat.
+            ("4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 1", 7),
+            ("R5k1/5ppp/8/8/8/8/8/6K1 b - - 0 1", -MATE),
+            // Rxd8 takes the queen with mate.
+            ("3q2k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", MATE),
+            ("k7/8/1QK5/8/8/8/8/8 b - - 0 49710", 0),
+            // The node bound cuts these: unbounded, the queens' capture and
+            // check chain mates after 4,708 nodes at ply 18, and the eight
+            // queens in contact score 0 after 16,077 nodes.
+            ("8/5pp1/7p/p3Q2p/2Kp3k/8/1p2p1pp/7Q w - - 0 1", 9),
+            (
+                "r3k2r/1p1p1p1p/p1p1p1p1/1Q1Q1Q1Q/q1q1q1q1/P1P1P1P1/1P1P1P1P/R3K2R w KQkq - 0 1",
+                9,
+            ),
+        ] {
+            let game = from_fen(fen).unwrap();
+            assert_eq!(material_qsearch(&game), expected, "{fen}");
+        }
+        for (score, expected) in [(MATE, 1.0), (0, 0.5), (MATE.strict_neg(), 0.0)] {
+            let value = material_expected(score);
+            assert_eq!(value.to_bits(), f64::to_bits(expected), "{score}");
+        }
     }
 
     #[test]

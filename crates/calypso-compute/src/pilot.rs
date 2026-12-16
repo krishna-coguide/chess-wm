@@ -1,10 +1,13 @@
 mod block;
 mod checkpoint;
 mod dispatch;
+mod ladder;
 mod model;
 mod norms;
 mod run;
 mod selfplay;
+mod stockfish;
+mod tree;
 mod uci;
 mod update;
 
@@ -20,6 +23,7 @@ use cubecl::std::tensor::TensorHandle;
 use dispatch::{Dispatch, Prior, Projection, Then, arg, grid, input, threads};
 use game::MOVE_COUNT;
 use game_records::{Record, read_game};
+pub use ladder::{Variant, read_write_ladder};
 use model::{Block, Layout, Model, Size, layout};
 pub use norms::read_norms;
 pub use run::{RunLimit, read_heldout, read_write_run};
@@ -27,6 +31,9 @@ pub use selfplay::read_write_selfplay;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;
+pub use stockfish::{
+    Answer, Job, Limit, Stockfish, TEMPERATURE, open_stockfish, pentanomial_elo, read_jobs,
+};
 pub use uci::{read_legal, read_write_uci};
 
 const SEED: u32 = 0;
