@@ -273,13 +273,35 @@ fn axis(index: usize) -> f32 {
 /// slot `j > 0` is absolute `events[j-1]`. For T targets use slots 0 through
 /// T-1 only: retain the last event for later play, never for its own prediction.
 pub fn square_rows(game: &Game) -> Vec<SquareRow> {
-    let side = game.board.side();
+    let past = game.past.iter().rev().take(PRIOR_BOARDS);
+    let boards = std::iter::once(game.board.raw())
+        .chain(past)
+        .collect::<Vec<_>>();
+    return rows(game.board.side(), &boards);
+}
+
+/// `square_rows` of slot `slot` of a later game: the board before `events[slot]`
+/// and the three before it, from the repetition keys, which keep every piece.
+/// None past the last event.
+pub fn slot_rows(game: &Game, slot: usize) -> Option<Vec<SquareRow>> {
+    let side = if game.events.get(slot)?.black {
+        Color::Black
+    } else {
+        Color::White
+    };
+    let boards = game.past[..=slot]
+        .iter()
+        .rev()
+        .take(PRIOR_BOARDS.strict_add(1));
+    return Some(rows(side, &boards.collect::<Vec<_>>()));
+}
+
+// Current board first, then up to three earlier ones.
+fn rows(side: Color, boards: &[&RawBoard]) -> Vec<SquareRow> {
     return (0..SQUARES)
         .map(|square| {
             let absolute = frame(side, square);
             let coord = Coord::from_index(absolute).flipped_rank();
-            let past = game.past.iter().rev().take(PRIOR_BOARDS);
-            let boards = std::iter::once(game.board.raw()).chain(past);
             let mut features = [0.0; FEATURES];
             let (snapshots, tail) = features.as_chunks_mut::<SNAPSHOT>();
             for (bits, board) in snapshots.iter_mut().zip(boards) {
@@ -421,6 +443,21 @@ mod tests {
     use super::test_support::replay;
     use super::*;
     use owlchess::WinReason;
+
+    #[test]
+    fn rows_of_earlier_slots() {
+        let mut game = initial();
+        let mut seen = Vec::new();
+        for text in "e2e4 d7d5 e4d5 d8d5 b1c3 d5a5 g1f3 g8f6 f1e2 c8g4 e1g1".split(' ') {
+            seen.push(square_rows(&game));
+            let mv = parse_uci(&game, text).unwrap();
+            play(&mut game, mv).unwrap();
+        }
+        for (slot, rows) in seen.iter().enumerate() {
+            assert_eq!(slot_rows(&game, slot).as_ref(), Some(rows), "{slot}");
+        }
+        assert_eq!(slot_rows(&game, seen.len()), None);
+    }
 
     #[test]
     fn replay_checked_prefix() {

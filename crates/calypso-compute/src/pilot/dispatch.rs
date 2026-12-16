@@ -480,6 +480,12 @@ pub(crate) struct Projection {
 }
 
 impl Projection {
+    // Both orientations' packed codes, if packed natively.
+    pub(super) fn codes(&self) -> Vec<TensorHandle> {
+        let packs = self.native.iter().flat_map(|(_, _, packs)| packs);
+        return packs.map(|pack| pack.codes.clone()).collect();
+    }
+
     pub(super) fn check(&self, x: &TensorHandle, rows: usize) -> io::Result<()> {
         if rows == 0
             || rows > 64 * BATCH_ROOTS

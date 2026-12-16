@@ -57,7 +57,9 @@ fn slab(
     return (count, pitch);
 }
 
-// The one writer of time and cross layouts (attention.rs::query_slot).
+// The one writer of time and cross layouts (attention.rs::query_slot). Asks
+// are sorted within each game, so the queries reading slot k, those asking
+// from [k, its game's end), are one range of query indices.
 fn timeline(
     h: usize,
     bounds: &[u32],
@@ -76,6 +78,14 @@ fn timeline(
         .to_vec();
     layout.extend_from_slice(bounds);
     layout.extend_from_slice(asks);
+    if !asks.is_empty() {
+        let (slots, _) = bounds.as_chunks::<2>();
+        let first = |p: u32| asks.partition_point(|&a| a < p);
+        let readers = (0u32..)
+            .zip(slots)
+            .flat_map(|(k, &[_, end])| [first(k), first(end)]);
+        layout.extend(readers.map(|q| u32::try_from(q).expect("Pilot indices fit in u32")));
+    }
     return layout;
 }
 
@@ -299,8 +309,6 @@ impl Dispatch {
         questions: usize,
         feedback: Option<(&TensorHandle, &TensorHandle, &TensorHandle)>,
     ) -> io::Result<TensorHandle> {
-        // attn_keys reads contiguous queries only.
-        assert!(asks.is_empty() || feedback.is_none());
         let (_, h, ..) = self.size.shape();
         let (slots, _) = bounds.as_chunks::<2>();
         let stride = questions.strict_mul(h);
@@ -1100,12 +1108,14 @@ impl Dispatch {
         read: &SavedRead,
         dy: &TensorHandle,
         bounds: &[u32],
+        asks: &[u32],
         questions: usize,
     ) -> io::Result<(TensorHandle, TensorHandle, TensorHandle)> {
         // These totals belong to the full bank, not to a slab. A later
         // reader still contributes to a key before its own slab start.
         let (_, h, ..) = self.size.shape();
         let m = bounds.len() / 2;
+        let queries = if asks.is_empty() { m } else { asks.len() };
         let dk = self.zeros(m.strict_mul(h))?;
         let dv = self.zeros(m.strict_mul(h))?;
         let dq = self.read_slabs(
@@ -1113,7 +1123,7 @@ impl Dispatch {
             &read.k,
             &read.v,
             bounds,
-            &[],
+            asks,
             questions,
             Some((dy, &dk, &dv)),
         )?;
@@ -1122,7 +1132,7 @@ impl Dispatch {
         let layout = if questions == 1 {
             bank.clone()
         } else {
-            self.upload(timeline(h, bounds, &[], questions, 0, m))?
+            self.upload(timeline(h, bounds, asks, questions, 0, queries))?
         };
         self.rotate(&layout, &dq, true)?;
         self.rotate(&bank, &dk, true)?;
@@ -1136,6 +1146,7 @@ impl Dispatch {
         history: &History,
         absolute: &TensorHandle,
         bounds: &[u32],
+        asks: &[u32],
         incoming: &TensorHandle,
         step: u32,
     ) -> io::Result<(TensorHandle, TensorHandle)> {
@@ -1145,7 +1156,7 @@ impl Dispatch {
         let cross = &history.cross;
         let gi = self.cast(incoming)?;
         let dy = self.output_backward(w, g, cross, &gi, step, 0)?;
-        let (dq, dk, dv) = self.slab_feedback(cross, &dy, bounds, KEYS)?;
+        let (dq, dk, dv) = self.slab_feedback(cross, &dy, bounds, asks, KEYS)?;
         let (grid, units, bad) = self.owners(h.strict_mul(KEYS))?;
         self.write(&grad.tags);
         attn_tags::launch(
@@ -1186,7 +1197,7 @@ impl Dispatch {
         let time = &history.time;
         let (direct, gd) = self.feed_backward(w, g, &history.ff, &past, step, 0)?;
         let dy = self.output_backward(&w.read, &g.read, time, &gd, step, 0)?;
-        let (dq, dk, dv) = self.slab_feedback(time, &dy, bounds, 1)?;
+        let (dq, dk, dv) = self.slab_feedback(time, &dy, bounds, &[], 1)?;
         let dt = self.self_backward(
             &w.read, &g.read, time, &direct, &dq, &dk, &dv, None, step, 0,
         )?;
@@ -1254,6 +1265,31 @@ pub(crate) mod live_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_queries() {
+        // Games [0,3) and [3,7). Slot k is read by the asks in [k, game end);
+        // asking from every slot reads as the contiguous layout does.
+        let bounds = [[0u32, 3]; 3]
+            .into_iter()
+            .chain([[3, 7]; 4])
+            .flatten()
+            .collect::<Vec<_>>();
+        for (asks, expected) in [
+            (
+                &[1u32, 2, 4, 6][..],
+                [0, 2, 0, 2, 1, 2, 2, 4, 2, 4, 3, 4, 3, 4],
+            ),
+            (
+                &[0, 1, 2, 3, 4, 5, 6],
+                [0, 3, 1, 3, 2, 3, 3, 7, 4, 7, 5, 7, 6, 7],
+            ),
+        ] {
+            let layout = timeline(64, &bounds, asks, 64, 0, asks.len());
+            let readers = &layout[layout.len().strict_sub(bounds.len())..];
+            assert_eq!(readers, expected, "{asks:?}");
+        }
+    }
 
     #[test]
     fn limits_history_slabs() {

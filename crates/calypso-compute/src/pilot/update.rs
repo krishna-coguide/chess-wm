@@ -100,12 +100,17 @@ fn adamw(
     policy: u32,
     policy_rate: f32,
     other_rate: f32,
+    visits: u32,
+    visits_end: u32,
+    visits_rate: f32,
 ) {
     let i = ABSOLUTE_POS;
     let mut failed = false;
     if i < gradient.len() {
         let g = clip(gradient[i], total[0]);
         let rate = select(i < usize::cast_from(policy), policy_rate, other_rate);
+        let later = i >= usize::cast_from(visits) && i < usize::cast_from(visits_end);
+        let rate = select(later, visits_rate, rate);
         failed = adam(i, g, weight, first, second, step, rate);
     }
     report(failed, bad, UNITS);
@@ -371,7 +376,9 @@ impl Dispatch {
 
     // Mutations are disposable until the caller checks read_totals after refresh.
     // With `sphere`, a drift slot per hidden matrix, MuonH keeps every hidden
-    // matrix at its norm before the step.
+    // matrix at its norm before the step. XL's visit vector rows after the
+    // first take `lg` times the other Adam rate; Adam is scale-invariant, so
+    // only the rate can hold them.
     pub(super) fn update(
         &mut self,
         state: &mut Training,
@@ -379,6 +386,7 @@ impl Dispatch {
         step: u32,
         scale: f64,
         sphere: Option<&TensorHandle>,
+        lg: f32,
     ) -> io::Result<()> {
         let layout = &state.layout;
         let weights = &state.master;
@@ -519,7 +527,20 @@ impl Dispatch {
         self.write(second);
         let bad = self.bad(cubes)?;
         // The policy matrix comes first in the Adam tail, next to the hidden matrices.
-        let policy = self.size.shape().0.strict_mul(crate::policy::WIDTH);
+        let (d, ..) = self.size.shape();
+        let policy = d.strict_mul(crate::policy::WIDTH);
+        // The visit vectors are XL's last group (model.rs::groups).
+        let visits = match (self.size, layout.offsets.as_slice()) {
+            (Size::Xl, [.., start, n]) => {
+                let [start, n] =
+                    [*start, *n].map(|x| usize::try_from(x).expect("model offsets fit in usize"));
+                let start = start.strict_sub(layout.adam);
+                [start.strict_add(d), start.strict_add(n)]
+            }
+            _ => [0, 0],
+        };
+        let [visits, visits_end] = visits.map(|x| u32::try_from(x).expect("tail fits in u32"));
+        let other = rate(self.size, &Group::Other, scale);
         adamw::launch(
             &self.client,
             grid(cubes)?,
@@ -533,7 +554,10 @@ impl Dispatch {
             step,
             u32::try_from(policy).expect("policy size fits in u32"),
             rate(self.size, &Group::Policy, scale),
-            rate(self.size, &Group::Other, scale),
+            other,
+            visits,
+            visits_end,
+            other * lg,
         );
         return self.sync_writes();
     }
@@ -574,6 +598,9 @@ mod tests {
             BUFFER,
             BUFFER,
             BUFFER,
+            (),
+            (),
+            (),
             (),
             (),
             (),

@@ -16,9 +16,10 @@ fn slot(row: usize, first: usize, questions: usize) -> usize {
 }
 
 // Layout is [heads] for boards or [heads, questions, first, count, asks,
-// (start, end) per packed slot, asking slot per query]. Each game includes
-// its start slot. With asks 0 query q asks from slot q, else from the slot
-// at word asks + q.
+// (start, end) per packed slot, asking slot per query, (first, end) reading
+// query per packed slot]. Each game includes its start slot. With asks 0
+// query q asks from slot q and the last two parts are absent, else query q
+// asks from the slot at word asks + q.
 #[cube]
 pub(crate) fn query_slot(layout: &[u32], row: usize) -> usize {
     let mut p = row;
@@ -313,8 +314,8 @@ pub(crate) fn attn_shift(parts: &[f32], grad: &mut [f32], bad: &mut [u32]) {
     }
 }
 
-// Clip both ends of [key, game end) before converting to local question rows.
-// Queries must ask from contiguous slots (asks 0).
+// Clip both ends of a key's reading queries [first, end) before converting
+// to local question rows.
 #[cube]
 fn reader_boundary(p: usize, first: usize, count: usize, questions: usize) -> usize {
     let lower = select(p < first, first, p);
@@ -343,9 +344,18 @@ pub(crate) fn attn_keys(
             let questions = usize::cast_from(layout[1]);
             let base = usize::cast_from(layout[2]);
             let count = usize::cast_from(layout[3]);
-            let limit = usize::cast_from(layout[6 + 2 * key]);
-            first = reader_boundary(key, base, count, questions);
-            end = reader_boundary(limit, base, count, questions);
+            let asks = usize::cast_from(layout[4]);
+            // With asks 0 slot p's query is query p: key k's readers are
+            // [k, game end). Else the readers come from the layout's tail.
+            let mut low = key;
+            let mut high = usize::cast_from(layout[6 + 2 * key]);
+            if asks > 0 {
+                let readers = layout.len() - (asks - 5);
+                low = usize::cast_from(layout[readers + 2 * key]);
+                high = usize::cast_from(layout[readers + 2 * key + 1]);
+            }
+            first = reader_boundary(low, base, count, questions);
+            end = reader_boundary(high, base, count, questions);
         }
         if first < end {
             let pitch = coefficients.len() / (left.len() / CHANNELS);

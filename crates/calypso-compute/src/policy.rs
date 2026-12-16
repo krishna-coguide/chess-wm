@@ -143,27 +143,65 @@ pub(crate) fn loss(targets: &[u32], logits: &mut [f32], losses: &mut [f32], bad:
     }
 }
 
-// `divisor` is the update's roots over this exit's share of the loss.
+// Entropy −Σ p ln p of each root's probabilities from `loss`, one cube per
+// root as there. A zero probability adds nothing.
+#[cube(launch, no_contraction)]
+pub(crate) fn entropy(p: &[f32], out: &mut [f32], bad: &mut [u32]) {
+    let start = CUBE_POS * MOVE_COUNT + ABSOLUTE_POS % UNITS;
+    let mut partial = 0.0f32;
+    for j in 0..MOVE_COUNT / UNITS {
+        let x = p[start + j * UNITS];
+        if x > 0.0 {
+            partial -= x * x.ln();
+        }
+    }
+    let sum = cube_sum(partial, UNITS);
+    if UNIT_POS == 0 {
+        out[CUBE_POS] = sum;
+        bad[CUBE_POS] = select(invalid(sum), 1u32, 0u32);
+    }
+}
+
+// The feedback on U·W for the loss c·lse − Σ q·z with z = U·W / 8, hence
+// the 8, weighted s / divisor. `divisor` is the update's rows, over this
+// exit's share of the loss when s is 1. With c = s = 1 and q one-hot this is
+// cross-entropy's (p − onehot) / (8·divisor) bit for bit: both products by
+// one are exact.
 #[cube]
-fn coefficient(p: f32, target: bool, divisor: f32) -> f32 {
-    return (p - select(target, 1.0f32, 0.0f32)) / (8.0 * divisor);
+fn coefficient(p: f32, q: f32, c: f32, s: f32, divisor: f32) -> f32 {
+    return s * (c * p - q) / (8.0 * divisor);
 }
 
 // One cube per root. Per suffix, G[origin][square] rounds to BF16 once and
 // feeds both products: dU = sum over suffixes of G W, in suffix order, and
 // that suffix's dW = Gᵀ U. Returns dU and dW in the original projection order.
+// A soft pass reads q from the dense [root, cell] table and (c, s) per root
+// from `scales`; otherwise q is one-hot at the target and c = s = 1.
 #[cube(launch, no_contraction)]
 pub(crate) fn policy_backward(
     targets: &[u32],
+    q: &[f32],
+    scales: &[f32],
     p: &[f32],
     uw: &[u16],
     duw: &mut [f32],
     bad: &mut [u32],
     divisor: f32,
+    #[comptime] soft: bool,
 ) {
     let first = CUBE_POS * KEYS * WIDTH;
     let row = CUBE_POS * MOVE_COUNT;
     let target = usize::cast_from(targets[CUBE_POS]);
+    let c = if comptime!(soft) {
+        scales[2 * CUBE_POS]
+    } else {
+        1.0f32.runtime()
+    };
+    let share = if comptime!(soft) {
+        scales[2 * CUBE_POS + 1]
+    } else {
+        1.0f32.runtime()
+    };
     let mut stage = Shared::<[u16]>::new_aligned_slice(3 * PADDED, 16usize);
     let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     load(uw, first, &mut stage[0..PADDED], &landed);
@@ -181,7 +219,12 @@ pub(crate) fn policy_backward(
         while cell < KEYS * KEYS {
             let k = cell % KEYS * SUFFIXES + s;
             let at = cell / KEYS * DESTINATIONS + k;
-            let value = coefficient(p[row + at], at == target, divisor);
+            let weight = if comptime!(soft) {
+                q[row + at]
+            } else {
+                select(at == target, 1.0f32, 0.0f32)
+            };
+            let value = coefficient(p[row + at], weight, c, share, divisor);
             let bits = narrow(value);
             probe += widen(bits) * 0.0;
             stage[2 * PADDED + cell / KEYS * PITCH + cell % KEYS] = bits;
@@ -251,21 +294,36 @@ mod tests {
         );
 
         let (settings, device, target) = setup(128);
-        let kernel = policy_backward::PolicyBackward::new(
-            settings,
-            device,
-            target,
-            BUFFER,
-            BUFFER,
-            BUFFER,
-            BUFFER,
-            BUFFER,
-            (),
-        );
+        let kernel = entropy::Entropy::new(settings, device, target, BUFFER, BUFFER, BUFFER);
         compile(
             define_kernel(&kernel).unwrap(),
-            &[ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+            &[ReadOnly, WriteOnly, WriteOnly],
         );
+
+        for soft in [false, true] {
+            println!("policy_backward soft={soft}");
+            let (settings, device, target) = setup(128);
+            let kernel = policy_backward::PolicyBackward::new(
+                settings,
+                device,
+                target,
+                BUFFER,
+                BUFFER,
+                BUFFER,
+                BUFFER,
+                BUFFER,
+                BUFFER,
+                BUFFER,
+                (),
+                soft,
+            );
+            compile(
+                define_kernel(&kernel).unwrap(),
+                &[
+                    ReadOnly, ReadOnly, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly,
+                ],
+            );
+        }
     }
 
     #[test]
@@ -273,7 +331,8 @@ mod tests {
         // Two real decisions, uniform logits: p/16 and p/16 - 1/16.
         // Reference values are the rounded FP32 fractions before BF16.
         for (played, expected) in [(false, 0x364c_cccd), (true, 0xbd7f_fccd)] {
-            let g = coefficient(1.0 / 20_480.0, played, 2.0);
+            let q = if played { 1.0 } else { 0.0 };
+            let g = coefficient(1.0 / 20_480.0, q, 1.0, 1.0, 2.0);
             assert_eq!(g.to_bits(), expected, "{played}");
         }
     }
@@ -321,6 +380,7 @@ mod live_tests {
             let losses = trial.upload(vec![f32::NAN; roots]);
             let duw = trial.upload(vec![f32::NAN; n]);
             let bad: [_; 3] = std::array::from_fn(|_| trial.upload(vec![u32::MAX; roots]));
+            let unused = trial.upload(vec![0.0f32]);
             trial.wait();
             let units = CubeDim::new_1d(128);
             scores::launch(
@@ -346,11 +406,14 @@ mod live_tests {
                 grid(roots),
                 units,
                 arg(&target_handle),
+                arg(&unused),
+                arg(&unused),
                 arg(&logits),
                 arg(&uw_handle),
                 arg(&duw),
                 arg(&bad[2]),
                 f32::from(u16::try_from(roots).unwrap()),
+                false,
             );
             for status in &bad {
                 assert_eq!(trial.read::<u32>(status), vec![0; roots]);
