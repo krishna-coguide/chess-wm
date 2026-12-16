@@ -507,9 +507,10 @@ mod live_tests {
                         let alone = d.read_scores(&model, record, visit).unwrap();
                         let expected = cells
                             .iter()
-                            .map(|&cell| alone[usize::try_from(cell).unwrap()].to_bits());
-                        let found = scores.iter().map(|x| x.to_bits());
-                        assert!(expected.eq(found), "{exits:?} {visit} {}", moves.len());
+                            .map(|&cell| alone[usize::try_from(cell).unwrap()].to_bits())
+                            .collect::<Vec<_>>();
+                        let found = scores.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                        assert_eq!(found, expected, "{exits:?} {visit} {}", moves.len());
                     }
                 }
                 let extrapolated = d

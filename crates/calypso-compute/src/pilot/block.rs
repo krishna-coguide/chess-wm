@@ -23,15 +23,25 @@ const UNITS: usize = KEYS;
 // Scores [b,R,heads,P] for b queries, R questions and the longest game P
 // stay within SCRATCH FP32 values; read_batch sorts intact games by length.
 // Then trim P to the visible prefixes of the slab's asking slots.
+fn longest(slots: &[[u32; 2]]) -> usize {
+    let length = slots
+        .iter()
+        .map(|&[start, end]| end.strict_sub(start))
+        .max();
+    return usize::try_from(length.expect("nonempty Pilot batch"))
+        .expect("Pilot indices fit in usize");
+}
+
 const SCRATCH: usize = 1 << 25;
 
-fn slab(slots: &[[u32; 2]], asked: &[u32], heads: usize, questions: usize) -> (usize, usize) {
+fn slab(
+    slots: &[[u32; 2]],
+    asked: &[u32],
+    longest: usize,
+    heads: usize,
+    questions: usize,
+) -> (usize, usize) {
     let size = |x: u32| usize::try_from(x).expect("Pilot indices fit in usize");
-    let longest = slots
-        .iter()
-        .map(|&[start, end]| size(end.strict_sub(start)))
-        .max()
-        .expect("nonempty Pilot batch");
     let mut width = SCRATCH / questions.strict_mul(heads).strict_mul(longest);
     if questions == 1 {
         // Time has at least 64 available slots per slab. Two BF16 rows
@@ -305,9 +315,10 @@ impl Dispatch {
             asks.to_vec()
         };
         let result = self.empty::<f32>(q.shape()[0])?;
+        let longest = longest(slots);
         let mut first = 0;
         while first < queries {
-            let (count, pitch) = slab(slots, &asked[first..], h / CHANNELS, questions);
+            let (count, pitch) = slab(slots, &asked[first..], longest, h / CHANNELS, questions);
             let word = if asks.is_empty() {
                 base.strict_add(first)
             } else {
@@ -1197,7 +1208,7 @@ pub(crate) mod live_tests {
         let bounds = [0u32, 1024].repeat(SLOTS);
         let (slots, _) = bounds.as_chunks::<2>();
         let asked = (0..u32::try_from(SLOTS).unwrap()).collect::<Vec<_>>();
-        assert!(slab(slots, &asked, h / CHANNELS, KEYS).0 < SLOTS);
+        assert!(slab(slots, &asked, longest(slots), h / CHANNELS, KEYS).0 < SLOTS);
         let q = d.upload(vec![0u16; h.strict_mul(SLOTS * KEYS)]).unwrap();
         let k = d.upload(vec![0u16; h.strict_mul(SLOTS)]).unwrap();
         let v = d.upload(vec![0u16; h.strict_mul(SLOTS)]).unwrap();
@@ -1267,7 +1278,7 @@ mod tests {
         ] {
             let asked = (first..u32::try_from(slots.len()).unwrap()).collect::<Vec<_>>();
             assert_eq!(
-                slab(slots, &asked, heads, questions),
+                slab(slots, &asked, longest(slots), heads, questions),
                 expected,
                 "{questions} {first}"
             );
@@ -1279,7 +1290,11 @@ mod tests {
             (&[11, 2], (2, 5)),
             (&[2], (1, 3)),
         ] {
-            assert_eq!(slab(&small, asked, 1, 64), expected, "{asked:?}");
+            assert_eq!(
+                slab(&small, asked, longest(&small), 1, 64),
+                expected,
+                "{asked:?}"
+            );
         }
     }
 }
