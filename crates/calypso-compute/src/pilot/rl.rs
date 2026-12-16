@@ -8,7 +8,7 @@ use super::ladder::{leaf_values, read_book, uci_moves};
 use super::learn::{Learn, LearnReport, Root, Sample, read_learner};
 use super::remote::{accept_workers, read_spread};
 use super::selfplay::{DEPTHS, PLY_CAP, argmax, outcome, sample, splitmix};
-use super::stockfish::{LABEL_HASH, MAX_MULTIPV, score_cp};
+use super::stockfish::{MAX_MULTIPV, score_cp};
 use super::tree::{FOUR_PLY, TWO_PLY, choose, exact, top, values};
 use super::*;
 use game::{Game, Move, Outcome};
@@ -105,7 +105,7 @@ pub struct RlKnobs {
     /// Above 0, Stockfish's move at these nodes replaces the tree as a*
     /// (`oracle`), and π' is one-hot on it as with `hard_target`.
     pub oracle_nodes: u64,
-    /// Above 0 with `oracle_nodes`, Stockfish's best `multipv` lines at
+    /// Above 0, which needs `oracle_nodes`, Stockfish's best `multipv` lines at
     /// `oracle_nodes` replace the oracle move: π' over them is
     /// max(π_t, `multipv_eps`)^`multipv_alpha`·e^{(s − s_1)/`multipv_tau`}
     /// for scores s in centipawns and π_t of the playing exit, one-hot on
@@ -129,7 +129,9 @@ pub struct RlKnobs {
     pub sf_share: f64,
     /// Stockfish's node counts, one drawn per game.
     pub sf_nodes: Vec<u64>,
-    /// Stockfish processes.
+    /// Stockfish processes, each with `sf_hash` MB of hash; a remote leaf
+    /// worker must run its processes at the same hash.
+    pub sf_hash: u32,
     pub pool: usize,
     /// The address to accept a remote leaf worker on (`remote.rs`) and the
     /// token it must send.
@@ -808,8 +810,8 @@ fn step(
                         .cells
                         .iter()
                         .zip(&pt)
-                        .filter(|&(_, &p)| p > 0.0)
                         .map(|(&c, &p)| (c, p as f32))
+                        .filter(|&(_, p)| p > 0.0)
                         .collect(),
                     false => f
                         .cells
@@ -1020,6 +1022,8 @@ pub fn read_write_rl(
         && share.contains(&knobs.keep_decided)
         && (0.0..1.0).contains(&knobs.off_eps)
         && knobs.multipv <= MAX_MULTIPV
+        && (knobs.multipv == 0 || knobs.oracle_nodes > 0)
+        && knobs.sf_hash > 0
         && finite.contains(&knobs.multipv_alpha)
         && share.contains(&knobs.multipv_eps)
         && knobs.multipv_tau > 0.0
@@ -1085,7 +1089,7 @@ pub fn read_write_rl(
         }
     };
     let mut processes = (0..knobs.pool)
-        .map(|_| open_stockfish(stockfish, LABEL_HASH))
+        .map(|_| open_stockfish(stockfish, knobs.sf_hash))
         .collect::<io::Result<Vec<_>>>()?;
     std::fs::create_dir(rundir)?;
     let mut csv = File::create_new(rundir.join("rl.csv"))?;
@@ -1155,6 +1159,7 @@ mod tests {
             lg_after: 200,
             sf_share: 0.5,
             sf_nodes: vec![60, 120, 250],
+            sf_hash: 1,
             pool: 1,
             worker: None,
             save_every: 0,

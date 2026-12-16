@@ -18,7 +18,7 @@
 //! Text is a length u32 and that many UTF-8 bytes. One frame at a time is in
 //! flight, so a reader buffered per frame loses nothing.
 
-use super::stockfish::{Answer, Job, LABEL_HASH, Limit, MAX_MULTIPV, open_stockfish, read_jobs};
+use super::stockfish::{Answer, Job, Limit, MAX_MULTIPV, open_stockfish, read_jobs};
 use std::convert::Infallible;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -470,8 +470,9 @@ fn serve(
     }
 }
 
-/// Runs `pool` Stockfish processes at `stockfish` as a leaf worker for the
-/// trainer at `address`, which must know `token`. Redials one second after
+/// Runs `pool` Stockfish processes at `stockfish` with `hash` MB of hash
+/// each as a leaf worker for the trainer at `address`, which must know
+/// `token`. Redials one second after
 /// a failed dial or a disconnect, with fresh processes after a disconnect,
 /// and tells `report` of each. Returns only when Stockfish fails to start.
 pub fn serve_leaves(
@@ -479,11 +480,12 @@ pub fn serve_leaves(
     token: &str,
     stockfish: &Path,
     pool: usize,
+    hash: u32,
     report: impl Fn(String),
 ) -> io::Result<Infallible> {
     let open = || {
         (0..pool)
-            .map(|_| open_stockfish(stockfish, LABEL_HASH))
+            .map(|_| open_stockfish(stockfish, hash))
             .collect::<io::Result<Vec<_>>>()
     };
     let mut processes = open()?;

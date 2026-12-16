@@ -43,25 +43,27 @@ fn run(args: &[OsString]) -> io::Result<()> {
         return Ok(());
     }
     let bad = ErrorKind::InvalidInput;
-    // `leaf-worker <address> token=T [sf=PATH] [pool=N]` dials an `xl rl` run
-    // with `worker_listen` on the CPU; `sf` must be the trainer's Stockfish 19
-    // build. The token is plaintext: reach the trainer through an SSH or SSM
+    // `leaf-worker <address> token=T [sf=PATH] [pool=N] [hash=MB]` dials an
+    // `xl rl` run with `worker_listen` on the CPU; `sf` must be the trainer's
+    // Stockfish 19 build and `hash` (default 1) its `sf_hash`, which the wire
+    // does not carry. The token is plaintext: reach the trainer through an SSH or SSM
     // tunnel or an allowlisted port, never an open 0.0.0.0.
     if let [cmd, address, rest @ ..] = args
         && cmd == "leaf-worker"
     {
-        let (mut token, mut sf, mut pool) = (None, Path::new("stockfish"), POOL);
+        let (mut token, mut sf, mut pool, mut hash) = (None, Path::new("stockfish"), POOL, 1);
         for arg in rest {
             match arg.to_str().ok_or(bad)?.split_once('=') {
                 Some(("token", t)) if token.is_none() && !t.is_empty() => token = Some(t),
                 Some(("sf", path)) => sf = Path::new(path),
                 Some(("pool", n)) => pool = n.parse().ok().filter(|&n| n > 0).ok_or(bad)?,
+                Some(("hash", n)) => hash = n.parse().ok().filter(|&n| n > 0).ok_or(bad)?,
                 _ => return Err(bad.into()),
             }
         }
         let address = address.to_str().ok_or(bad)?;
         let Err(error) =
-            calypso_compute::serve_leaves(address, token.ok_or(bad)?, sf, pool, |line| {
+            calypso_compute::serve_leaves(address, token.ok_or(bad)?, sf, pool, hash, |line| {
                 eprintln!("{line}");
             });
         return Err(error);
@@ -176,7 +178,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => None,
     };
-    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [hard_target=B] [q_listwise=B] [off_eps=X] [margin=X] [oracle_nodes=N] [multipv=N] [multipv_alpha=X] [multipv_eps=X] [multipv_tau=X] [multipv_hard=B] [min_kl=X] [keep_decided=F] [reversal_reweight=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [worker_listen=ADDR worker_token=T] [save_every=N] [replay=N] [seed=S]`
+    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [hard_target=B] [q_listwise=B] [off_eps=X] [margin=X] [oracle_nodes=N] [multipv=N] [multipv_alpha=X] [multipv_eps=X] [multipv_tau=X] [multipv_hard=B] [min_kl=X] [keep_decided=F] [reversal_reweight=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [sf_hash=MB] [pool=N] [worker_listen=ADDR worker_token=T] [save_every=N] [replay=N] [seed=S]`
     let rl = match args {
         [cmd, action, _, _, rest @ ..] if cmd == "xl" && action == "rl" => {
             let mut knobs = calypso_compute::RlKnobs {
@@ -212,6 +214,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 lg_after: 200,
                 sf_share: 0.15,
                 sf_nodes: vec![60, 120, 250],
+                sf_hash: 1,
                 pool: POOL,
                 worker: None,
                 save_every: 25,
@@ -263,6 +266,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                         knobs.sf_nodes = value.split(',').map(parse).collect::<Result<_, _>>()?;
                     }
                     "sf" => sf = Path::new(value),
+                    "sf_hash" => knobs.sf_hash = parse(value)?,
                     "pool" => knobs.pool = parse(value)?,
                     "worker_listen" => listen = Some(String::from(value)),
                     "worker_token" => token = Some(String::from(value)),

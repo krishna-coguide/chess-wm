@@ -17,9 +17,6 @@ const LINE: u64 = 4_096;
 const Z95: f64 = 1.959_963_984_540_054;
 /// The most lines a MultiPV job may ask for.
 pub(super) const MAX_MULTIPV: u32 = 32;
-/// Hash MB of the RL and leaf-worker processes; the ladder keeps 1, so its
-/// opponents play as before.
-pub(super) const LABEL_HASH: u32 = 32;
 
 /// One search limit, sent as `go nodes N` or `go depth D`.
 #[derive(Debug, Clone, Copy)]
@@ -193,7 +190,7 @@ fn read_score(line: &str) -> Option<(i32, Option<i32>)> {
 /// A raw score as bounded centipawns for the side to move: a mate in n
 /// moves for it is 2000 − 10·min(n, 50), a mate in n against it
 /// −2000 + 10·min(n, 50) (0 is mated now), else the centipawns clamped to
-/// ±1500.
+/// ±1500. Mates past 50 moves count as 50 (±1500, level with the clamp).
 pub(super) fn score_cp(cp: i32, mate: Option<i32>) -> f64 {
     let moves = |n: i32| f64::from(n.unsigned_abs().min(50));
     return match mate {
