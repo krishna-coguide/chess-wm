@@ -64,7 +64,7 @@ fn forward() {
                     .unwrap()
                     .unwrap();
                 let logits = d
-                    .forward(&model, batch, &deepest(visits))
+                    .forward(&model, batch, &deepest(visits), true, 0.0)
                     .unwrap()
                     .head
                     .logits;
@@ -445,7 +445,7 @@ fn check_training(d: &mut Dispatch) {
     // Independent pre-clip probe. Do not split the real train_step's
     // terminal check or read intermediate results while an update is pending.
     let exits = deepest(d.size.shape().4);
-    let saved = d.forward(&model, batch(), &exits).unwrap();
+    let saved = d.forward(&model, batch(), &exits, true, 0.0).unwrap();
     d.loss(&saved.head.logits, &saved.targets).unwrap();
     let slab = d.zeros(layout.values).unwrap();
     d.sync_writes().unwrap();
@@ -630,7 +630,7 @@ fn check_diagnostics(
         "{parts} vs {total}"
     );
 
-    let saved = d.forward(model, batch, &[0, 1]).unwrap();
+    let saved = d.forward(model, batch, &[0, 1], true, 0.0).unwrap();
     d.read_totals().unwrap();
     let logits = d.read_values(&saved.head.logits).unwrap();
     let (rows, _) = logits.as_chunks::<MOVE_COUNT>();
@@ -700,7 +700,7 @@ fn qk_clip() {
                 .unwrap()
                 .unwrap();
             d.peaks = Some(Vec::new());
-            d.forward(&model, batch, &[1]).unwrap();
+            d.forward(&model, batch, &[1], true, 0.0).unwrap();
             let found = d.peaks.take().unwrap();
             d.read_totals().unwrap();
             let top = |qk| {
@@ -938,7 +938,7 @@ fn uci() {
                 .unwrap()
                 .unwrap();
             let logits = d
-                .forward(&model, batch, &deepest(depth))
+                .forward(&model, batch, &deepest(depth), true, 0.0)
                 .unwrap()
                 .head
                 .logits;

@@ -39,8 +39,9 @@ const PEAK_ATTEMPTS: u32 = 8;
 
 // One slot per real target. Each slot owns 64 mover-frame rows, in play order
 // within its game. Only the loss reads targets. A batch for the current
-// board's scores keeps every slot's history but only the last root's rows
-// and target: the history read alone joins boards (forward).
+// board's scores keeps every slot's history but only the asking roots' rows
+// and targets: the history read alone joins boards (forward). `asks` holds
+// each root's slot in root order; empty, the roots are the last slots.
 struct Batch {
     games: usize,
     features: Vec<f32>,
@@ -48,6 +49,7 @@ struct Batch {
     bounds: Vec<u32>,
     events: Vec<u32>,
     targets: Vec<u32>,
+    asks: Vec<u32>,
 }
 
 // Stop at the sample boundary before sorting. Every single read_game record
@@ -91,6 +93,7 @@ fn pack(games: Vec<Record>, roots: usize) -> io::Result<Option<Batch>> {
         bounds: Vec::new(),
         events: Vec::new(),
         targets: Vec::new(),
+        asks: Vec::new(),
     };
     let rows = &first.decisions[0].rows;
     let squares = roots.strict_mul(rows.len());
@@ -104,22 +107,10 @@ fn pack(games: Vec<Record>, roots: usize) -> io::Result<Option<Batch>> {
 
     let index = |i: usize| u32::try_from(i).expect("batch slots and game indices fit in u32");
     for game in games {
-        let start = batch.targets.len();
-        let end = start.strict_add(game.decisions.len());
-        // Slot start uses only the learned start vector. Zip ends before
-        // the final move: each later slot sees the preceding absolute move.
-        let moves = game.events.into_iter().map(|event: game::Event| {
-            [
-                usize::from(event.black),
-                event.origin,
-                event.destination,
-                event.suffix,
-            ]
-        });
-        let history = std::iter::once([0; 4]).chain(moves);
-        for (decision, event) in game.decisions.into_iter().zip(history) {
-            batch.bounds.extend([index(start), index(end)]);
-            batch.events.extend(event.map(index));
+        // A record's final move has no slot of its own.
+        let slots = game.decisions.len();
+        push_slots(&mut batch, &game.events[..slots.strict_sub(1)]);
+        for decision in game.decisions {
             batch.targets.push(index(decision.target));
             for row in decision.rows {
                 batch.absolute.push(index(row.absolute));
@@ -128,6 +119,27 @@ fn pack(games: Vec<Record>, roots: usize) -> io::Result<Option<Batch>> {
         }
     }
     return Ok(Some(batch));
+}
+
+// One slot per board of a game that has played `events`, each with its
+// game's bounds. Slot start uses only the learned start vector; each later
+// slot sees the preceding absolute move.
+fn push_slots(batch: &mut Batch, events: &[game::Event]) {
+    let index = |i: usize| u32::try_from(i).expect("batch slots and game indices fit in u32");
+    let start = batch.bounds.len() / 2;
+    let end = start.strict_add(events.len()).strict_add(1);
+    let moves = events.iter().map(|event| {
+        [
+            usize::from(event.black),
+            event.origin,
+            event.destination,
+            event.suffix,
+        ]
+    });
+    for event in std::iter::once([0; 4]).chain(moves) {
+        batch.bounds.extend([index(start), index(end)]);
+        batch.events.extend(event.map(index));
+    }
 }
 
 // Ordinary blocks have no map.
@@ -180,20 +192,23 @@ struct Visit {
     head: Option<Head>,
 }
 
+// Without keep, the saves are None or empty and heads hold no finish blocks.
+// `scores` holds every exit's raw scores in visit order, the deepest last.
 struct Forward {
     events: TensorHandle,
     bounds: TensorHandle,
     slots: Vec<u32>,
     absolute: TensorHandle,
     padded: TensorHandle,
-    spatial: Board,
-    history: History,
+    spatial: Option<Board>,
+    history: Option<History>,
     prepare: Vec<Board>,
     ones: TensorHandle,
-    root: Norm,
+    root: Option<Norm>,
     recalled: TensorHandle,
     visits: Vec<Visit>,
     head: Head,
+    scores: Vec<TensorHandle>,
     targets: TensorHandle,
 }
 
@@ -221,6 +236,13 @@ fn recall(
         out,
         bad,
     );
+}
+
+#[cube(launch, no_contraction)]
+fn extrapolate(x: &[u16], x1: &[u16], out: &mut [u16], bad: &mut [u32], omega: f32) {
+    let i = ABSOLUTE_POS;
+    let deep = widen(x[i]);
+    rows::store(deep + omega * (deep - widen(x1[i])), false, out, bad);
 }
 
 impl Dispatch {
@@ -313,11 +335,18 @@ impl Dispatch {
 
     // One tied visit per weight. A visit with a nonzero weight is an exit:
     // its head reads the visit's normed output. The last weight is nonzero.
+    // Without `keep` each block checks its writes and releases its saves
+    // once run, so the peak is one block's work over the live rows; the
+    // kernels and so the scores stay the same. A nonzero `omega` (scoring
+    // only) gives the deepest head x + omega (x - x1), x1 the first visit's
+    // normed output (LoopCD-Hidden); earlier heads read their own outputs.
     fn forward(
         &mut self,
         model: &Model<Projection>,
         batch: Batch,
         exits: &[u32],
+        keep: bool,
+        omega: f32,
     ) -> io::Result<Forward> {
         let roots = batch.targets.len();
         let rows = roots.strict_mul(KEYS);
@@ -372,6 +401,9 @@ impl Dispatch {
                     inv: ff_inv,
                     z,
                 };
+                if !keep {
+                    d.sync_writes()?;
+                }
                 Ok((out, next, Board { read, ff, scores }))
             };
         let head = |d: &mut Self, x: &TensorHandle| -> io::Result<Head> {
@@ -380,7 +412,7 @@ impl Dispatch {
             for w in &model.finish {
                 let (out, _, board) = block(d, w, &x, None)?;
                 x = out;
-                finish.push(board);
+                finish.extend(keep.then_some(board));
             }
             let (norm, inv) = d.norm(&x, &model.gain, rows)?;
             let projected = d.project(&norm, &model.policy, rows)?;
@@ -404,8 +436,17 @@ impl Dispatch {
             })
         };
         let (spatial, _, first) = block(self, &model.spatial, &board, None)?;
-        let (combined, history) =
-            self.read_history(model, &spatial, &time, &absolute, &batch.bounds)?;
+        let first = keep.then_some(first);
+        let (combined, history) = self.read_history(
+            model,
+            &spatial,
+            &time,
+            &absolute,
+            &batch.bounds,
+            &batch.asks,
+        )?;
+        let history = keep.then_some(history);
+        drop((board, spatial, time));
         let [before @ .., last] = model.prepare.as_slice() else {
             return Err(ErrorKind::InvalidInput.into());
         };
@@ -414,15 +455,21 @@ impl Dispatch {
         for w in before {
             let (out, _, board) = block(self, w, &x, None)?;
             x = out;
-            prepare.push(board);
+            prepare.extend(keep.then_some(board));
         }
         let (prepared, map, board) = block(self, last, &x, Some(Map::Prepare))?;
-        prepare.push(board);
+        prepare.extend(keep.then_some(board));
         let mut e = map.expect("preparation creates a map").e;
         let ones = self.upload(vec![1.0f32; width])?;
         let mut saved = Vec::new();
         let (root, root_inv) = self.norm(&prepared, &ones, rows)?;
+        let prepared = keep.then_some(Norm {
+            x: prepared,
+            inv: root_inv,
+        });
         let mut x = root.clone();
+        let mut scores = Vec::new();
+        let mut x1 = None;
         for (visit, &weight) in (1..).zip(exits) {
             let sum = self.recall(&x, &root, &model.recall, &model.visits, visit)?;
             let (mut used, inv) = self.norm(&sum, &ones, rows)?;
@@ -433,30 +480,44 @@ impl Dispatch {
                 let update = next.expect("route updates the map");
                 e = update.e;
                 let (t, transport) = update.route.expect("route reads its partner");
+                let route = keep.then_some((route, t, transport));
                 let (out, _, use_block) =
                     block(self, apply, &routed, Some(Map::Apply(e.clone(), bank)))?;
                 used = out;
-                pairs.push(Pair {
-                    route,
-                    t,
-                    transport,
-                    use_block,
-                });
+                if let Some((route, t, transport)) = route {
+                    pairs.push(Pair {
+                        route,
+                        t,
+                        transport,
+                        use_block,
+                    });
+                }
             }
             let (next_x, exit_inv) = self.norm(&used, &ones, rows)?;
             let early = weight > 0 && visit < exits.len();
-            saved.push(Visit {
-                entry: Norm { x: sum, inv },
-                pairs,
-                exit: Norm {
-                    x: used,
-                    inv: exit_inv,
-                },
-                head: early.then(|| head(self, &next_x)).transpose()?,
-            });
+            let head = early.then(|| head(self, &next_x)).transpose()?;
+            scores.extend(head.as_ref().map(|head| head.logits.clone()));
+            if keep {
+                saved.push(Visit {
+                    entry: Norm { x: sum, inv },
+                    pairs,
+                    exit: Norm {
+                        x: used,
+                        inv: exit_inv,
+                    },
+                    head,
+                });
+            }
+            if visit == 1 && omega != 0.0 {
+                x1 = Some(next_x.clone());
+            }
             x = next_x;
         }
+        if let Some(x1) = x1 {
+            x = self.extrapolate(&x, &x1, omega)?;
+        }
         let head = head(self, &x)?;
+        scores.push(head.logits.clone());
         return Ok(Forward {
             events,
             bounds,
@@ -467,15 +528,36 @@ impl Dispatch {
             history,
             prepare,
             ones,
-            root: Norm {
-                x: prepared,
-                inv: root_inv,
-            },
+            root: prepared,
             recalled: root,
             visits: saved,
             head,
+            scores,
             targets: self.upload(batch.targets)?,
         });
+    }
+
+    // LoopCD-Hidden's deepest head input in FP32, rounded once to BF16.
+    fn extrapolate(
+        &mut self,
+        x: &TensorHandle,
+        x1: &TensorHandle,
+        omega: f32,
+    ) -> io::Result<TensorHandle> {
+        let n = x.shape()[0];
+        let out = self.empty::<u16>(n)?;
+        let bad = self.bad(n / UNITS)?;
+        extrapolate::launch(
+            &self.client,
+            grid(n / UNITS)?,
+            CubeDim::new_1d(threads(UNITS)),
+            arg(x),
+            input::<u16>(x1, n)?,
+            arg(&out),
+            arg(&bad),
+            omega,
+        );
+        return Ok(out);
     }
 
     fn loss(&mut self, logits: &TensorHandle, targets: &TensorHandle) -> io::Result<TensorHandle> {
@@ -727,7 +809,14 @@ impl Dispatch {
         exits: &[u32],
         shared: bool,
     ) -> io::Result<Vec<TensorHandle>> {
-        let n = saved.root.x.shape()[0];
+        let (Some(first), Some(history), Some(prepared)) = (
+            saved.spatial.take(),
+            saved.history.take(),
+            saved.root.take(),
+        ) else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        let n = prepared.x.shape()[0];
         let h = self.zeros(n)?;
         let root = self.zeros(n)?;
         let width = model.recall.shape()[0];
@@ -848,7 +937,7 @@ impl Dispatch {
         self.recall_totals(&gains, &vectors, &grad.recall, &grad.visits)?;
         let dx = carried.ok_or(ErrorKind::InvalidInput)?;
         let both = self.sum(&dx, &root)?;
-        let mut combined = fixed(self, &saved.root, &both)?;
+        let mut combined = fixed(self, &prepared, &both)?;
         // Only the last prepare block wrote the map.
         let mut initial = Some(MapFeedback::Prepare(&h));
         for ((w, g), board) in model
@@ -863,7 +952,7 @@ impl Dispatch {
         let (spatial, dt) = self.history_backward(
             model,
             grad,
-            &saved.history,
+            &history,
             &saved.absolute,
             &saved.slots,
             &combined,
@@ -873,7 +962,7 @@ impl Dispatch {
             self,
             &model.spatial,
             &grad.spatial,
-            saved.spatial,
+            first,
             &spatial,
             0,
             None,
@@ -1117,15 +1206,16 @@ struct Diagnostics {
 // loss in packed order, and the update's diagnostics.
 type Accumulation = (Gradient, f64, f32, Vec<f32>, Diagnostics);
 
-// Each decision's raw target score, read before `loss` overwrites the
-// scores with probabilities.
+// Entry j's raw score at cell j of root j, read before `loss` overwrites
+// the scores with probabilities.
 #[cube(launch, no_contraction)]
-fn target_logits(targets: &[u32], logits: &[f32], out: &mut [f32], bad: &mut [u32]) {
-    let b = ABSOLUTE_POS;
+fn legal_scores(roots: &[u32], cells: &[u32], logits: &[f32], out: &mut [f32], bad: &mut [u32]) {
+    let j = ABSOLUTE_POS;
     let mut failed = false;
-    if b < out.len() {
-        let value = logits[b * MOVE_COUNT + usize::cast_from(targets[b])];
-        out[b] = value;
+    if j < out.len() {
+        let root = usize::cast_from(roots[j]);
+        let value = logits[root * MOVE_COUNT + usize::cast_from(cells[j])];
+        out[j] = value;
         failed = invalid(value);
     }
     rows::report(failed, bad, UNITS);
@@ -1217,7 +1307,7 @@ impl Dispatch {
                 head: Head { logits, .. },
                 targets,
                 ..
-            } = self.forward(model, batch, &deepest(depth))?;
+            } = self.forward(model, batch, &deepest(depth), true, 0.0)?;
             let loss = self.loss(&logits, &targets)?;
             let values = self.read_phase(&[loss])?.ok_or(ErrorKind::InvalidData)?;
             count = count.strict_add(u32::try_from(values.len()).expect("a batch fits in u32"));
@@ -1262,15 +1352,15 @@ impl Dispatch {
         for batch in passes {
             let n = u32::try_from(batch.targets.len()).expect("a pass fits in u32");
             self.peaks = sampled.then_some(Vec::new());
-            let saved = self.forward(model, batch, exits);
+            let saved = self.forward(model, batch, exits, true, 0.0);
             if let Some(found) = self.peaks.take() {
                 peaks.extend(found);
             }
             let saved = saved?;
-            scores.push(self.target_logits(&saved.head.logits, &saved.targets)?);
-            let heads = saved.visits.iter().filter_map(|v| v.head.as_ref());
-            for (exit, head) in losses.iter_mut().zip(heads.chain([&saved.head])) {
-                exit.push(self.loss(&head.logits, &saved.targets)?);
+            let order = self.upload((0..n).collect())?;
+            scores.push(self.legal_scores(&saved.head.logits, &order, &saved.targets)?);
+            for (exit, logits) in losses.iter_mut().zip(&saved.scores) {
+                exit.push(self.loss(logits, &saved.targets)?);
             }
             let slab = self.zeros(padded)?;
             self.sync_writes()?;
@@ -1345,21 +1435,24 @@ impl Dispatch {
         return Ok(Some((gradient, mean, norm, losses, diagnostics)));
     }
 
-    fn target_logits(
+    // Raw scores at `cells`, entry j at cell j of root roots[j].
+    fn legal_scores(
         &mut self,
         logits: &TensorHandle,
-        targets: &TensorHandle,
+        roots: &TensorHandle,
+        cells: &TensorHandle,
     ) -> io::Result<TensorHandle> {
-        let roots = targets.shape()[0];
-        let out = self.empty::<f32>(roots)?;
-        let cubes = roots.div_ceil(UNITS);
+        let n = cells.shape()[0];
+        let out = self.empty::<f32>(n)?;
+        let cubes = n.div_ceil(UNITS);
         let bad = self.bad(cubes)?;
-        target_logits::launch(
+        legal_scores::launch(
             &self.client,
             grid(cubes)?,
             CubeDim::new_1d(threads(UNITS)),
-            arg(targets),
-            input::<f32>(logits, roots.strict_mul(MOVE_COUNT))?,
+            input::<u32>(roots, n)?,
+            arg(cells),
+            arg(logits),
             arg(&out),
             arg(&bad),
         );
@@ -1635,8 +1728,24 @@ mod tests {
         );
 
         let (settings, device, target) = setup(threads(UNITS));
-        let kernel = target_logits::TargetLogits::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER,
+        let kernel = legal_scores::LegalScores::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+        );
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
+        );
+
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = extrapolate::Extrapolate::new(
+            settings,
+            device,
+            target,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            BUFFER,
+            (),
         );
         compile(
             define_kernel(&kernel).unwrap(),

@@ -640,7 +640,7 @@ fn pilot_cross(client: Client) {
     let mut trial = Trial::new(client.clone());
     let units = CubeDim::new_1d(64);
     // Games [0,1), [1,4). Slot 2 is Black, one ply into the second game.
-    let layout = trial.upload(vec![2u32, 64, 2, 1, 0, 1, 1, 4, 1, 4, 1, 4]);
+    let layout = trial.upload(vec![2u32, 64, 2, 1, 0, 0, 1, 1, 4, 1, 4, 1, 4]);
     let absolute = trial.upload((0u32..64).map(|square| square ^ 56u32).collect());
     let mut tags = vec![0.0f32; N];
     tags[TAG] = 0.25;
