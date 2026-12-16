@@ -2,6 +2,7 @@ mod block;
 mod checkpoint;
 mod dispatch;
 mod ladder;
+mod learn;
 mod model;
 mod norms;
 mod run;
