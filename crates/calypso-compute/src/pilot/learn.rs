@@ -185,9 +185,8 @@ fn flips(old: &[u32], new: &[u32], counts: &mut [f32]) {
 // the rows of the deepest exit, from each row's loss lse − z(played) and its
 // raw scores at [played, target cells, reference cells].
 fn targets_and_anchor(diag: &Diagnostics, rows: &[(Vec<f32>, Vec<f32>)]) -> (f64, f64) {
-    let (Some((_, _, losses)), Some((raw, _))) = (diag.exits.last(), diag.soft.last()) else {
-        return (0.0, 0.0);
-    };
+    let (_, _, losses) = diag.exits.last().expect("the deepest exit is weighted");
+    let (raw, _) = diag.soft.last().expect("soft passes report raw scores");
     let mut at = 0usize;
     let (mut ce, mut kl) = (0.0, 0.0);
     for ((target, reference), &loss) in rows.iter().zip(losses) {
@@ -318,7 +317,7 @@ impl Dispatch {
     pub(super) fn read_rl_update(
         &mut self,
         learner: &mut Learner,
-        model: Model<Projection>,
+        mut model: Model<Projection>,
         samples: Vec<Sample>,
         knobs: &Learn,
     ) -> io::Result<(Model<Projection>, LearnReport)> {
@@ -358,7 +357,6 @@ impl Dispatch {
             visit_rms: 0.0,
             lg_state: learner.lg,
         };
-        let mut model = model;
         if let Some((gradient, _, norm, _, diag)) = outcome {
             let n = f64::from(u32::try_from(values.len()).map_err(io::Error::other)?);
             let (ce, kl) = targets_and_anchor(&diag, &values);

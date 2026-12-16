@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn lowers_policy_to_sm120() {
         use crate::test_support::{BUFFER, compile, setup};
-        use BufferIOAttr::{ReadOnly, ReadWrite, WriteOnly};
+        use BufferIOAttr::{Dead, ReadOnly, ReadWrite, WriteOnly};
 
         let (settings, device, target) = setup(128);
         let kernel = scores::Scores::new(settings, device, target, BUFFER, BUFFER, BUFFER);
@@ -317,10 +317,16 @@ mod tests {
                 (),
                 soft,
             );
+            // Cross-entropy reads only the targets, soft targets only q and scales.
+            let (one_hot, dense) = if soft {
+                (Dead, ReadOnly)
+            } else {
+                (ReadOnly, Dead)
+            };
             compile(
                 define_kernel(&kernel).unwrap(),
                 &[
-                    ReadOnly, ReadOnly, ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly,
+                    one_hot, dense, dense, ReadOnly, ReadOnly, WriteOnly, WriteOnly,
                 ],
             );
         }
