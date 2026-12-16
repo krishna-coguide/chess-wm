@@ -16,7 +16,7 @@ mod policy;
 #[cfg(feature = "cuda")]
 pub use pilot::{
     RunLimit, read_heldout, read_legal, read_norms, read_score, read_write_run,
-    read_write_training, read_write_uci,
+    read_write_selfplay, read_write_training, read_write_uci,
 };
 
 #[cfg(test)]

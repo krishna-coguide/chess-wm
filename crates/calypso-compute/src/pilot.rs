@@ -4,6 +4,7 @@ mod dispatch;
 mod model;
 mod norms;
 mod run;
+mod selfplay;
 mod uci;
 mod update;
 
@@ -22,6 +23,7 @@ use game_records::{Record, read_game};
 use model::{Block, Layout, Model, Size, layout};
 pub use norms::read_norms;
 pub use run::{RunLimit, read_heldout, read_write_run};
+pub use selfplay::read_write_selfplay;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;

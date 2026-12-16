@@ -52,10 +52,48 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => None,
     };
+    // `xl selfplay <state> <games> <plies> [depths=a,b,c,d] [omega=W] [tau=T] [seed=S]`
+    let selfplay = match args {
+        [cmd, action, _, games, plies, rest @ ..]
+            if cmd == "xl" && action == "selfplay" && rest.len() <= 4 =>
+        {
+            let (mut depths, mut omega, mut tau, mut seed) = (None, None, None, None);
+            for arg in rest {
+                let text = arg.to_str().ok_or(bad)?;
+                let weight = |w: &str| w.parse::<u32>().map_err(|_| bad);
+                match text.split_once('=') {
+                    Some(("depths", list)) if depths.is_none() => {
+                        depths = Some(list.split(',').map(weight).collect::<Result<_, _>>()?);
+                    }
+                    Some(("omega", w)) if omega.is_none() => {
+                        omega = Some(w.parse::<f32>().map_err(|_| bad)?);
+                    }
+                    Some(("tau", t)) if tau.is_none() => {
+                        tau = Some(t.parse::<f64>().map_err(|_| bad)?);
+                    }
+                    Some(("seed", s)) if seed.is_none() => {
+                        seed = Some(s.parse::<u64>().map_err(|_| bad)?);
+                    }
+                    _ => return Err(bad.into()),
+                }
+            }
+            let plies = plies.to_str().and_then(|p| p.parse::<u32>().ok());
+            Some((
+                count(games).ok_or(bad)?,
+                plies.filter(|&p| p > 0).ok_or(bad)?,
+                depths,
+                omega.unwrap_or(0.0),
+                tau.unwrap_or(1.0),
+                seed.unwrap_or(0),
+            ))
+        }
+        _ => None,
+    };
     let seeded = OsString::new();
     let (sample, reserved, prior, xl) = match args {
         [_, _, state, games, ..] if legal.is_some() => (state, Some(games), None, None),
         [_, _, state, list, ..] if heldout.is_some() => (state, Some(list), None, None),
+        [_, _, state, ..] if selfplay.is_some() => (state, None, None, None),
         [_, state @ ..] if uci && state.len() <= 1 => {
             (state.first().unwrap_or(&seeded), None, None, None)
         }
@@ -208,6 +246,26 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     depth,
                     games,
                     memory,
+                );
+            }
+            if let Some((games, plies, depths, omega, tau, seed)) = selfplay {
+                return calypso_compute::read_write_selfplay(
+                    &client,
+                    sample,
+                    games,
+                    plies,
+                    depths,
+                    omega,
+                    tau,
+                    seed,
+                    || {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default();
+                        u64::try_from(now.as_micros()).expect("Unix microseconds fit")
+                    },
+                    memory,
+                    |line| eprintln!("{line}"),
                 );
             }
             if let Some((data, visits, games)) = heldout {
