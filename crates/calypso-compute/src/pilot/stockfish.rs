@@ -22,20 +22,22 @@ pub enum Limit {
     Depth(u32),
 }
 
-/// One request to a pool process. Each starts with `ucinewgame`.
+/// One request to a pool process.
 pub enum Job {
-    /// Value of a FEN for its side to move. Never send a finished position.
+    /// Value of a FEN for its side to move, searched in the hash and
+    /// histories earlier jobs left. Never send a finished position.
     Leaf { fen: String, limit: Limit },
-    /// Stockfish's move after UCI `moves` from the start position.
+    /// Stockfish's move after UCI `moves` from the start position, after
+    /// `ucinewgame`.
     Reply { moves: Vec<String>, nodes: u64 },
 }
 
 /// The answer to one `Job`, same variant.
 #[derive(Debug, PartialEq)]
 pub enum Answer {
-    /// Calibrated expected score σ(logit(E)/T) for the side to move, where
-    /// E = (W + D/2)/1000, or 1/0 for a mate for/against it (E clamped to
-    /// [0.00025, 0.99975]); and the depth and nodes Stockfish reported.
+    /// Expected score for the side to move: exactly 1/0 for a mate for or
+    /// against it, else σ(logit(E)/T) for E = (W + D/2)/1000 clamped to
+    /// [0.00025, 0.99975]; and the depth and nodes Stockfish reported.
     Leaf {
         expected: f64,
         depth: u32,
@@ -135,40 +137,40 @@ fn read_info(line: &str, temperature: f64) -> Option<Answer> {
     let expected = match field("score")? {
         ["mate", moves, ..] if moves.parse::<i32>().ok()? > 0 => 1.0,
         ["mate", moves, ..] if moves.parse::<i32>().is_ok() => 0.0,
-        ["cp", centipawns, ..] if centipawns.parse::<i32>().is_ok() => {
-            (f64::from(win) + f64::from(draw) / 2.0) / 1000.0
-        }
+        ["cp", centipawns, ..] if centipawns.parse::<i32>().is_ok() => calibrate(
+            (f64::from(win) + f64::from(draw) / 2.0) / 1000.0,
+            temperature,
+        ),
         _ => return None,
     };
     return Some(Answer::Leaf {
-        expected: calibrate(expected, temperature),
+        expected,
         depth,
         nodes,
     });
 }
 
 fn read_job(stockfish: &mut Stockfish, job: &Job, temperature: f64) -> io::Result<Answer> {
+    // ucinewgame clears the hash and histories, about 12 ms. Leaves skip it,
+    // so their answers depend on earlier jobs of the same process.
     let commands = match job {
         Job::Leaf {
             fen,
             limit: Limit::Nodes(n),
-        } => format!("position fen {fen}\ngo nodes {n}"),
+        } => format!("position fen {fen}\ngo nodes {n}\n"),
         Job::Leaf {
             fen,
             limit: Limit::Depth(d),
-        } => format!("position fen {fen}\ngo depth {d}"),
+        } => format!("position fen {fen}\ngo depth {d}\n"),
         // The full move list, never a FEN, so Stockfish sees repetitions.
         Job::Reply { moves, nodes } => {
             format!(
-                "position startpos moves {}\ngo nodes {nodes}",
+                "ucinewgame\nposition startpos moves {}\ngo nodes {nodes}\n",
                 moves.join(" ")
             )
         }
     };
-    // ucinewgame clears the hash and histories, about 12 ms of the ~13 ms
-    // job at depth 1. Without it the answers depend on earlier jobs: a warm
-    // hash answers `go nodes 1` from one stale node.
-    write_command(stockfish, &format!("ucinewgame\n{commands}\n"))?;
+    write_command(stockfish, &commands)?;
     let lines = read_lines(stockfish, "bestmove")?;
     let answer = match job {
         Job::Leaf { .. } => lines
@@ -251,8 +253,9 @@ mod tests {
             ("cp 20", "50 900 50", 4.0, 0.5),
             ("cp 300", "900 100 0", 4.0, 0.676_144_579_454_606),
             ("cp 300", "900 100 0", 1.0, 0.95),
-            ("mate 1", "1000 0 0", 4.0, 0.888_295_741_720_777_6),
-            ("mate -2", "0 0 1000", 4.0, 0.111_704_258_279_225_16),
+            ("cp 900", "1000 0 0", 4.0, 0.888_295_741_720_777_6),
+            ("mate 1", "1000 0 0", 4.0, 1.0),
+            ("mate -2", "0 0 1000", 4.0, 0.0),
         ] {
             let text = line(score, wdl);
             let answer = read_info(&text, temperature);
@@ -329,32 +332,36 @@ mod live_tests {
             .collect();
     }
 
-    // Stockfish at Threads 1 and Hash 1 after ucinewgame is deterministic, so
-    // two processes must answer each job as one does, in job order. Prints
-    // what Stockfish reports under each limit and the wall time per leaf of
-    // one process (one search thread, so about its CPU time).
+    // Mates answer exactly 1 at their job indices on both processes, so the
+    // answers come back in job order. Prints what Stockfish reports under
+    // each limit for the first (cold) and last (warm) of repeated leaves, and
+    // the wall time per leaf of one process (one search thread, so about its
+    // CPU time).
     #[test]
     #[ignore = "requires stockfish on PATH"]
     fn pool() {
         let open = || open_stockfish(Path::new("stockfish")).unwrap();
         let mut pool = [open(), open()];
-        let mut jobs = leaves(Limit::Depth(1), 1);
-        jobs[0] = Job::Leaf {
-            fen: String::from(MATE_IN_ONE),
-            limit: Limit::Depth(1),
-        };
-        jobs.extend(leaves(Limit::Nodes(1), 6));
+        let mut jobs = leaves(Limit::Depth(1), 2 * POSITIONS.len());
         let moves = ["e2e4", "e7e5", "g1f3"].map(String::from).to_vec();
         jobs.push(Job::Reply { moves, nodes: 100 });
-        let both = read_jobs(&mut pool, &jobs, TEMPERATURE).unwrap();
-        let one = read_jobs(&mut pool[..1], &jobs, TEMPERATURE).unwrap();
-        assert_eq!(both, one);
-        let [Answer::Leaf { expected, .. }, .., Answer::Reply(reply)] = both.as_slice() else {
-            panic!("{both:?}");
-        };
-        // A won leaf calibrates to calibrate(1.0, 4.0) = 0.888.
-        assert!(*expected > 0.88, "{expected}");
-        assert!((4..=5).contains(&reply.len()), "{reply}");
+        let answers = read_jobs(&mut pool, &jobs, TEMPERATURE).unwrap();
+        for (i, (job, answer)) in jobs.iter().zip(&answers).enumerate() {
+            match (job, answer) {
+                (Job::Leaf { fen, .. }, Answer::Leaf { expected, .. }) => {
+                    let mate = fen == MATE_IN_ONE;
+                    assert_eq!(
+                        expected.to_bits() == 1.0f64.to_bits(),
+                        mate,
+                        "{i} {fen} {expected}"
+                    );
+                }
+                (Job::Reply { .. }, Answer::Reply(reply)) => {
+                    assert!((4..=5).contains(&reply.len()), "{reply}");
+                }
+                _ => panic!("{i}: {answer:?}"),
+            }
+        }
 
         for limit in [Limit::Nodes(1), Limit::Depth(1)] {
             for fen in POSITIONS {
@@ -364,11 +371,13 @@ mod live_tests {
                         limit,
                     })
                     .collect::<Vec<_>>();
+                let mut fresh = [open()];
                 let start = SystemTime::now();
-                let answers = read_jobs(&mut pool[..1], &jobs, TEMPERATURE).unwrap();
+                let answers = read_jobs(&mut fresh, &jobs, TEMPERATURE).unwrap();
                 let elapsed = SystemTime::now().duration_since(start).unwrap();
                 let ms = 1000.0 * elapsed.as_secs_f64() / f64::from(LEAVES);
-                println!("{limit:?} {fen} {:?} ms_per_leaf={ms:.3}", answers[0]);
+                let (first, last) = (&answers[0], &answers[answers.len() - 1]);
+                println!("{limit:?} {fen} first={first:?} last={last:?} ms_per_leaf={ms:.3}");
             }
         }
     }
