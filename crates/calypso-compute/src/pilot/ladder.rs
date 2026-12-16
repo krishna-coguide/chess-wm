@@ -209,9 +209,11 @@ fn play_rung(
             .collect::<Vec<_>>();
         let jobs = theirs
             .iter()
+            // ucinewgame per reply, as every rung since Gate 0b was measured.
             .map(|&i| Job::Reply {
                 moves: uci_moves(&live[i].game),
                 nodes,
+                fresh: true,
             })
             .collect::<Vec<_>>();
         for (&i, answer) in theirs.iter().zip(stockfish(&jobs)?) {
@@ -427,7 +429,11 @@ mod tests {
         };
         let mut stockfish = |jobs: &[Job]| {
             let answers = jobs.iter().map(|job| match job {
-                Job::Reply { moves, nodes: 7 } => Answer::Reply(reply(moves)),
+                Job::Reply {
+                    moves,
+                    nodes: 7,
+                    fresh: true,
+                } => Answer::Reply(reply(moves)),
                 _ => panic!("only replies at 7 nodes"),
             });
             return Ok(answers.collect());
