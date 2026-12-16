@@ -340,18 +340,19 @@ fn real_gap(scored: &[(f64, bool)], at: usize, margin: f64) -> bool {
 }
 
 // The verified oracle at each root (DAgger), with `c0` its d1 argmax:
-// Stockfish's move at `nodes` and its value q for the mover. A move other
-// than `c0` replaces it when it mates now or q − q0 ≥ `margin`, where q0
-// is `c0`'s value: exact at a finished game or claimable draw, else 1 −
-// Stockfish's value at nodes/2 for the opponent after it. Per root the
-// replacing move, if any, and q.
+// Stockfish's move at `nodes` and its value q for the mover, exact when
+// the move ends the game or allows a draw claim. A move other than `c0`
+// replaces it when it mates now or q − q0 ≥ `margin`, where q0 is `c0`'s
+// value: exact likewise, else 1 − Stockfish's value at nodes/2 for the
+// opponent after it. Per root the replacing move, if any, whether that is
+// a real gap as `real_gap` counts it, and q.
 fn oracle(
     roots: &[&Game],
     c0: &[Move],
     nodes: u64,
     margin: f64,
     stockfish: &mut impl FnMut(&[Job]) -> io::Result<Vec<Answer>>,
-) -> io::Result<Vec<(Option<Move>, f64)>> {
+) -> io::Result<Vec<(Option<Move>, bool, f64)>> {
     let jobs = roots
         .iter()
         .map(|game| Job::Oracle {
@@ -365,10 +366,10 @@ fn oracle(
             unreachable!("oracle jobs answer oracles");
         };
         let r = picks.len();
-        picks.push((None, expected));
         let mv = game::parse_uci(root, &mv).ok_or(ErrorKind::InvalidData)?;
         let mut after = root.clone();
         game::play(&mut after, mv).ok_or(ErrorKind::InvalidData)?;
+        picks.push((None, false, exact(root, &after).unwrap_or(expected)));
         if mv == c0 {
             continue;
         }
@@ -379,16 +380,18 @@ fn oracle(
     }
     let open = verify
         .iter()
-        .filter(|v| v.3.is_none())
-        .map(|v| &v.4)
+        .filter(|(.., exact, _)| exact.is_none())
+        .map(|(.., child)| child)
         .collect::<Vec<_>>();
     let half = Limit::Nodes((nodes / 2).max(1));
     let mut values = leaf_values(&open, half, stockfish)?.into_iter();
     for (r, mv, mates, exact, _) in verify {
         // The opponent moves after C[0], so its value flips.
         let q0 = exact.unwrap_or_else(|| 1.0 - values.next().expect("a value per open child"));
-        if mates || picks[r].1 - q0 >= margin {
-            picks[r].0 = Some(mv);
+        let (pick, real, q) = &mut picks[r];
+        if mates || *q - q0 >= margin {
+            *pick = Some(mv);
+            *real = mates || *q - q0 >= margin.max(REAL_GAP);
         }
     }
     return Ok(picks);
@@ -624,11 +627,11 @@ fn step(
         let q = scored.iter().map(|&(v, _)| v).collect::<Vec<_>>();
         let (star, real, value) = match &verified {
             Some(verified) => match verified[r] {
-                (Some(mv), value) => {
+                (Some(mv), real, value) => {
                     let at = f.moves.iter().position(|&(m, _)| m == mv);
-                    (at.expect("the oracle's move is legal"), true, value)
+                    (at.expect("the oracle's move is legal"), real, value)
                 }
-                (None, value) => (f.c[0], false, value),
+                (None, _, value) => (f.c[0], false, value),
             },
             None => {
                 let pick = choose(scored, knobs.margin);
@@ -1608,12 +1611,42 @@ mod tests {
     fn oracle_verifies_its_move() {
         let at = |fen| game::from_fen(fen).unwrap();
         // Root, C[0], the oracle's move and value, the opponent's value after
-        // C[0] (None: exact, so no leaf) and whether the oracle's move is a*.
+        // C[0] (None: exact, so no leaf), whether the oracle's move is a*,
+        // whether that is a real gap and q at margin 0.005.
         let rows = [
             // C[0] hangs a queen: q0 = 1 − 0.95.
-            (game::initial(), "a2a3", "e2e4", 0.55, Some(0.95), true),
-            // A tie within the margin: q0 = 0.51.
-            (replay("e2e4"), "a7a6", "e7e5", 0.52, Some(0.49), false),
+            (
+                game::initial(),
+                "a2a3",
+                "e2e4",
+                0.55,
+                Some(0.95),
+                true,
+                true,
+                0.55,
+            ),
+            // A gain of 0.01 passes the margin but is no real gap.
+            (
+                replay("e2e4"),
+                "a7a6",
+                "e7e5",
+                0.52,
+                Some(0.49),
+                true,
+                false,
+                0.52,
+            ),
+            // A tie within the margin: q0 = 0.517.
+            (
+                replay("g1f3"),
+                "a7a6",
+                "d7d5",
+                0.52,
+                Some(0.483),
+                false,
+                false,
+                0.52,
+            ),
             // C[0] mates now: q0 = 1 exactly.
             (
                 at("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1"),
@@ -1622,18 +1655,23 @@ mod tests {
                 0.9,
                 None,
                 false,
+                false,
+                0.9,
             ),
-            // The oracle mates now, though C[0] wins as much.
+            // The oracle mates now, though C[0] wins as much; its value is
+            // exactly 1.
             (
                 at("6k1/5ppp/8/8/8/8/8/1R4K1 w - - 0 1"),
                 "g1f1",
                 "b1b8",
-                1.0,
+                0.97,
                 Some(0.0),
                 true,
+                true,
+                1.0,
             ),
             // The oracle agrees with C[0].
-            (replay("d2d4"), "d7d5", "d7d5", 0.5, None, false),
+            (replay("d2d4"), "d7d5", "d7d5", 0.5, None, false, false, 0.5),
         ];
         let after = |root: &Game, text| {
             let mut game = root.clone();
@@ -1672,12 +1710,12 @@ mod tests {
             .iter()
             .map(|row| game::parse_uci(&row.0, row.1).unwrap())
             .collect::<Vec<_>>();
-        let picks = oracle(&roots, &c0, 1000, 0.015, &mut stockfish).unwrap();
+        let picks = oracle(&roots, &c0, 1000, 0.005, &mut stockfish).unwrap();
         for (row, pick) in rows.iter().zip(picks) {
             let star = row.5.then(|| game::parse_uci(&row.0, row.2).unwrap());
-            assert_eq!(pick, (star, row.3), "{}", row.0.board);
+            assert_eq!(pick, (star, row.6, row.7), "{}", row.0.board);
         }
-        assert_eq!(leaves, 3);
+        assert_eq!(leaves, 4);
     }
 
     #[test]
