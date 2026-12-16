@@ -9,6 +9,7 @@ use super::selfplay::{DEPTHS, PLY_CAP, argmax, outcome, sample, splitmix};
 use super::tree::{FOUR_PLY, TWO_PLY, choose, top, values};
 use super::*;
 use game::{Game, Move, Outcome};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 // A root whose top legal d1 probability is above this is nearly forced.
@@ -23,7 +24,10 @@ const DECAY: f64 = 0.99;
 // Book positions of the anchor KL probe, read every PROBE_EVERY updates.
 const PROBE: usize = 1024;
 const PROBE_EVERY: u32 = 25;
-const HEADER: &str = "update,wall_s,kept_rows,keep_frac,targets_per_h,target_ce,kl_16724,entropy_d1,entropy_d2,entropy_d3,entropy_d4,flip_pct,skipped,d4_vs_d1,d4_d1_disagree,visit_rms,lg_state,probe_kl,agree_d1,agree_d4";
+// The least Q gain of a* over the d1 argmax that the real-gap logs count:
+// about 25-35 cp near equal on the T=4 scale.
+const REAL_GAP: f64 = 0.015;
+const HEADER: &str = "update,wall_s,kept_rows,keep_frac,targets_per_h,target_ce,kl_16724,entropy_d1,entropy_d2,entropy_d3,entropy_d4,flip_pct,skipped,d4_vs_d1,d4_d1_disagree,visit_rms,lg_state,probe_kl,agree_d1,agree_d4,real_frac,real_agree_d4";
 
 /// The value of a tree leaf for its side to move.
 #[derive(Clone, Copy)]
@@ -82,6 +86,10 @@ pub struct RlKnobs {
     pub play_target: bool,
     /// π' is one-hot on a*, the `tree::decide` pick over C with `margin`.
     pub hard_target: bool,
+    /// Without `hard_target`, π' over C is e^{ηQ} with no prior and
+    /// `off_eps` of the mass off C.
+    pub q_listwise: bool,
+    pub off_eps: f64,
     /// Q gain over the d1 argmax that a* needs to leave it, unless it mates.
     pub margin: f64,
     /// Rows whose target is closer than this KL (nats) to π_t are dropped.
@@ -102,6 +110,9 @@ pub struct RlKnobs {
     pub pool: usize,
     /// Updates between saves; 0 saves only at `max_updates`.
     pub save_every: u32,
+    /// Batches each generation round trains on: the fresh one, then the
+    /// `replay - 1` before it, one update each.
+    pub replay: usize,
     pub seed: u64,
 }
 
@@ -139,7 +150,8 @@ type Baseline = [[[f64; 4]; 2]; 2];
 // since the last update, the roots treed and kept, the d4 roots treed and
 // the summed Q gap of those whose d4 and d1 argmaxes differ with its count,
 // and of the kept roots those whose d1 argmax is a*, the depth-4 ones and
-// those whose d4 argmax is a*.
+// those whose d4 argmax is a*; `real` counts the same over the kept
+// real-gap roots, so its first entry counts them all.
 struct Gen {
     live: Vec<Live>,
     baseline: Baseline,
@@ -151,6 +163,7 @@ struct Gen {
     gauged: u32,
     gap: (f64, u32),
     agree: [u32; 3],
+    real: [u32; 3],
 }
 
 // One undecided own-move root of live game `i`: the mover's depth, π_t
@@ -280,6 +293,40 @@ fn target(pi: &[f64], c: &[usize], q: &[f64], eta: f64, w: f64) -> (Vec<f64>, f6
     }
     let divergence = kl(&out, pi);
     return (out, divergence);
+}
+
+// π' with no prior (q_listwise): over C e^{η(Q − Q̄)} scaled to 1 − ε when
+// a legal move is off C, else to 1; off C, ε in proportion to π_t, or even
+// if π_t has no mass there. KL(π'‖π_t) in nats.
+fn listwise(pi: &[f64], c: &[usize], q: &[f64], eta: f64, eps: f64) -> (Vec<f64>, f64) {
+    let off = (0..pi.len()).filter(|a| !c.contains(a)).collect::<Vec<_>>();
+    let rest = off.iter().map(|&a| pi[a]).sum::<f64>();
+    let mut out = vec![0.0; pi.len()];
+    for &a in &off {
+        out[a] = match rest > 0.0 {
+            true => eps * pi[a] / rest,
+            false => eps / off.len() as f64,
+        };
+    }
+    let mass = if off.is_empty() { 1.0 } else { 1.0 - eps };
+    let top = q.iter().copied().fold(f64::MIN, f64::max);
+    let weights = q
+        .iter()
+        .map(|&v| (eta * (v - top)).exp())
+        .collect::<Vec<_>>();
+    let total = weights.iter().sum::<f64>();
+    for (&a, w) in c.iter().zip(weights) {
+        out[a] = mass * w / total;
+    }
+    let divergence = kl(&out, pi);
+    return (out, divergence);
+}
+
+// Whether a*, at `at` in C, leaves C[0], the d1 argmax, and mates now or
+// gains at least max(margin, REAL_GAP) in Q over it.
+fn real_gap(scored: &[(f64, bool)], at: usize, margin: f64) -> bool {
+    let (value, mates) = scored[at];
+    return at > 0 && (mates || value - scored[0].0 >= margin.max(REAL_GAP));
 }
 
 // KL(p‖q) in nats over the same legal cells.
@@ -495,7 +542,8 @@ fn step(
     let mut kept = Vec::new();
     for (r, (f, scored)) in found.iter_mut().zip(&scored).enumerate() {
         let q = scored.iter().map(|&(v, _)| v).collect::<Vec<_>>();
-        let star = f.c[choose(scored, knobs.margin)];
+        let pick = choose(scored, knobs.margin);
+        let star = f.c[pick];
         if let Some(deep) = f.deep {
             generator.gauged = generator.gauged.strict_add(1);
             let at =
@@ -510,14 +558,15 @@ fn step(
                 );
             }
         }
-        let (pt, divergence) = match knobs.hard_target {
-            true => {
+        let (pt, divergence) = match (knobs.hard_target, knobs.q_listwise) {
+            (true, _) => {
                 let mut pt = vec![0.0; f.pi.len()];
                 pt[star] = 1.0;
                 // KL(onehot‖π_t) = −log π_t(a*).
                 (pt, -f.pi[star].ln())
             }
-            false => target(&f.pi, &f.c, &q, knobs.eta, knobs.prior_weight),
+            (false, true) => listwise(&f.pi, &f.c, &q, knobs.eta, knobs.off_eps),
+            (false, false) => target(&f.pi, &f.c, &q, knobs.eta, knobs.prior_weight),
         };
         if knobs.play_target {
             let logs = pt.iter().map(|&p| p.ln() as f32).collect::<Vec<_>>();
@@ -535,6 +584,9 @@ fn step(
                 star == f.c[0],
                 f.deep.map(|d| d == star),
             );
+            if real_gap(scored, pick, knobs.margin) {
+                agree(&mut generator.real, true, f.deep.map(|d| d == star));
+            }
             kept.push((r, pt, star));
         }
     }
@@ -589,9 +641,10 @@ fn step(
 }
 
 // Updates until `max_updates` (0 is open): generate until at least `rows`
-// kept rows are in finished games, then one learner update over them, a
+// kept rows are in finished games, then one learner update over them and
+// one over each of the last `replay - 1` batches before, newest first; a
 // save every `save_every` updates and at the last into `rundir/<update>`,
-// and one `csv` line. Every PROBE_EVERY updates the mean KL(anchor‖current)
+// and one `csv` line per update. Every PROBE_EVERY updates the mean KL(anchor‖current)
 // of d1 over the first PROBE openings. Returns the last line.
 fn train(
     knobs: &RlKnobs,
@@ -628,61 +681,80 @@ fn train(
         gauged: 0,
         gap: (0.0, 0),
         agree: [0; 3],
+        real: [0; 3],
     };
     let ratio = |n: f64, d: f64| if d > 0.0 { n / d } else { 0.0 };
     let start = clock();
+    // A wall clock can step back; each update's time starts where the last
+    // one ended, so wall_s never falls.
+    let mut begun = start;
+    let mut batches = VecDeque::new();
     let mut update = 0u32;
     loop {
-        update = update.strict_add(1);
-        let begun = clock();
+        begun = clock().max(begun);
         while generator.rows < knobs.rows {
             step(&mut generator, openings, knobs, gpu, stockfish)?;
         }
-        let samples = std::mem::take(&mut generator.ready);
-        let last = update == knobs.max_updates;
-        let save = (update.is_multiple_of(knobs.save_every) || last)
-            .then(|| rundir.join(update.to_string()));
-        let Done::Learned(r) = gpu(Call::Learn(samples, save), &[], &[])? else {
-            unreachable!("learn calls answer reports");
-        };
-        let mut probe_kl = String::new();
-        if update.is_multiple_of(PROBE_EVERY) {
-            let current = scores(gpu, Call::Score(vec![1]), &probe, &probe_cells)?
-                .pop()
-                .expect("one exit");
-            let total = anchor
-                .iter()
-                .zip(&current)
-                .map(|(p, s)| kl(p, &policy(s)))
-                .sum::<f64>();
-            probe_kl = format!("{:.6}", total / probe.len() as f64);
-        }
-        // A wall clock can step back.
-        let now = clock();
-        let hours = now.saturating_sub(begun) as f64 / 3.6e9;
-        let rows = r.rows as f64;
-        let [e1, e2, e3, e4] = r.entropy;
+        batches.push_front(std::mem::take(&mut generator.ready));
+        batches.truncate(knobs.replay);
+        // The round's generation logs repeat on its replay updates;
+        // targets_per_h is blank there, as their time is the learner's only.
         let [d1, d4, deep] = generator.agree.map(f64::from);
-        let line = format!(
-            "{update},{:.1},{},{:.4},{:.0},{:.6},{:.6},{e1:.4},{e2:.4},{e3:.4},{e4:.4},{:.4},{},{:.6},{:.4},{:.6},{},{probe_kl},{:.4},{:.4}",
-            now.saturating_sub(start) as f64 / 1e6,
-            r.rows,
-            ratio(f64::from(generator.kept), f64::from(generator.roots)),
-            ratio(rows, hours),
-            r.target_ce,
-            r.kl_anchor,
-            r.flip_pct,
-            u8::from(r.skipped),
-            ratio(generator.gap.0, f64::from(generator.gap.1)),
-            ratio(f64::from(generator.gap.1), f64::from(generator.gauged)),
-            r.visit_rms,
-            r.lg_state.as_str(),
-            ratio(d1, f64::from(generator.kept)),
-            ratio(d4, deep),
-        );
-        writeln!(csv, "{line}")?;
-        csv.flush()?;
-        report(line.clone());
+        let [real, real_d4, real_deep] = generator.real.map(f64::from);
+        let kept = f64::from(generator.kept);
+        for (n, samples) in batches.iter().enumerate() {
+            update = update.strict_add(1);
+            let last = update == knobs.max_updates;
+            let save = (update.is_multiple_of(knobs.save_every) || last)
+                .then(|| rundir.join(update.to_string()));
+            let Done::Learned(r) = gpu(Call::Learn(samples.clone(), save), &[], &[])? else {
+                unreachable!("learn calls answer reports");
+            };
+            let mut probe_kl = String::new();
+            if update.is_multiple_of(PROBE_EVERY) {
+                let current = scores(gpu, Call::Score(vec![1]), &probe, &probe_cells)?
+                    .pop()
+                    .expect("one exit");
+                let total = anchor
+                    .iter()
+                    .zip(&current)
+                    .map(|(p, s)| kl(p, &policy(s)))
+                    .sum::<f64>();
+                probe_kl = format!("{:.6}", total / probe.len() as f64);
+            }
+            let now = clock().max(begun);
+            let hours = now.strict_sub(begun) as f64 / 3.6e9;
+            let per_h = match n {
+                0 => format!("{:.0}", ratio(r.rows as f64, hours)),
+                _ => String::new(),
+            };
+            let [e1, e2, e3, e4] = r.entropy;
+            let line = format!(
+                "{update},{:.1},{},{:.4},{per_h},{:.6},{:.6},{e1:.4},{e2:.4},{e3:.4},{e4:.4},{:.4},{},{:.6},{:.4},{:.6},{},{probe_kl},{:.4},{:.4},{:.4},{:.4}",
+                now.strict_sub(start) as f64 / 1e6,
+                r.rows,
+                ratio(kept, f64::from(generator.roots)),
+                r.target_ce,
+                r.kl_anchor,
+                r.flip_pct,
+                u8::from(r.skipped),
+                ratio(generator.gap.0, f64::from(generator.gap.1)),
+                ratio(f64::from(generator.gap.1), f64::from(generator.gauged)),
+                r.visit_rms,
+                r.lg_state.as_str(),
+                ratio(d1, kept),
+                ratio(d4, deep),
+                ratio(real, kept),
+                ratio(real_d4, real_deep),
+            );
+            writeln!(csv, "{line}")?;
+            csv.flush()?;
+            report(line.clone());
+            begun = now;
+            if last {
+                return Ok(line);
+            }
+        }
         (
             generator.rows,
             generator.roots,
@@ -690,10 +762,8 @@ fn train(
             generator.gauged,
             generator.gap,
             generator.agree,
-        ) = (0, 0, 0, 0, (0.0, 0), [0; 3]);
-        if last {
-            return Ok(line);
-        }
+            generator.real,
+        ) = (0, 0, 0, 0, (0.0, 0), [0; 3], [0; 3]);
     }
 }
 
@@ -733,6 +803,8 @@ pub fn read_write_rl(
         && finite.contains(&knobs.margin)
         && finite.contains(&knobs.min_kl)
         && share.contains(&knobs.keep_decided)
+        && (0.0..1.0).contains(&knobs.off_eps)
+        && knobs.replay > 0
         && !knobs.sf_nodes.is_empty()
         && !knobs.sf_nodes.contains(&0)
         && (knobs.max_updates > 0 || knobs.save_every > 0);
@@ -815,6 +887,8 @@ mod tests {
             play_tau: 1.0,
             play_target: false,
             hard_target: false,
+            q_listwise: false,
+            off_eps: 0.05,
             margin: 0.0,
             min_kl: 0.01,
             keep_decided: 0.2,
@@ -827,6 +901,7 @@ mod tests {
             sf_nodes: vec![60, 120, 250],
             pool: 1,
             save_every: 0,
+            replay: 1,
             seed: 5,
         };
     }
@@ -954,6 +1029,7 @@ mod tests {
             gauged: 0,
             gap: (0.0, 0),
             agree: [0; 3],
+            real: [0; 3],
         };
         let mv = |generator: &Gen, i: usize, text| {
             game::parse_uci(&generator.live[i].game, text).unwrap()
@@ -1221,6 +1297,7 @@ mod tests {
                 gauged: 0,
                 gap: (0.0, 0),
                 agree: [0; 3],
+                real: [0; 3],
             };
             let openings = [start.clone()];
             step(&mut generator, &openings, &knobs, &mut gpu, &mut stockfish).unwrap();
@@ -1360,6 +1437,7 @@ mod tests {
                 gauged: 0,
                 gap: (0.0, 0),
                 agree: [0; 3],
+                real: [0; 3],
             };
             let openings = [start.clone()];
             step(&mut generator, &openings, &knobs, &mut gpu, &mut stockfish).unwrap();
@@ -1389,5 +1467,155 @@ mod tests {
             agree(&mut counts, d1, d4);
         }
         assert_eq!(counts, [2, 1, 2]);
+    }
+
+    #[test]
+    fn listwise_masses() {
+        let pi = [0.4, 0.3, 0.2, 0.1];
+        let e6 = (-6.0f64).exp();
+        for (pi, c, q, expected) in [
+            // Equal Q: equal mass in C, ε off C by π_t.
+            (
+                &pi[..],
+                &[0, 1][..],
+                &[0.5, 0.5][..],
+                &[0.475, 0.475, 0.05 * 0.2 / 0.3, 0.05 * 0.1 / 0.3][..],
+            ),
+            // A 0.1 gain at η 60 weighs e^6; no prior in C.
+            (
+                &pi,
+                &[2, 0],
+                &[0.5, 0.6],
+                &[
+                    0.95 / (1.0 + e6),
+                    0.05 * 0.3 / 0.4,
+                    0.95 * e6 / (1.0 + e6),
+                    0.05 * 0.1 / 0.4,
+                ],
+            ),
+            // π_t has no mass off C: ε splits evenly.
+            (
+                &[0.5, 0.5, 0.0, 0.0],
+                &[1, 0],
+                &[0.5, 0.5],
+                &[0.475, 0.475, 0.025, 0.025],
+            ),
+            // Every legal move is in C: all mass on C.
+            (&[0.7, 0.3], &[1, 0], &[0.5, 0.5], &[0.5, 0.5]),
+        ] {
+            let (target, _) = listwise(pi, c, q, 60.0, 0.05);
+            // One exp, product and division per cell, near 1.
+            for (t, e) in target.iter().zip(expected) {
+                assert!((t - e).abs() <= 1e-15, "{pi:?} {c:?}: {target:?}");
+            }
+            assert!(
+                (target.iter().sum::<f64>() - 1.0).abs() <= 1e-15,
+                "{target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn counts_real_gaps() {
+        for (scored, at, margin, real) in [
+            (&[(0.5, true)][..], 0, 0.0, false),
+            (&[(0.5, false), (0.51, false)], 1, 0.0, false),
+            (&[(0.5, false), (0.52, false)], 1, 0.0, true),
+            (&[(0.5, false), (0.52, false)], 1, 0.03, false),
+            (&[(0.5, false), (0.4, true)], 1, 0.03, true),
+        ] {
+            assert_eq!(real_gap(scored, at, margin), real, "{scored:?} {margin}");
+        }
+        // The kept real-gap roots count through `agree`: two real roots,
+        // one at depth 4 whose d4 argmax is a*.
+        let mut real = [0; 3];
+        for d4 in [None, Some(true)] {
+            agree(&mut real, true, d4);
+        }
+        assert_eq!(real, [2, 1, 1]);
+    }
+
+    // Per learner update of `train` at `replay`: its rows and the moves of
+    // its first game.
+    fn trained(batches: usize, max_updates: u32) -> (Vec<(usize, Vec<String>)>, String) {
+        let knobs = RlKnobs {
+            replay: batches,
+            max_updates,
+            ..knobs()
+        };
+        let openings = ["e2e4 e7e5", "d2d4 d7d5 c2c4", "g1f3"].map(replay);
+        let seen = Cell::new(Vec::new());
+        let mut gpu = |call: Call, games: &[&Game], cells: &[Vec<u32>]| match call {
+            Call::Score(exits) => {
+                let weighted = exits.iter().filter(|&&w| w > 0).count();
+                Ok(Done::Scores(fake_scores(games, cells, weighted)))
+            }
+            Call::Anchor => Ok(Done::Scores(fake_scores(games, cells, 1))),
+            Call::Learn(samples, _) => {
+                let rows = samples.iter().map(|s| s.roots.len()).sum::<usize>();
+                let mut updates = seen.take();
+                updates.push((rows, uci_moves(&samples[0].game)));
+                seen.set(updates);
+                Ok(Done::Learned(LearnReport {
+                    rows,
+                    target_ce: 1.0,
+                    kl_anchor: 0.0,
+                    entropy: [1.0; 4],
+                    norm: 1.0,
+                    skipped: false,
+                    flip_pct: 0.0,
+                    visit_rms: 1.0,
+                    lg_state: Lg::Frozen,
+                }))
+            }
+        };
+        let mut stockfish = |jobs: &[Job]| {
+            let answers = jobs.iter().map(|job| match job {
+                Job::Leaf { fen, .. } => Answer::Leaf {
+                    expected: hash(fen, 7),
+                    depth: 1,
+                    nodes: 20,
+                },
+                Job::Reply { moves, .. } => {
+                    let legal = game::legal_moves(&replay(&moves.join(" ")));
+                    Answer::Reply(legal[legal.len() / 2].to_string())
+                }
+            });
+            return Ok(answers.collect());
+        };
+        let mut csv = Vec::new();
+        let clock = || 0;
+        let (rundir, report) = (Path::new("run"), &|_| {});
+        train(
+            &knobs,
+            &openings,
+            rundir,
+            &mut csv,
+            &mut gpu,
+            &mut stockfish,
+            &clock,
+            report,
+        )
+        .unwrap();
+        return (seen.take(), String::from_utf8(csv).unwrap());
+    }
+
+    #[test]
+    fn replay_trains_the_fresh_batch_first() {
+        let (once, _) = trained(1, 2);
+        let (twice, csv) = trained(2, 3);
+        // Round 2 trains its fresh batch, then round 1's again, and stops
+        // at max_updates.
+        assert_eq!(twice, [once[0].clone(), once[1].clone(), once[0].clone()]);
+        let lines = csv.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 4, "{csv}");
+        let width = HEADER.split(',').count();
+        assert!(lines.iter().all(|l| l.split(',').count() == width), "{csv}");
+        assert!(
+            lines[3].starts_with(&format!("3,0.0,{},", once[0].0)),
+            "{csv}"
+        );
+        // The replay update leaves targets_per_h blank.
+        assert_eq!(lines[3].split(',').nth(4), Some(""), "{csv}");
     }
 }

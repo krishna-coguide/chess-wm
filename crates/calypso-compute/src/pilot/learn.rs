@@ -14,6 +14,7 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 
 // One finished game and its kept roots, in slot order (docs: stage2-design.md).
+#[derive(Clone)]
 pub(super) struct Sample {
     pub(super) game: Game,
     pub(super) roots: Vec<Root>,
@@ -21,6 +22,7 @@ pub(super) struct Sample {
 
 // One kept root: a target on every legal cell summing to one, the anchor's
 // renormalized top-16 legal cells, the played cell and its outcome advantage.
+#[derive(Clone)]
 pub(super) struct Root {
     pub(super) slot: u32,
     pub(super) target: Vec<(u32, f32)>,
