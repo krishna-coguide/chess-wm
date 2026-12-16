@@ -1259,12 +1259,11 @@ fn pack(
 
 // One aligned plane owns each count slot, so its lanes sum without a barrier.
 #[cube]
-fn publish(local: &[u32], counts: &mut [u32]) {
+fn publish(local: &[u32], counts: &mut [u32], plane: usize) {
     let underflow = plane_sum(local[0]);
     let clipped = plane_sum(local[1]);
     let lane = ABSOLUTE_POS % PLANE;
     if lane == 0 {
-        let plane = ABSOLUTE_POS / PLANE;
         counts[plane] = underflow;
         counts[counts.len() / 2 + plane] = clipped;
     }
@@ -1285,25 +1284,57 @@ fn pack_board(
     let width = input.len() / g.len() / TILE;
     let unit = ABSOLUTE_POS;
     let board = unit / (4 * width);
+    let valid = bad[board] == 0;
+    let mut values = Array::<f32>::new(GROUP);
+    if valid {
+        gather(input, unit, width, values.as_mut_slice(), rotated);
+    }
+    pack_group(
+        &mut values,
+        (valid, g[board]),
+        (unit, width),
+        draw,
+        codes,
+        scales,
+        counts,
+        rotated,
+        gradient,
+    );
+}
+
+// Pack group `unit` of a board `width` wide from its 16 gathered values,
+// as they read back from BF16. A plane of 32 consecutive units shares a count slot.
+#[cube]
+pub(crate) fn pack_group(
+    values: &mut Array<f32>,
+    board: (bool, f32),
+    position: (usize, usize),
+    draw: &[u32],
+    codes: &mut [u32],
+    scales: &mut [u8],
+    counts: &mut [u32],
+    #[comptime] rotated: bool,
+    #[comptime] gradient: bool,
+) {
+    let (valid, g) = board;
+    let (unit, width) = position;
     let group = if comptime!(rotated) {
-        (board * width + unit % width) * 4 + unit / width % 4
+        (unit / (4 * width) * width + unit % width) * 4 + unit / width % 4
     } else {
         unit
     };
-    let mut values = Array::<f32>::new(GROUP);
     let mut lower = Array::<u32>::new(GROUP);
     let mut p = Array::<f32>::new(GROUP);
     let mut local = Array::<u32>::new(2usize);
     let mut byte = 0u8;
-    if bad[board] == 0 {
-        gather(input, unit, width, values.as_mut_slice(), rotated);
+    if valid {
         if comptime!(rotated) {
             rotate(values.as_mut_slice());
         }
         byte = quantize(
             values.as_slice(),
             peak(values.as_slice()),
-            g[board],
+            g,
             lower.as_mut_slice(),
             p.as_mut_slice(),
             local.as_mut_slice(),
@@ -1321,7 +1352,7 @@ fn pack_board(
         group,
         codes,
     );
-    publish(local.as_slice(), counts);
+    publish(local.as_slice(), counts, unit / PLANE);
 }
 
 #[cube(launch, no_contraction)]
@@ -1429,7 +1460,7 @@ pub(crate) fn ff_weights(
         local[0] = 0u32;
         local[1] = 0u32;
     }
-    publish(local.as_slice(), counts);
+    publish(local.as_slice(), counts, ABSOLUTE_POS / PLANE);
 }
 
 #[cfg(test)]

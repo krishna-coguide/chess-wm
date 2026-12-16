@@ -8,7 +8,7 @@ use crate::expansion::{
 use crate::rows::{
     GAIN_LANES, ff_add, ff_cast, ff_cast_scanned, ff_gain_total, ff_gelu_backward_scanned,
     ff_gelu_scanned, ff_norm, ff_norm_backward, ff_norm_backward_narrow, ff_norm_gain,
-    ff_norm_gain_narrow, ff_norm_scanned, ff_skip,
+    ff_norm_gain_narrow, ff_norm_packed, ff_skip,
 };
 use crate::wide::{
     ff_wide_cast, ff_wide_gelu, ff_wide_reverse, ff_wide_skip, ff_wide_staged, ff_wide_sum,
@@ -394,13 +394,20 @@ fn read_status(bytes: &[u8], limit: Option<u32>) -> io::Result<(bool, u64, u64)>
     };
 }
 
-struct Pack {
+pub(crate) struct Pack {
     codes: TensorHandle,
     scales: TensorHandle,
 }
 
 // Per-board outer scales and failures, as `ff_scan` writes them.
 pub(crate) type Scan = (TensorHandle, TensorHandle);
+
+// What X's producer already did for its pack: scanned X, or natively
+// packed it whole with the outer scales.
+pub(crate) enum Prior {
+    Scanned(Scan),
+    Packed(TensorHandle, Pack),
+}
 
 // The weight, G and dW of one product, with G's scans if any, and what
 // becomes of its dX.
@@ -715,6 +722,22 @@ impl Dispatch {
             );
         }
         return Ok((outer, pack));
+    }
+
+    // X's pack from what its producer already did, if anything.
+    fn pack_x(
+        &mut self,
+        x: &TensorHandle,
+        boards: usize,
+        rotated: bool,
+        prior: Option<Prior>,
+    ) -> io::Result<(TensorHandle, Pack)> {
+        let scan = match prior {
+            Some(Prior::Packed(outer, pack)) => return Ok((outer, pack)),
+            Some(Prior::Scanned(scan)) => Some(scan),
+            None => None,
+        };
+        return self.pack_rows(x, boards, rotated, None, scan);
     }
 
     // Returns the FP32 product of `len` values only if `then` keeps it.
@@ -1131,14 +1154,14 @@ impl Dispatch {
         return Ok(only);
     }
 
-    // Products of one X pack its rows once, from its producer's scan if given.
+    // Products of one X pack its rows once, from its producer's prior if given.
     // Returns the FP32 products that are kept.
     pub(crate) fn project_shared(
         &mut self,
         x: &TensorHandle,
         products: &[(&Projection, Then)],
         rows: usize,
-        mut scan: Option<Scan>,
+        mut prior: Option<Prior>,
     ) -> io::Result<Vec<TensorHandle>> {
         let mut packed = None;
         let mut result = Vec::new();
@@ -1147,7 +1170,7 @@ impl Dispatch {
             let len = rows.strict_mul(w.o);
             let out = if let Some((_, scale, [weight, _])) = &w.native {
                 if packed.is_none() {
-                    packed = Some(self.pack_rows(x, rows / 64, false, None, scan.take())?);
+                    packed = Some(self.pack_x(x, rows / 64, false, prior.take())?);
                 }
                 let (outer, pack) = packed.as_ref().expect("X is packed");
                 self.product(pack, outer, weight, scale, len, w.i, w.o, 0, then)?
@@ -1176,12 +1199,12 @@ impl Dispatch {
     }
 
     // Products of one X pack its rotated rows for dW once. Returns each kept dX.
-    // X and each G may bring their producers' scans: rotated for X, plain
-    // and rotated for G.
+    // X may bring its producer's rotated prior and each G its producer's
+    // plain and rotated scans.
     pub(crate) fn shared_backward(
         &mut self,
         x: &TensorHandle,
-        mut x_scan: Option<Scan>,
+        mut x_prior: Option<Prior>,
         products: &[Backward<'_>],
         step: u32,
         visit: usize,
@@ -1194,7 +1217,7 @@ impl Dispatch {
             let draw = self.draw(w, g, dw, rows, step, visit)?;
             let [plain, turned] = scans.cloned().map_or([None, None], |s| s.map(Some));
             result.extend(self.input_backward(w, g, rows, draw.as_ref(), plain, then)?);
-            let rotation = (&mut rotated, turned, x_scan.take());
+            let rotation = (&mut rotated, turned, x_prior.take());
             self.weight_backward(x, w, g, dw, draw.as_ref(), rotation)?;
         }
         return Ok(result);
@@ -1236,7 +1259,7 @@ impl Dispatch {
         self.input_backward(w, &g, rows, draw.as_ref(), Some(plain), then)?;
         w.check(&activation, rows)?;
         let [active, plain_dz, rotated_dz] = scans;
-        let rotation = (&mut None, Some(turned), Some(active));
+        let rotation = (&mut None, Some(turned), Some(Prior::Scanned(active)));
         self.weight_backward(&activation, w, &g, dw, draw.as_ref(), rotation)?;
         return Ok((dz, Some([plain_dz, rotated_dz])));
     }
@@ -1279,8 +1302,8 @@ impl Dispatch {
         return Ok(then.keeps().then_some(dx));
     }
 
-    // `rotation` holds the shared rotated X pack and the producers' rotated
-    // scans of G and X, if any.
+    // `rotation` holds the shared rotated X pack, the producer's rotated
+    // scan of G and X's rotated prior, if any.
     fn weight_backward(
         &mut self,
         x: &TensorHandle,
@@ -1291,10 +1314,10 @@ impl Dispatch {
         rotation: (
             &mut Option<(TensorHandle, Pack)>,
             Option<Scan>,
-            Option<Scan>,
+            Option<Prior>,
         ),
     ) -> io::Result<()> {
-        let (rotated, g_scan, x_scan) = rotation;
+        let (rotated, g_scan, x_prior) = rotation;
         let (i, o) = (w.i, w.o);
         let len = i.strict_mul(o);
         self.write(dw);
@@ -1306,7 +1329,7 @@ impl Dispatch {
         // operands, including G, before taking fresh per-board maxima.
         let (sg, pg) = self.pack_rows(g, boards, true, Some(draw), g_scan)?;
         if rotated.is_none() {
-            *rotated = Some(self.pack_rows(x, boards, true, None, x_scan)?);
+            *rotated = Some(self.pack_x(x, boards, true, x_prior)?);
         }
         let (sx, px) = rotated.as_ref().expect("X is packed");
         let splits = len.strict_mul(boards.min(SPLITS));
@@ -1352,8 +1375,9 @@ impl Dispatch {
         return Ok((out, inv));
     }
 
-    // `norm` for the X of `w`, natively of whole boards with the scan of
-    // its pack: plain for Y and dX, rotated for dW.
+    // `norm` for the X of `w`. Natively whole boards go straight into its
+    // pack, plain for Y and dX or rotated for dW; x then stands in for the
+    // shape of the rows, which are never stored.
     pub(crate) fn norm_for(
         &mut self,
         x: &TensorHandle,
@@ -1361,7 +1385,7 @@ impl Dispatch {
         rows: usize,
         w: &Projection,
         rotated: bool,
-    ) -> io::Result<(TensorHandle, TensorHandle, Option<Scan>)> {
+    ) -> io::Result<(TensorHandle, TensorHandle, Option<Prior>)> {
         if w.native.is_none() {
             let (out, inv) = self.norm(x, gain, rows)?;
             return Ok((out, inv, None));
@@ -1372,25 +1396,28 @@ impl Dispatch {
             return Err(ErrorKind::InvalidInput.into());
         }
         let n = rows.strict_mul(width);
-        let out = self.empty::<u16>(n)?;
         let inv = self.empty::<f32>(rows)?;
         let boards = rows / 64;
         let bad = self.bad(boards)?;
-        let scan = self.board_scan(boards)?;
-        ff_norm_scanned::launch(
+        let (outer, failures) = self.board_scan(boards)?;
+        let pack = self.pack(n)?;
+        let counts = self.counts(n, 512)?;
+        ff_norm_packed::launch(
             &self.client,
             grid(boards)?,
             CubeDim::new_1d(threads(REDUCE)),
             input::<u16>(x, n)?,
             input::<f32>(gain, width)?,
-            arg(&out),
             arg(&inv),
             arg(&bad),
-            arg(&scan.0),
-            arg(&scan.1),
+            arg(&outer),
+            arg(&failures),
+            arg(&pack.codes),
+            arg(&pack.scales),
+            arg(&counts),
             rotated,
         );
-        return Ok((out, inv, Some(scan)));
+        return Ok((x.clone(), inv, Some(Prior::Packed(outer, pack))));
     }
 
     // BF16 feedback of whole boards with both scans of its packs.
@@ -1584,14 +1611,14 @@ impl Dispatch {
         {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let (normalized, inv, norm_scan) = self.norm_for(x, gain, rows, up, false)?;
+        let (normalized, inv, prior) = self.norm_for(x, gain, rows, up, false)?;
         let (z, activation, scan) = if down.native.is_some() {
             let activation = self.empty::<u16>(rows.strict_mul(up.o))?;
             let scan = self.board_scan(rows / 64)?;
             let gelu = [(up, Then::Gelu(&activation, &scan))];
-            let mut z = self.project_shared(&normalized, &gelu, rows, norm_scan)?;
+            let mut z = self.project_shared(&normalized, &gelu, rows, prior)?;
             let z = z.pop().ok_or(ErrorKind::InvalidData)?;
-            (z, activation, Some(scan))
+            (z, activation, Some(Prior::Scanned(scan)))
         } else {
             up.check(&normalized, rows)?;
             let z = self.empty::<f32>(rows.strict_mul(up.o))?;

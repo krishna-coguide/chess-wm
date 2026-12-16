@@ -373,6 +373,8 @@ cross Q D→H, K,V H→H and O H→D.
 
 - [Native](../../crates/calypso-compute/src/expansion.rs) only on [eligible boards](#native-precision).
   `ff_scan` then `ff_inputs`, `ff_gradients` or `ff_weights` read unchanged originals.
+  Where `ff_norm` only feeds a pack, `ff_norm_packed` normalizes and scans each
+  board, then rebuilds the same BF16 values and packs them without storing them.
   Each pack costs 9/16 bytes per value per orientation. Keep both weight layouts
   until update; release other packs after their product. Both G packs use
   Philox4x32-10 (up to seven 23-bit draws per value). Replay seed, step, board

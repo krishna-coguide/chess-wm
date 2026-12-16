@@ -513,13 +513,12 @@ fn norm_gain_on_sm120() {
 }
 
 // Producers that scan what they store must match their plain kernels and
-// `ff_scan` of their output.
+// `ff_scan` of their output; `ff_norm_packed` also matches `ff_inputs` of
+// `ff_norm`'s rows.
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn producer_scans_on_sm120() {
-    use crate::rows::{
-        ff_cast_scanned, ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm_scanned,
-    };
+    use crate::rows::{ff_cast_scanned, ff_gelu_backward_scanned, ff_gelu_scanned, ff_norm_packed};
     test_support::on_cuda(|client| {
         const BOARDS: usize = 3;
         const WIDTH: usize = 256;
@@ -619,8 +618,15 @@ fn producer_scans_on_sm120() {
         let rows = BOARDS * TILE;
         let source = trial.upload(bits(values(5)));
         let gain = trial.upload(random(WIDTH, 6));
-        let [n0, n1, n2] = [(); 3].map(|()| trial.upload(half()));
+        let n0 = trial.upload(half());
         let [i0, i1, i2] = [(); 3].map(|()| trial.upload(vec![f32::NAN; rows]));
+        let packs = [(); 4].map(|()| {
+            (
+                trial.upload(vec![7u32; n / 8]),
+                trial.upload(vec![7u8; n / 16]),
+                trial.upload(vec![7u32; n / 256]),
+            )
+        });
         let bn0 = trial.upload(vec![0u32; rows]);
         let [bn1, bn2] = [(); 2].map(|()| trial.upload(vec![0u32; BOARDS]));
         let norms = [scan(&mut trial), scan(&mut trial)];
@@ -635,21 +641,23 @@ fn producer_scans_on_sm120() {
             arg(&i0),
             arg(&bn0),
         );
-        for ((out, inv, flags), (outer, bad), rotated) in [
-            ((&n1, &i1, &bn1), &norms[0], false),
-            ((&n2, &i2, &bn2), &norms[1], true),
+        for ((inv, flags), (outer, bad), (codes, scales, counts), rotated) in [
+            ((&i1, &bn1), &norms[0], &packs[0], false),
+            ((&i2, &bn2), &norms[1], &packs[1], true),
         ] {
-            ff_norm_scanned::launch(
+            ff_norm_packed::launch(
                 &client,
                 grid(BOARDS),
                 reduce,
                 arg(&source),
                 arg(&gain),
-                arg(out),
                 arg(inv),
                 arg(flags),
                 arg(outer),
                 arg(bad),
+                arg(codes),
+                arg(scales),
+                arg(counts),
                 rotated,
             );
         }
@@ -674,8 +682,8 @@ fn producer_scans_on_sm120() {
             (&a1, true, &back[0]),
             (&d1, false, &back[1]),
             (&d1, true, &back[2]),
-            (&n1, false, &norms[0]),
-            (&n2, true, &norms[1]),
+            (&n0, false, &norms[0]),
+            (&n0, true, &norms[1]),
         ];
         let expected = checks.map(|(source, rotated, _)| {
             let outer = trial.upload(vec![f32::NAN; BOARDS]);
@@ -692,15 +700,18 @@ fn producer_scans_on_sm120() {
             );
             (outer, bad)
         });
-        for (stored, reference, flags, old_flags) in [
-            (&c1, &c0, &bc1, &bc0),
-            (&g1, &g0, &bg1, &bg0),
-            (&a1, &a0, &bb1, &bb0),
-            (&d1, &d0, &bb1, &bb0),
-            (&n1, &n0, &bn1, &bn0),
-            (&n2, &n0, &bn2, &bn0),
+        // The packed norms store no rows; their failures still match `ff_norm`.
+        for (stored, flags, old_flags) in [
+            (Some((&c1, &c0)), &bc1, &bc0),
+            (Some((&g1, &g0)), &bg1, &bg0),
+            (Some((&a1, &a0)), &bb1, &bb0),
+            (Some((&d1, &d0)), &bb1, &bb0),
+            (None, &bn1, &bn0),
+            (None, &bn2, &bn0),
         ] {
-            assert_eq!(trial.read::<u16>(stored), trial.read::<u16>(reference));
+            if let Some((stored, reference)) = stored {
+                assert_eq!(trial.read::<u16>(stored), trial.read::<u16>(reference));
+            }
             let old = trial.read::<u32>(old_flags);
             let old = old
                 .chunks(old.len() / BOARDS)
@@ -708,6 +719,7 @@ fn producer_scans_on_sm120() {
             let new = trial.read::<u32>(flags).into_iter().map(|c| c != 0);
             assert!(old.eq(new), "failure flags");
         }
+
         for (index, ((_, rotated, (outer, bad)), (want, want_bad))) in
             checks.iter().zip(&expected).enumerate()
         {
@@ -726,6 +738,37 @@ fn producer_scans_on_sm120() {
             );
         }
         assert!(trial.read::<u32>(&cast[1].1)[2] > 0, "rotated overflow");
+        // Only board 0 is finite: the others' codes and counts are never used.
+        assert_eq!(trial.read::<u32>(&norms[0].1)[0], 0, "finite board");
+        let board = TILE * WIDTH;
+        for (rotated, (want, want_bad), fused, reference) in [
+            (false, &expected[6], &packs[0], &packs[2]),
+            (true, &expected[7], &packs[1], &packs[3]),
+        ] {
+            ff_inputs::launch(
+                &client,
+                grid(n / (GROUP * UNITS)),
+                units,
+                arg(&n0),
+                arg(want),
+                arg(want_bad),
+                arg(&reference.0),
+                arg(&reference.1),
+                arg(&reference.2),
+                rotated,
+            );
+            trial.wait();
+            let codes = [fused, reference].map(|p| trial.read::<u32>(&p.0)[..board / 8].to_vec());
+            assert_eq!(codes[0], codes[1], "codes rotated={rotated}");
+            let [got, want] = [fused, reference].map(|p| trial.read::<u8>(&p.1));
+            assert_eq!(got, want, "scales rotated={rotated}");
+            let [got, want] = [fused, reference].map(|p| {
+                let counts = trial.read::<u32>(&p.2);
+                let (underflows, clips) = counts.split_at(n / 512);
+                [&underflows[..board / 512], &clips[..board / 512]].concat()
+            });
+            assert_eq!(got, want, "counts rotated={rotated}");
+        }
     });
 }
 

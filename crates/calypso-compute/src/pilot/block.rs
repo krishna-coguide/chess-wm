@@ -1,4 +1,4 @@
-use super::dispatch::{Dispatch, Projection, Scan, Then, arg, grid, input, threads};
+use super::dispatch::{Dispatch, Prior, Projection, Scan, Then, arg, grid, input, threads};
 use super::model::{Block, Model, Read};
 use crate::KEYS;
 use crate::attention::square::{
@@ -157,6 +157,7 @@ impl Dispatch {
         x: &TensorHandle,
         w: &Read<Projection>,
         rows: usize,
+        prior: Option<Prior>,
     ) -> io::Result<(TensorHandle, TensorHandle, TensorHandle)> {
         let q = self.empty::<u16>(rows.strict_mul(w.q.o))?;
         let k = self.empty::<u16>(rows.strict_mul(w.k.o))?;
@@ -166,7 +167,7 @@ impl Dispatch {
             (&w.k, Then::Cast(&k)),
             (&w.v, Then::Cast(&v)),
         ];
-        self.project_shared(x, &products, rows, None)?;
+        self.project_shared(x, &products, rows, prior)?;
         return Ok((q, k, v));
     }
 
@@ -489,11 +490,11 @@ impl Dispatch {
     ) -> io::Result<(TensorHandle, TensorHandle)> {
         let (dz, scans) = self.down_backward(&ff.z, &w.down, incoming, &grad.down, step, visit)?;
         let rows = ff.inv.shape()[0];
-        let (norm, _, scan) = self.norm_for(&ff.middle, &w.gain, rows, &w.up, true)?;
+        let (norm, _, prior) = self.norm_for(&ff.middle, &w.gain, rows, &w.up, true)?;
         // dN, the reverse's only input gradient, is stored in BF16.
         let dn = self.empty::<u16>(incoming.shape()[0])?;
         let up = (&w.up, &dz, &grad.up, scans.as_ref(), Then::Cast(&dn));
-        self.shared_backward(&norm, scan, &[up], step, visit)?;
+        self.shared_backward(&norm, prior, &[up], step, visit)?;
         let g = self.empty::<u16>(incoming.shape()[0])?;
         let direct = self.join_backward(
             &ff.middle,
@@ -518,7 +519,8 @@ impl Dispatch {
     ) -> io::Result<TensorHandle> {
         let dy = self.empty::<u16>(read.joined.shape()[0])?;
         let o = [(&w.o, g, &grad.o, None, Then::Cast(&dy))];
-        self.shared_backward(&read.joined, read.scan.clone(), &o, step, visit)?;
+        let prior = read.scan.clone().map(Prior::Scanned);
+        self.shared_backward(&read.joined, prior, &o, step, visit)?;
         return Ok(dy);
     }
 
@@ -605,13 +607,18 @@ impl Dispatch {
         step: u32,
         visit: usize,
     ) -> io::Result<TensorHandle> {
-        let (norm, _) = self.norm(x, gain, inv.shape()[0])?;
+        let rows = inv.shape()[0];
         // Only time QKV and cross KV take H-wide FP32 gradients. Board QKV and
         // cross Q take D-wide BF16 gradients and keep their original dispatch.
         let (_, h, ..) = self.size.shape();
         let dn = if gain.shape()[0] == h {
-            self.grouped_backward(&norm, inv.shape()[0], products)?
+            let (norm, _) = self.norm(x, gain, rows)?;
+            self.grouped_backward(&norm, rows, products)?
         } else {
+            let [(_, w, _), ..] = products else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            let (norm, _, prior) = self.norm_for(x, gain, rows, w, true)?;
             // The D-wide input gradients are stored in BF16 before the join.
             let mut parts = Vec::new();
             for _ in products {
@@ -622,7 +629,7 @@ impl Dispatch {
                 .zip(&parts)
                 .map(|((i, &(g, w, dw)), part)| (w, g, dw, scans.map(|s| &s[i]), Then::Cast(part)))
                 .collect::<Vec<_>>();
-            self.shared_backward(&norm, None, &shared, step, visit)?;
+            self.shared_backward(&norm, prior, &shared, step, visit)?;
             parts
         };
         let parts = dn.iter().collect::<Vec<_>>();
