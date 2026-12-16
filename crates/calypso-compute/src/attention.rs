@@ -15,8 +15,10 @@ fn slot(row: usize, first: usize, questions: usize) -> usize {
     return first + row / questions;
 }
 
-// Layout is [heads] for boards or [heads, questions, first, count,
-// (start, end) per packed slot]. Each game includes its start slot.
+// Layout is [heads] for boards or [heads, questions, first, count, asks,
+// (start, end) per packed slot, asking slot per query]. Each game includes
+// its start slot. With asks 0 query q asks from slot q, else from the slot
+// at word asks + q.
 #[cube]
 pub(crate) fn query_slot(layout: &[u32], row: usize) -> usize {
     let mut p = row;
@@ -26,6 +28,10 @@ pub(crate) fn query_slot(layout: &[u32], row: usize) -> usize {
             usize::cast_from(layout[2]),
             usize::cast_from(layout[1]),
         );
+        let asks = usize::cast_from(layout[4]);
+        if asks > 0 {
+            p = usize::cast_from(layout[asks + p]);
+        }
     }
     return p;
 }
@@ -34,7 +40,7 @@ pub(crate) fn query_slot(layout: &[u32], row: usize) -> usize {
 pub(crate) fn key_base(layout: &[u32], p: usize) -> usize {
     let mut start = p / KEYS * KEYS;
     if layout.len() > 1 {
-        start = usize::cast_from(layout[4 + 2 * p]);
+        start = usize::cast_from(layout[5 + 2 * p]);
     }
     return start;
 }
@@ -308,6 +314,7 @@ pub(crate) fn attn_shift(parts: &[f32], grad: &mut [f32], bad: &mut [u32]) {
 }
 
 // Clip both ends of [key, game end) before converting to local question rows.
+// Queries must ask from contiguous slots (asks 0).
 #[cube]
 fn reader_boundary(p: usize, first: usize, count: usize, questions: usize) -> usize {
     let lower = select(p < first, first, p);
@@ -336,7 +343,7 @@ pub(crate) fn attn_keys(
             let questions = usize::cast_from(layout[1]);
             let base = usize::cast_from(layout[2]);
             let count = usize::cast_from(layout[3]);
-            let limit = usize::cast_from(layout[5 + 2 * key]);
+            let limit = usize::cast_from(layout[6 + 2 * key]);
             first = reader_boundary(key, base, count, questions);
             end = reader_boundary(limit, base, count, questions);
         }

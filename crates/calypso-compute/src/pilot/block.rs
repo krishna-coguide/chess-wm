@@ -20,37 +20,62 @@ use std::io;
 // maps.rs stages one score row per unit: a cube has exactly KEYS units.
 const UNITS: usize = KEYS;
 
-// Scores [b,R,heads,P] for b slots, R questions and the longest game P
+// Scores [b,R,heads,P] for b queries, R questions and the longest game P
 // stay within SCRATCH FP32 values; read_batch sorts intact games by length.
-// Then trim P to the visible prefixes of this slab.
+// Then trim P to the visible prefixes of the slab's asking slots.
+fn longest(slots: &[[u32; 2]]) -> usize {
+    let length = slots
+        .iter()
+        .map(|&[start, end]| end.strict_sub(start))
+        .max();
+    return usize::try_from(length.expect("nonempty Pilot batch"))
+        .expect("Pilot indices fit in usize");
+}
+
 const SCRATCH: usize = 1 << 25;
 
-fn slab(slots: &[[u32; 2]], heads: usize, questions: usize, first: usize) -> (usize, usize) {
-    let &[start, end] = slots.last().expect("nonempty Pilot batch");
-    let longest = usize::try_from(end.strict_sub(start)).expect("Pilot indices fit in usize");
+fn slab(
+    slots: &[[u32; 2]],
+    asked: &[u32],
+    longest: usize,
+    heads: usize,
+    questions: usize,
+) -> (usize, usize) {
+    let size = |x: u32| usize::try_from(x).expect("Pilot indices fit in usize");
     let mut width = SCRATCH / questions.strict_mul(heads).strict_mul(longest);
     if questions == 1 {
         // Time has at least 64 available slots per slab. Two BF16 rows
         // together keep the next query start aligned to 512 bytes.
         width = width.strict_sub(width % 2);
     }
-    let count = width.min(slots.len().strict_sub(first));
-    let pitch = (first..)
-        .zip(&slots[first..first.strict_add(count)])
-        .map(|(p, &[start, _])| {
-            p.strict_add(1)
-                .strict_sub(usize::try_from(start).expect("Pilot indices fit in usize"))
-        })
+    let count = width.min(asked.len());
+    let pitch = asked[..count]
+        .iter()
+        .map(|&p| size(p.strict_add(1).strict_sub(slots[size(p)][0])))
         .max()
         .expect("at least one query fits");
     return (count, pitch);
 }
 
-fn timeline(h: usize, bounds: &[u32], questions: usize, first: usize, count: usize) -> Vec<u32> {
-    let mut layout = [h / CHANNELS, questions, first, count]
+// The one writer of time and cross layouts (attention.rs::query_slot).
+fn timeline(
+    h: usize,
+    bounds: &[u32],
+    asks: &[u32],
+    questions: usize,
+    first: usize,
+    count: usize,
+) -> Vec<u32> {
+    let at = if asks.is_empty() {
+        0
+    } else {
+        bounds.len().strict_add(5)
+    };
+    let mut layout = [h / CHANNELS, questions, first, count, at]
         .map(|x| u32::try_from(x).expect("Pilot indices fit in u32"))
         .to_vec();
     layout.extend_from_slice(bounds);
+    layout.extend_from_slice(asks);
     return layout;
 }
 
@@ -270,20 +295,37 @@ impl Dispatch {
         k: &TensorHandle,
         v: &TensorHandle,
         bounds: &[u32],
+        asks: &[u32],
         questions: usize,
         feedback: Option<(&TensorHandle, &TensorHandle, &TensorHandle)>,
     ) -> io::Result<TensorHandle> {
+        // attn_keys reads contiguous queries only.
+        assert!(asks.is_empty() || feedback.is_none());
         let (_, h, ..) = self.size.shape();
         let (slots, _) = bounds.as_chunks::<2>();
         let stride = questions.strict_mul(h);
-        // Q may ask from the last slots only; keys always cover every slot.
-        let base = slots.len().strict_sub(q.shape()[0] / stride);
+        // Q asks from `asks`, else from the last slots; keys always cover
+        // every slot.
+        let queries = q.shape()[0] / stride;
+        let base = slots.len().strict_sub(queries);
+        let asked = if asks.is_empty() {
+            let index = |p: usize| u32::try_from(p).expect("Pilot indices fit in u32");
+            (base..slots.len()).map(index).collect()
+        } else {
+            asks.to_vec()
+        };
         let result = self.empty::<f32>(q.shape()[0])?;
-        let mut first = base;
-        while first < slots.len() {
-            let (count, pitch) = slab(slots, h / CHANNELS, questions, first);
-            let layout = self.upload(timeline(h, bounds, questions, first, count))?;
-            let start = first.strict_sub(base).strict_mul(stride);
+        let longest = longest(slots);
+        let mut first = 0;
+        while first < queries {
+            let (count, pitch) = slab(slots, &asked[first..], longest, h / CHANNELS, questions);
+            let word = if asks.is_empty() {
+                base.strict_add(first)
+            } else {
+                first
+            };
+            let layout = self.upload(timeline(h, bounds, asks, questions, word, count))?;
+            let start = first.strict_mul(stride);
             let n = count.strict_mul(stride);
             let left = self.view::<u16>(q, start, n)?;
             let out = self.view::<f32>(&result, start, n)?;
@@ -381,17 +423,18 @@ impl Dispatch {
         time: &TensorHandle,
         absolute: &TensorHandle,
         bounds: &[u32],
+        asks: &[u32],
     ) -> io::Result<(TensorHandle, History)> {
         let (_, h, ..) = self.size.shape();
         let m = bounds.len() / 2;
-        let bank = self.upload(timeline(h, bounds, 1, 0, m))?;
+        let bank = self.upload(timeline(h, bounds, &[], 1, 0, m))?;
         let read = |d: &mut Self,
                     weights: &Read<Projection>,
                     x: &TensorHandle,
                     past: Option<&TensorHandle>|
          -> io::Result<_> {
             let questions = if past.is_some() { KEYS } else { 1 };
-            // Cross may read the boards of the last slots only.
+            // Cross may read the boards of the asking or last slots only.
             let rows = x.shape()[0] / weights.gain.shape()[0];
             let asking = rows / questions;
             let (norm, inv) = d.norm(x, &weights.gain, rows)?;
@@ -418,10 +461,13 @@ impl Dispatch {
                     arg(&q),
                     arg(&bad),
                 );
-                (
-                    q,
-                    d.upload(timeline(h, bounds, questions, m.strict_sub(asking), asking))?,
-                )
+                let first = if asks.is_empty() {
+                    m.strict_sub(asking)
+                } else {
+                    0
+                };
+                let layout = timeline(h, bounds, asks, questions, first, asking);
+                (q, d.upload(layout)?)
             } else {
                 weights.q.check(&norm, m)?;
                 let q = d.empty::<f32>(n)?;
@@ -434,7 +480,8 @@ impl Dispatch {
             let q = d.cast(&q)?;
             let k = d.cast(&k)?;
             let v = d.cast(&v)?;
-            let joined = d.read_slabs(&q, &k, &v, bounds, questions, None)?;
+            let asks = if past.is_some() { asks } else { &[] };
+            let joined = d.read_slabs(&q, &k, &v, bounds, asks, questions, None)?;
             let joined = d.cast(&joined)?;
             let middle = d.empty::<u16>(x.shape()[0])?;
             d.project_shared(&joined, &[(&weights.o, Then::Skip(x, &middle))], rows, None)?;
@@ -1066,15 +1113,16 @@ impl Dispatch {
             &read.k,
             &read.v,
             bounds,
+            &[],
             questions,
             Some((dy, &dk, &dv)),
         )?;
         self.sync_writes()?;
-        let bank = self.upload(timeline(h, bounds, 1, 0, m))?;
+        let bank = self.upload(timeline(h, bounds, &[], 1, 0, m))?;
         let layout = if questions == 1 {
             bank.clone()
         } else {
-            self.upload(timeline(h, bounds, questions, 0, m))?
+            self.upload(timeline(h, bounds, &[], questions, 0, m))?
         };
         self.rotate(&layout, &dq, true)?;
         self.rotate(&bank, &dk, true)?;
@@ -1159,7 +1207,8 @@ pub(crate) mod live_tests {
         const SLOTS: usize = 1024;
         let bounds = [0u32, 1024].repeat(SLOTS);
         let (slots, _) = bounds.as_chunks::<2>();
-        assert!(slab(slots, h / CHANNELS, KEYS, 0).0 < SLOTS);
+        let asked = (0..u32::try_from(SLOTS).unwrap()).collect::<Vec<_>>();
+        assert!(slab(slots, &asked, longest(slots), h / CHANNELS, KEYS).0 < SLOTS);
         let q = d.upload(vec![0u16; h.strict_mul(SLOTS * KEYS)]).unwrap();
         let k = d.upload(vec![0u16; h.strict_mul(SLOTS)]).unwrap();
         let v = d.upload(vec![0u16; h.strict_mul(SLOTS)]).unwrap();
@@ -1172,7 +1221,7 @@ pub(crate) mod live_tests {
         let dk = d.zeros(h.strict_mul(SLOTS)).unwrap();
         let dv = d.zeros(h.strict_mul(SLOTS)).unwrap();
         let dq = d
-            .read_slabs(&q, &k, &v, &bounds, KEYS, Some((&dy, &dk, &dv)))
+            .read_slabs(&q, &k, &v, &bounds, &[], KEYS, Some((&dy, &dk, &dv)))
             .unwrap();
         d.read_totals().unwrap();
         for gradient in [dq, dk] {
@@ -1227,10 +1276,24 @@ mod tests {
             (&long, 16, 1, 0, (2048, 1024)),
             (&long, 16, 1, 2048, (1026, 1024)),
         ] {
+            let asked = (first..u32::try_from(slots.len()).unwrap()).collect::<Vec<_>>();
             assert_eq!(
-                slab(slots, heads, questions, first),
+                slab(slots, &asked, longest(slots), heads, questions),
                 expected,
                 "{questions} {first}"
+            );
+        }
+        // Asking slots in any order: the longest game anywhere bounds the
+        // count, the slab's own asks the pitch.
+        for (asked, expected) in [
+            (&[2u32, 6, 11][..], (3, 5)),
+            (&[11, 2], (2, 5)),
+            (&[2], (1, 3)),
+        ] {
+            assert_eq!(
+                slab(&small, asked, longest(&small), 1, 64),
+                expected,
+                "{asked:?}"
             );
         }
     }

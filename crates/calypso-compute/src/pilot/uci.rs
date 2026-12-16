@@ -10,6 +10,10 @@ const ROOTS: usize = 1_024;
 // Forward-only visits. The training draws encode at most Size::shape's main
 // depth; a forward loops over any count.
 pub(super) const VISITS: usize = 8;
+// Boards per save-free forward of read_legal_scores; slots are bounded by
+// the norm's row limit.
+const BOARDS: usize = 4_096;
+const SLOTS: usize = BATCH_ROOTS.strict_mul(KEYS);
 
 // One root per board so far, the current one last, as read_game builds
 // them. The current board has no played move: forward reads targets only
@@ -124,7 +128,10 @@ impl Dispatch {
                 .map_or(0, |(record, _)| record.decisions.len());
             if !records.is_empty() && (next.is_none() || moves.strict_add(n) > roots) {
                 let batch = pack(std::mem::take(&mut records), moves)?.expect("games were read");
-                let logits = self.forward(model, batch, &deepest(depth))?.head.logits;
+                let logits = self
+                    .forward(model, batch, &deepest(depth), true, 0.0)?
+                    .head
+                    .logits;
                 let scores = self.read_phase(&[logits])?.ok_or(ErrorKind::InvalidData)?;
                 let (rows, _) = scores.as_chunks::<MOVE_COUNT>();
                 for (row, cells) in rows.iter().zip(legal.drain(..)) {
@@ -167,9 +174,83 @@ impl Dispatch {
         batch.features.drain(..earlier.strict_mul(width));
         batch.absolute.drain(..earlier.strict_mul(KEYS));
         batch.targets.drain(..earlier);
-        let logits = self.forward(model, batch, &deepest(depth))?.head.logits;
+        let logits = self
+            .forward(model, batch, &deepest(depth), true, 0.0)?
+            .head
+            .logits;
         let scores = self.read_phase(&[logits])?.ok_or(ErrorKind::InvalidData)?;
         return Ok(scores);
+    }
+
+    // The current board's raw scores at the given legal cells of every game,
+    // [weighted exit in visit order][game][cell], as read_scores reads them
+    // one game at a time. Each game has a legal cell. Save-free forwards of
+    // at most BOARDS games and SLOTS slots pack games by history length,
+    // which keeps cross slabs tight, with only the current boards' rows.
+    pub(crate) fn read_legal_scores(
+        &mut self,
+        model: &Model<Projection>,
+        games: &[&Game],
+        cells: &[Vec<u32>],
+        exits: &[u32],
+        omega: f32,
+    ) -> io::Result<Vec<Vec<Vec<f32>>>> {
+        let index = |i: usize| u32::try_from(i).expect("batch slots and game indices fit in u32");
+        let mut order = (0..games.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&i| games[i].events.len());
+        let weighted = exits.iter().filter(|&&w| w > 0).count();
+        let mut result = vec![vec![Vec::new(); games.len()]; weighted];
+        let mut rest = order.as_slice();
+        while !rest.is_empty() {
+            let count = rest
+                .iter()
+                .take(BOARDS)
+                .scan(0usize, |slots, &i| {
+                    *slots = slots.strict_add(games[i].events.len()).strict_add(1);
+                    Some(*slots)
+                })
+                .take_while(|&slots| slots <= SLOTS)
+                .count();
+            let (chunk, next) = rest.split_at(count);
+            rest = next;
+            let mut batch = Batch {
+                games: chunk.len(),
+                features: Vec::new(),
+                absolute: Vec::new(),
+                bounds: Vec::new(),
+                events: Vec::new(),
+                targets: vec![0; chunk.len()],
+                asks: Vec::new(),
+            };
+            let (mut roots, mut flat) = (Vec::new(), Vec::<u32>::new());
+            for (root, &i) in (0u32..).zip(chunk) {
+                push_slots(&mut batch, &games[i].events);
+                batch.asks.push(index(batch.bounds.len() / 2).strict_sub(1));
+                for row in game::square_rows(games[i]) {
+                    batch.absolute.push(index(row.absolute));
+                    batch.features.extend(row.features);
+                }
+                roots.extend(std::iter::repeat_n(root, cells[i].len()));
+                flat.extend(&cells[i]);
+            }
+            let saved = self.forward(model, batch, exits, false, omega)?;
+            let roots = self.upload(roots)?;
+            let flat = self.upload(flat)?;
+            let outs = saved
+                .scores
+                .iter()
+                .map(|logits| self.legal_scores(logits, &roots, &flat))
+                .collect::<io::Result<Vec<_>>>()?;
+            drop(saved);
+            let values = self.read_phase(&outs)?.ok_or(ErrorKind::InvalidData)?;
+            let mut values = values.into_iter();
+            for exit in &mut result {
+                for &i in chunk {
+                    exit[i] = values.by_ref().take(cells[i].len()).collect();
+                }
+            }
+        }
+        return Ok(result);
     }
 }
 
@@ -302,7 +383,7 @@ mod live_tests {
         let roots = record.decisions.len();
         let batch = pack(vec![record], roots).unwrap().unwrap();
         let logits = d
-            .forward(model, batch, &deepest(depth))
+            .forward(model, batch, &deepest(depth), true, 0.0)
             .unwrap()
             .head
             .logits;
@@ -381,6 +462,77 @@ mod live_tests {
                     }
                 }
             }
+        });
+    }
+    // One batched save-free read of three games, unsorted and two with Black
+    // to move, gives each game's legal cells exactly as read_scores on that
+    // game alone, for every weighted exit. Saving or not, the forward over
+    // every board of a game gives the same bits. LoopCD changes nothing at one visit.
+    #[test]
+    #[ignore = "requires an SM120 GPU"]
+    fn legal_scores() {
+        super::super::live_tests::check(|d| {
+            if d.size == Size::Pilot {
+                return;
+            }
+            let layout = layout(d.size);
+            let offsets = d.upload(layout.offsets.clone()).unwrap();
+            let master = d.read_initial(&layout, &offsets, SEED).unwrap();
+            let model = d.read_model(&layout, &master).unwrap();
+            drop((master, offsets));
+            d.read_totals().unwrap();
+            let [short, promoting, long] = games();
+            let lines = [(&long, 151), (&short, 5), (&promoting, 10)]
+                .map(|(line, plies)| line.split(' ').take(plies).collect::<Vec<_>>());
+            let positions = lines.each_ref().map(|moves| replay(moves).unwrap().0);
+            let cells = positions.each_ref().map(|game| {
+                let moves = game::legal_moves(game);
+                let cells = moves
+                    .iter()
+                    .map(|&mv| game::play(&mut game.clone(), mv).unwrap());
+                cells
+                    .map(|cell| u32::try_from(cell).unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let refs = positions.each_ref();
+            let main = d.size.shape().4;
+            for exits in [deepest(1), deepest(main), vec![1, 0, 0, 1]] {
+                let batched = d
+                    .read_legal_scores(&model, &refs, &cells, &exits, 0.0)
+                    .unwrap();
+                let visits = (1..).zip(&exits).filter(|&(_, &w)| w > 0);
+                for ((visit, _), exit) in visits.zip(&batched) {
+                    for ((moves, cells), scores) in lines.iter().zip(&cells).zip(exit) {
+                        let record = replay(moves).unwrap().1;
+                        let alone = d.read_scores(&model, record, visit).unwrap();
+                        let expected = cells
+                            .iter()
+                            .map(|&cell| alone[usize::try_from(cell).unwrap()].to_bits())
+                            .collect::<Vec<_>>();
+                        let found = scores.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                        assert_eq!(found, expected, "{exits:?} {visit} {}", moves.len());
+                    }
+                }
+                let extrapolated = d
+                    .read_legal_scores(&model, &refs, &cells, &exits, 0.5)
+                    .unwrap();
+                let last = |scores: Vec<Vec<Vec<f32>>>| {
+                    let last = scores.last().unwrap().concat();
+                    last.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                };
+                let same = last(extrapolated) == last(batched);
+                assert_eq!(same, exits.len() == 1, "{exits:?}");
+            }
+            let [kept, free] = [true, false].map(|keep| {
+                let record = replay(&lines[1]).unwrap().1;
+                let roots = record.decisions.len();
+                let batch = pack(vec![record], roots).unwrap().unwrap();
+                let forward = d.forward(&model, batch, &deepest(main), keep, 0.0);
+                let logits = forward.unwrap().head.logits;
+                let scores = d.read_phase(&[logits]).unwrap().unwrap();
+                scores.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            });
+            assert_eq!(kept, free);
         });
     }
 }
