@@ -15,6 +15,8 @@ const EDGE: f64 = 0.000_25;
 const LINE: u64 = 4_096;
 // Two-sided 95% normal quantile.
 const Z95: f64 = 1.959_963_984_540_054;
+/// The most lines a MultiPV job may ask for.
+pub(super) const MAX_MULTIPV: u32 = 32;
 
 /// One search limit, sent as `go nodes N` or `go depth D`.
 #[derive(Debug, Clone, Copy)]
@@ -38,6 +40,20 @@ pub enum Job {
     /// Stockfish's move and score after UCI `moves` from the start
     /// position, searched in the hash and histories earlier jobs left.
     Oracle { moves: Vec<String>, nodes: u64 },
+    /// Stockfish's best `multipv` lines after UCI `moves` from the start
+    /// position, searched together at `nodes`.
+    MultiPv {
+        moves: Vec<String>,
+        nodes: u64,
+        multipv: u32,
+    },
+    /// The score of the legal move `mv` alone after UCI `moves` from the
+    /// start position, at `nodes` (`searchmoves`).
+    Search {
+        moves: Vec<String>,
+        nodes: u64,
+        mv: String,
+    },
 }
 
 /// The answer to one `Job`, same variant.
@@ -61,13 +77,22 @@ pub enum Answer {
         cp: i32,
         mate: Option<i32>,
     },
+    /// Up to `multipv` lines, best first: each line's first move and raw
+    /// score as in `Oracle`.
+    MultiPv {
+        lines: Vec<(String, i32, Option<i32>)>,
+    },
+    /// The raw score of the searched move as in `Oracle`.
+    Search { cp: i32, mate: Option<i32> },
 }
 
-/// One Stockfish process at Threads 1, Hash 1 and UCI_ShowWDL. Dropping it
-/// closes its input, which quits the engine, and waits for it to exit.
+/// One Stockfish process at Threads 1 and UCI_ShowWDL with its MultiPV
+/// setting. Dropping it closes its input, which quits the engine, and waits
+/// for it to exit.
 pub struct Stockfish {
     child: Child,
     output: BufReader<ChildStdout>,
+    multipv: u32,
 }
 
 impl Drop for Stockfish {
@@ -118,21 +143,27 @@ fn read_lines(stockfish: &mut Stockfish, last: &str) -> io::Result<Vec<String>> 
     }
 }
 
-/// Start Stockfish at `path` (a bare name searches PATH) and wait until it
-/// is ready.
-pub fn open_stockfish(path: &Path) -> io::Result<Stockfish> {
+/// Start Stockfish at `path` (a bare name searches PATH) with `hash` MB of
+/// hash and wait until it is ready.
+pub fn open_stockfish(path: &Path, hash: u32) -> io::Result<Stockfish> {
     let mut child = Command::new(path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
     let output = BufReader::new(child.stdout.take().expect("stdout is piped"));
-    let mut stockfish = Stockfish { child, output };
+    let mut stockfish = Stockfish {
+        child,
+        output,
+        multipv: 1,
+    };
     write_command(&mut stockfish, "uci\n")?;
     read_lines(&mut stockfish, "uciok")?;
     write_command(
         &mut stockfish,
-        "setoption name Threads value 1\nsetoption name Hash value 1\n\
-         setoption name UCI_ShowWDL value true\nisready\n",
+        &format!(
+            "setoption name Threads value 1\nsetoption name Hash value {hash}\n\
+             setoption name UCI_ShowWDL value true\nisready\n"
+        ),
     )?;
     read_lines(&mut stockfish, "readyok")?;
     return Ok(stockfish);
@@ -154,6 +185,59 @@ fn read_score(line: &str) -> Option<(i32, Option<i32>)> {
         ["mate", moves, ..] => Some((0, Some(moves.parse().ok()?))),
         _ => None,
     };
+}
+
+/// A raw score as bounded centipawns for the side to move: a mate in n
+/// moves for it is 2000 − 10·min(n, 50), a mate in n against it
+/// −2000 + 10·min(n, 50) (0 is mated now), else the centipawns clamped to
+/// ±1500. Mates past 50 moves count as 50 (±1500, level with the clamp).
+pub(super) fn score_cp(cp: i32, mate: Option<i32>) -> f64 {
+    let moves = |n: i32| f64::from(n.unsigned_abs().min(50));
+    return match mate {
+        Some(n) if n > 0 => 2000.0 - 10.0 * moves(n),
+        Some(n) => -2000.0 + 10.0 * moves(n),
+        None => f64::from(cp.clamp(-1500, 1500)),
+    };
+}
+
+// One `info` line with depth, multipv index, score and pv: the depth, the
+// index, whether the score is a bound, the first pv move, cp and mate.
+fn read_pv(line: &str) -> Option<(u32, u32, bool, String, i32, Option<i32>)> {
+    let words = line.split_whitespace().collect::<Vec<_>>();
+    let field = |name: &str| {
+        let at = words.iter().position(|word| *word == name)?;
+        return words.get(at.strict_add(1)).copied();
+    };
+    let depth = field("depth")?.parse().ok()?;
+    let index = field("multipv")?.parse().ok()?;
+    let mv = String::from(field("pv")?);
+    let (cp, mate) = read_score(line)?;
+    let bound = words.contains(&"lowerbound") || words.contains(&"upperbound");
+    return Some((depth, index, bound, mv, cp, mate));
+}
+
+// The MultiPV lines at the deepest depth where every index from 1 to the
+// largest printed has a line (Stockfish prints at most min(MultiPV, legal
+// moves)): per index the first line at that depth that is not a bound,
+// else its first bound line. The first lines of a depth are the block
+// Stockfish prints when the depth completes; a later block for that depth
+// is the stop print of the next one, where lines not yet searched keep
+// their old scores in a new order, so it could repeat a move and drop one.
+fn read_multipv(lines: &[String]) -> Option<Vec<(String, i32, Option<i32>)>> {
+    let pvs = lines
+        .iter()
+        .filter_map(|line| read_pv(line))
+        .collect::<Vec<_>>();
+    let m = pvs.iter().map(|pv| pv.1).max()?;
+    let at = |depth: u32, index: u32| pvs.iter().filter(move |pv| pv.0 == depth && pv.1 == index);
+    let complete = |depth: u32| (1..=m).all(|index| at(depth, index).next().is_some());
+    let depth = pvs.iter().map(|pv| pv.0).filter(|&d| complete(d)).max()?;
+    // min_by_key keeps the first of equal keys, and false sorts first.
+    let pick = |index: u32| {
+        let (.., mv, cp, mate) = at(depth, index).min_by_key(|pv| pv.2)?.clone();
+        return Some((mv, cp, mate));
+    };
+    return (1..=m).map(pick).collect();
 }
 
 // One `info` line with depth, nodes, score and wdl, else None.
@@ -185,6 +269,17 @@ fn read_info(line: &str, temperature: f64) -> Option<Answer> {
 }
 
 fn read_job(stockfish: &mut Stockfish, job: &Job, temperature: f64) -> io::Result<Answer> {
+    // Every other job searches one line, so the setting never leaks.
+    let multipv = match job {
+        Job::MultiPv { multipv, .. } => *multipv,
+        _ => 1,
+    };
+    if multipv != stockfish.multipv {
+        let set = format!("setoption name MultiPV value {multipv}\nisready\n");
+        write_command(stockfish, &set)?;
+        read_lines(stockfish, "readyok")?;
+        stockfish.multipv = multipv;
+    }
     // ucinewgame clears the hash and histories, about 12 ms. Only fresh
     // replies send it, so other answers depend on earlier jobs of the same
     // process: the hash only reorders a search, and the clear would cost
@@ -210,9 +305,15 @@ fn read_job(stockfish: &mut Stockfish, job: &Job, temperature: f64) -> io::Resul
                 moves.join(" ")
             )
         }
-        Job::Oracle { moves, nodes } => {
+        Job::Oracle { moves, nodes } | Job::MultiPv { moves, nodes, .. } => {
             format!(
                 "position startpos moves {}\ngo nodes {nodes}\n",
+                moves.join(" ")
+            )
+        }
+        Job::Search { moves, nodes, mv } => {
+            format!(
+                "position startpos moves {}\ngo nodes {nodes} searchmoves {mv}\n",
                 moves.join(" ")
             )
         }
@@ -237,18 +338,30 @@ fn read_job(stockfish: &mut Stockfish, job: &Job, temperature: f64) -> io::Resul
             .map(String::from)
             .ok_or_else(|| invalid("stockfish gave no move after bestmove"))
     };
+    let score = || {
+        scored()
+            .and_then(|line| read_score(line))
+            .ok_or_else(|| invalid("stockfish gave no info line with a score"))
+    };
     return match job {
         Job::Leaf { .. } => leaf(),
         Job::Reply { .. } => best().map(Answer::Reply),
         Job::Oracle { .. } => {
-            let (cp, mate) = scored()
-                .and_then(|line| read_score(line))
-                .ok_or_else(|| invalid("stockfish gave no info line with a score"))?;
+            let (cp, mate) = score()?;
             Ok(Answer::Oracle {
                 mv: best()?,
                 cp,
                 mate,
             })
+        }
+        Job::MultiPv { .. } => {
+            let lines = read_multipv(&lines)
+                .ok_or_else(|| invalid("stockfish gave no complete multipv depth"))?;
+            Ok(Answer::MultiPv { lines })
+        }
+        Job::Search { .. } => {
+            let (cp, mate) = score()?;
+            Ok(Answer::Search { cp, mate })
         }
     };
 }
@@ -363,6 +476,95 @@ mod tests {
     }
 
     #[test]
+    fn reads_multipv_lines() {
+        let line = |depth: u32, index: u32, score: &str, mv: &str| {
+            format!(
+                "info depth {depth} seldepth 9 multipv {index} score {score} wdl 0 1000 0 nodes 9 pv {mv} e7e5"
+            )
+        };
+        let lines = |rows: &[(u32, u32, &str, &str)]| {
+            let mut text = rows
+                .iter()
+                .map(|&(depth, index, score, mv)| line(depth, index, score, mv))
+                .collect::<Vec<_>>();
+            text.push(String::from("bestmove e2e4 ponder e7e5"));
+            return text;
+        };
+        let row = |mv: &str, cp: i32, mate: Option<i32>| (String::from(mv), cp, mate);
+        let three = [
+            (6, 1, "cp 30", "e2e4"),
+            (6, 2, "cp 20", "d2d4"),
+            (6, 3, "cp 10", "c2c4"),
+        ];
+        let deeper = [
+            (7, 1, "cp 25", "d2d4"),
+            (7, 2, "cp 22", "e2e4"),
+            (7, 3, "cp 5", "g1f3"),
+        ];
+        // Depth 8 stops after its first line; its stop print repeats d2d4
+        // at depth 7 and drops g1f3.
+        let stopped = [
+            (8, 1, "cp 24", "e2e4"),
+            (7, 2, "cp 25", "d2d4"),
+            (7, 3, "cp 10", "c2c4"),
+        ];
+        let bound = [
+            (8, 1, "cp 40 lowerbound", "e2e4"),
+            (8, 2, "cp 22", "d2d4"),
+            (8, 1, "cp 41", "c2c4"),
+            (8, 3, "mate -3 upperbound", "g1f3"),
+        ];
+        let at_six = vec![
+            row("e2e4", 30, None),
+            row("d2d4", 20, None),
+            row("c2c4", 10, None),
+        ];
+        for (rows, expected) in [
+            (three.to_vec(), Some(at_six.clone())),
+            (
+                [&three[..], &deeper, &stopped].concat(),
+                Some(vec![
+                    row("d2d4", 25, None),
+                    row("e2e4", 22, None),
+                    row("g1f3", 5, None),
+                ]),
+            ),
+            // m = 2, below the MultiPV setting; depth 7 lacks index 2.
+            (
+                [&three[..2], &deeper[..1]].concat(),
+                Some(at_six[..2].to_vec()),
+            ),
+            // A bound line only where its index has nothing else.
+            (
+                [&three[..], &bound].concat(),
+                Some(vec![
+                    row("c2c4", 41, None),
+                    row("d2d4", 22, None),
+                    row("g1f3", 0, Some(-3)),
+                ]),
+            ),
+            (Vec::new(), None),
+        ] {
+            assert_eq!(read_multipv(&lines(&rows)), expected, "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn maps_scores_to_centipawns() {
+        for (cp, mate, expected) in [
+            (0, Some(2), 1980.0),
+            (0, Some(80), 1500.0),
+            (0, Some(-3), -1970.0),
+            (0, Some(0), -2000.0),
+            (0, Some(i32::MIN), -1500.0),
+            (-1700, None, -1500.0),
+            (42, None, 42.0),
+        ] {
+            assert_eq!(score_cp(cp, mate), expected, "{cp} {mate:?}");
+        }
+    }
+
+    #[test]
     fn pentanomial() {
         for (counts, expected) in [
             ([10, 20, 40, 20, 10], Some((0.5, 0.0, 37.297_782_896_158_8))),
@@ -420,7 +622,7 @@ mod live_tests {
     #[test]
     #[ignore = "requires stockfish on PATH"]
     fn pool() {
-        let open = || open_stockfish(Path::new("stockfish")).unwrap();
+        let open = || open_stockfish(Path::new("stockfish"), 1).unwrap();
         let mut pool = [open(), open()];
         let mut jobs = leaves(Limit::Depth(1), 2 * POSITIONS.len());
         let moves = ["e2e4", "e7e5", "g1f3"].map(String::from).to_vec();
@@ -471,7 +673,7 @@ mod live_tests {
     #[test]
     #[ignore = "requires stockfish on PATH"]
     fn oracle() {
-        let mut pool = [open_stockfish(Path::new("stockfish")).unwrap()];
+        let mut pool = [open_stockfish(Path::new("stockfish"), 1).unwrap()];
         let lines = [
             "f2f3 e7e5 g2g4",
             "e2e4 e7e5 g1f3 d8h4 f3h4",
@@ -498,5 +700,72 @@ mod live_tests {
         };
         assert_eq!((mv.as_str(), *mate), ("d8h4", Some(1)));
         assert!(*down < -500 && *up > 500, "{answers:?}");
+    }
+
+    // After 3…Qh4 White wins the queen with f3h4. A MultiPV 6 search
+    // there, then a leaf of the same position, which would read the sixth
+    // line's score if MultiPV leaked; searches of f3h4 alone and a2a3
+    // alone; and after 3.Qxf7+ Black's one legal move as one line.
+    #[test]
+    #[ignore = "requires stockfish on PATH"]
+    fn multipv_and_search() {
+        let mut pool = [open_stockfish(Path::new("stockfish"), 32).unwrap()];
+        let moves = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        let hangs = moves("e2e4 e7e5 g1f3 d8h4");
+        let mut game = game::initial();
+        for text in &hangs {
+            let mv = game::parse_uci(&game, text).unwrap();
+            game::play(&mut game, mv).unwrap();
+        }
+        let search = |mv: &str| Job::Search {
+            moves: hangs.clone(),
+            nodes: 20_000,
+            mv: String::from(mv),
+        };
+        let jobs = [
+            Job::MultiPv {
+                moves: hangs.clone(),
+                nodes: 20_000,
+                multipv: 6,
+            },
+            Job::Leaf {
+                fen: game.board.to_string(),
+                limit: Limit::Nodes(20_000),
+            },
+            search("f3h4"),
+            search("a2a3"),
+            Job::MultiPv {
+                moves: moves("e2e4 e7e5 d1h5 b8c6 h5f7"),
+                nodes: 20_000,
+                multipv: 6,
+            },
+        ];
+        let answers = read_jobs(&mut pool, &jobs, TEMPERATURE).unwrap();
+        println!("{answers:?}");
+        let [
+            Answer::MultiPv { lines },
+            Answer::Leaf { expected, .. },
+            Answer::Search {
+                cp: win,
+                mate: None,
+            },
+            Answer::Search { cp: quiet, .. },
+            Answer::MultiPv { lines: forced },
+        ] = answers.as_slice()
+        else {
+            panic!("{answers:?}");
+        };
+        let mut seen = lines.iter().map(|line| line.0.clone()).collect::<Vec<_>>();
+        assert_eq!(seen[0], "f3h4");
+        assert!(lines[0].1 > 500 && lines[5].1 < 300, "{lines:?}");
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 6);
+        assert!(*expected > 0.8, "{expected}");
+        assert!(*win > 500 && *quiet < 300, "{win} {quiet}");
+        let [(reply, _, None)] = forced.as_slice() else {
+            panic!("{forced:?}");
+        };
+        assert_eq!(reply, "e8f7");
     }
 }

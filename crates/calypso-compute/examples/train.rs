@@ -43,25 +43,27 @@ fn run(args: &[OsString]) -> io::Result<()> {
         return Ok(());
     }
     let bad = ErrorKind::InvalidInput;
-    // `leaf-worker <address> token=T [sf=PATH] [pool=N]` dials an `xl rl` run
-    // with `worker_listen` on the CPU; `sf` must be the trainer's Stockfish 19
-    // build. The token is plaintext: reach the trainer through an SSH or SSM
+    // `leaf-worker <address> token=T [sf=PATH] [pool=N] [hash=MB]` dials an
+    // `xl rl` run with `worker_listen` on the CPU; `sf` must be the trainer's
+    // Stockfish 19 build and `hash` (default 1) its `sf_hash`, which the wire
+    // does not carry. The token is plaintext: reach the trainer through an SSH or SSM
     // tunnel or an allowlisted port, never an open 0.0.0.0.
     if let [cmd, address, rest @ ..] = args
         && cmd == "leaf-worker"
     {
-        let (mut token, mut sf, mut pool) = (None, Path::new("stockfish"), POOL);
+        let (mut token, mut sf, mut pool, mut hash) = (None, Path::new("stockfish"), POOL, 1);
         for arg in rest {
             match arg.to_str().ok_or(bad)?.split_once('=') {
                 Some(("token", t)) if token.is_none() && !t.is_empty() => token = Some(t),
                 Some(("sf", path)) => sf = Path::new(path),
                 Some(("pool", n)) => pool = n.parse().ok().filter(|&n| n > 0).ok_or(bad)?,
+                Some(("hash", n)) => hash = n.parse().ok().filter(|&n| n > 0).ok_or(bad)?,
                 _ => return Err(bad.into()),
             }
         }
         let address = address.to_str().ok_or(bad)?;
         let Err(error) =
-            calypso_compute::serve_leaves(address, token.ok_or(bad)?, sf, pool, |line| {
+            calypso_compute::serve_leaves(address, token.ok_or(bad)?, sf, pool, hash, |line| {
                 eprintln!("{line}");
             });
         return Err(error);
@@ -176,7 +178,27 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => None,
     };
-    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [hard_target=B] [q_listwise=B] [off_eps=X] [margin=X] [oracle_nodes=N] [min_kl=X] [keep_decided=F] [reversal_reweight=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [worker_listen=ADDR worker_token=T] [save_every=N] [replay=N] [seed=S]`
+    // `xl probe <state> <probe_file> [sf=PATH] [hash=MB] [pool=N]`
+    let probe = match args {
+        [cmd, action, _, _, rest @ ..] if cmd == "xl" && action == "probe" => {
+            let (mut sf, mut hash, mut pool) = (None, None, None);
+            for arg in rest {
+                match arg.to_str().ok_or(bad)?.split_once('=') {
+                    Some(("sf", path)) if sf.is_none() => sf = Some(Path::new(path)),
+                    Some(("hash", n)) if hash.is_none() => hash = Some(parse(n)?),
+                    Some(("pool", n)) if pool.is_none() => pool = Some(parse(n)?),
+                    _ => return Err(bad.into()),
+                }
+            }
+            Some((
+                sf.unwrap_or(Path::new("stockfish")),
+                hash.unwrap_or(1),
+                pool.unwrap_or(POOL),
+            ))
+        }
+        _ => None,
+    };
+    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [book_skip=N] [probe=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [hard_target=B] [q_listwise=B] [off_eps=X] [margin=X] [oracle_nodes=N] [multipv=N] [multipv_alpha=X] [multipv_eps=X] [multipv_tau=X] [multipv_hard=B] [min_kl=X] [keep_decided=F] [reversal_reweight=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [sf_hash=MB] [pool=N] [worker_listen=ADDR worker_token=T] [save_every=N] [replay=N] [seed=S]`
     let rl = match args {
         [cmd, action, _, _, rest @ ..] if cmd == "xl" && action == "rl" => {
             let mut knobs = calypso_compute::RlKnobs {
@@ -198,6 +220,11 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 off_eps: 0.05,
                 margin: 0.0,
                 oracle_nodes: 0,
+                multipv: 0,
+                multipv_alpha: 0.5,
+                multipv_eps: 0.05,
+                multipv_tau: 25.0,
+                multipv_hard: false,
                 min_kl: 0.01,
                 keep_decided: 0.2,
                 reversal_reweight: true,
@@ -207,13 +234,16 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 lg_after: 200,
                 sf_share: 0.15,
                 sf_nodes: vec![60, 120, 250],
+                sf_hash: 1,
                 pool: POOL,
                 worker: None,
                 save_every: 25,
                 replay: 1,
+                book_skip: 0,
                 seed: 0,
             };
             let (mut anchor, mut book, mut sf) = (None, Path::new(BOOK), Path::new("stockfish"));
+            let mut probe = None;
             let (mut listen, mut token) = (None, None);
             for arg in rest {
                 let text = arg.to_str().ok_or(bad)?;
@@ -223,6 +253,8 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     "reset_momentum" => knobs.reset_momentum = parse(value)?,
                     "max_updates" => knobs.max_updates = parse(value)?,
                     "book" => book = Path::new(value),
+                    "book_skip" => knobs.book_skip = parse(value)?,
+                    "probe" => probe = Some(Path::new(value)),
                     "games" => knobs.games = parse(value)?,
                     "rows" => knobs.rows = parse(value)?,
                     "pass" => knobs.pass = parse(value)?,
@@ -241,6 +273,11 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     "off_eps" => knobs.off_eps = parse(value)?,
                     "margin" => knobs.margin = parse(value)?,
                     "oracle_nodes" => knobs.oracle_nodes = parse(value)?,
+                    "multipv" => knobs.multipv = parse(value)?,
+                    "multipv_alpha" => knobs.multipv_alpha = parse(value)?,
+                    "multipv_eps" => knobs.multipv_eps = parse(value)?,
+                    "multipv_tau" => knobs.multipv_tau = parse(value)?,
+                    "multipv_hard" => knobs.multipv_hard = parse(value)?,
                     "min_kl" => knobs.min_kl = parse(value)?,
                     "keep_decided" => knobs.keep_decided = parse(value)?,
                     "reversal_reweight" => knobs.reversal_reweight = parse(value)?,
@@ -253,6 +290,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                         knobs.sf_nodes = value.split(',').map(parse).collect::<Result<_, _>>()?;
                     }
                     "sf" => sf = Path::new(value),
+                    "sf_hash" => knobs.sf_hash = parse(value)?,
                     "pool" => knobs.pool = parse(value)?,
                     "worker_listen" => listen = Some(String::from(value)),
                     "worker_token" => token = Some(String::from(value)),
@@ -267,7 +305,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 (Some(listen), Some(token)) => Some((listen, token)),
                 _ => return Err(bad.into()),
             };
-            Some((knobs, anchor, book, sf))
+            Some((knobs, anchor, book, probe, sf))
         }
         _ => None,
     };
@@ -278,6 +316,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
         [_, _, state, ..] if selfplay.is_some() => (state, None, None, None),
         [_, _, state, book, ..] if ladder.is_some() => (state, Some(book), None, None),
         [_, _, state, rundir, ..] if rl.is_some() => (state, Some(rundir), None, None),
+        [_, _, state, file, ..] if probe.is_some() => (state, Some(file), None, None),
         [_, state @ ..] if uci && state.len() <= 1 => {
             (state.first().unwrap_or(&seeded), None, None, None)
         }
@@ -463,16 +502,29 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     |line| eprintln!("{line}"),
                 );
             }
-            if let Some((knobs, anchor, book, sf)) = rl {
+            if let Some((knobs, anchor, book, probe, sf)) = rl {
                 return calypso_compute::read_write_rl(
                     &client,
                     sample,
                     anchor.unwrap_or(sample),
                     reserved.expect("run directory"),
                     book,
+                    probe,
                     sf,
                     &knobs,
                     micros,
+                    memory,
+                    |line| eprintln!("{line}"),
+                );
+            }
+            if let Some((sf, hash, pool)) = probe {
+                return calypso_compute::read_probe(
+                    &client,
+                    sample,
+                    reserved.expect("probe file"),
+                    sf,
+                    hash,
+                    pool,
                     memory,
                     |line| eprintln!("{line}"),
                 );

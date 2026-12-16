@@ -2,20 +2,23 @@
 //! which listens; the token travels as plaintext, so the trainer's port
 //! belongs behind a tunnel or an allowlist. Every frame is little-endian:
 //!
-//! - hello, worker to trainer: `CLW3`, token text, pool u32; the trainer
+//! - hello, worker to trainer: `CLW4`, token text, pool u32; the trainer
 //!   answers `OK\n` or closes;
 //! - request: temperature f64, count u32, then per job tag u8 0 (leaf: FEN
 //!   text, limit tag u8 0 nodes or 1 depth, limit u64), 1 (reply: moves
-//!   text joined by spaces, nodes u64, fresh u8 0 or 1) or 2 (oracle: moves
-//!   text, nodes u64);
+//!   text joined by spaces, nodes u64, fresh u8 0 or 1), 2 (oracle: moves
+//!   text, nodes u64), 3 (multipv: moves text, nodes u64, lines u32 from 1
+//!   to MAX_MULTIPV) or 4 (search: moves text, nodes u64, move text);
 //! - response: count u32, then per answer tag u8 0 (leaf: expected f64,
-//!   depth u32, nodes u64), 1 (reply: move text) or 2 (oracle: move text,
-//!   cp i32, mate flag u8 0 or 1, mate i32).
+//!   depth u32, nodes u64), 1 (reply: move text), 2 (oracle: move text,
+//!   score), 3 (multipv: count u32 from 1 to the job's lines, then per line
+//!   move text and score) or 4 (search: score), where a score is cp i32,
+//!   mate flag u8 0 or 1 and mate i32.
 //!
 //! Text is a length u32 and that many UTF-8 bytes. One frame at a time is in
 //! flight, so a reader buffered per frame loses nothing.
 
-use super::stockfish::{Answer, Job, Limit, open_stockfish, read_jobs};
+use super::stockfish::{Answer, Job, Limit, MAX_MULTIPV, open_stockfish, read_jobs};
 use std::convert::Infallible;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -23,7 +26,7 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
-const HELLO: &[u8; 4] = b"CLW3";
+const HELLO: &[u8; 4] = b"CLW4";
 const OK: &[u8; 3] = b"OK\n";
 // Corrupt bytes cannot make a frame allocate past these.
 const MAX_JOBS: u32 = 1 << 20;
@@ -120,6 +123,22 @@ fn write_jobs(out: &mut Vec<u8>, jobs: &[Job], temperature: f64) {
                 write_text(out, &moves.join(" "));
                 out.extend(nodes.to_le_bytes());
             }
+            Job::MultiPv {
+                moves,
+                nodes,
+                multipv,
+            } => {
+                out.push(3);
+                write_text(out, &moves.join(" "));
+                out.extend(nodes.to_le_bytes());
+                out.extend(multipv.to_le_bytes());
+            }
+            Job::Search { moves, nodes, mv } => {
+                out.push(4);
+                write_text(out, &moves.join(" "));
+                out.extend(nodes.to_le_bytes());
+                write_text(out, mv);
+            }
         }
     }
 }
@@ -146,6 +165,26 @@ fn read_job(input: &mut impl Read) -> io::Result<Job> {
         return Ok(Job::Oracle {
             moves: moves(),
             nodes,
+        });
+    }
+    if tag == 3 {
+        let nodes = read_u64(input)?;
+        let multipv = read_u32(input)?;
+        if !(1..=MAX_MULTIPV).contains(&multipv) {
+            return Err(invalid("unknown job"));
+        }
+        return Ok(Job::MultiPv {
+            moves: moves(),
+            nodes,
+            multipv,
+        });
+    }
+    if tag == 4 {
+        let nodes = read_u64(input)?;
+        return Ok(Job::Search {
+            moves: moves(),
+            nodes,
+            mv: read_text(input)?,
         });
     }
     let [limit] = read_word(input)?;
@@ -186,12 +225,38 @@ fn write_answers(out: &mut Vec<u8>, answers: &[Answer]) {
             Answer::Oracle { mv, cp, mate } => {
                 out.push(2);
                 write_text(out, mv);
-                out.extend(cp.to_le_bytes());
-                out.push(u8::from(mate.is_some()));
-                out.extend(mate.unwrap_or(0).to_le_bytes());
+                write_score(out, *cp, *mate);
+            }
+            Answer::MultiPv { lines } => {
+                out.push(3);
+                write_len(out, lines.len());
+                for (mv, cp, mate) in lines {
+                    write_text(out, mv);
+                    write_score(out, *cp, *mate);
+                }
+            }
+            Answer::Search { cp, mate } => {
+                out.push(4);
+                write_score(out, *cp, *mate);
             }
         }
     }
+}
+
+fn write_score(out: &mut Vec<u8>, cp: i32, mate: Option<i32>) {
+    out.extend(cp.to_le_bytes());
+    out.push(u8::from(mate.is_some()));
+    out.extend(mate.unwrap_or(0).to_le_bytes());
+}
+
+fn read_score(input: &mut impl Read) -> io::Result<(i32, Option<i32>)> {
+    let cp = read_i32(input)?;
+    let mate = match (read_word(input)?, read_i32(input)?) {
+        ([0], _) => None,
+        ([1], moves) => Some(moves),
+        _ => return Err(invalid("unknown mate flag")),
+    };
+    return Ok((cp, mate));
 }
 
 fn read_answer(input: &mut impl Read, job: &Job) -> io::Result<Answer> {
@@ -217,13 +282,32 @@ fn read_answer(input: &mut impl Read, job: &Job) -> io::Result<Answer> {
             if !legal_reply(moves, &mv) {
                 return Err(invalid("oracle move is not legal"));
             }
-            let cp = read_i32(input)?;
-            let mate = match (read_word(input)?, read_i32(input)?) {
-                ([0], _) => None,
-                ([1], moves) => Some(moves),
-                _ => return Err(invalid("unknown mate flag")),
-            };
+            let (cp, mate) = read_score(input)?;
             Ok(Answer::Oracle { mv, cp, mate })
+        }
+        (Job::MultiPv { moves, multipv, .. }, [3]) => {
+            let count = read_len(input, *multipv)?;
+            if count == 0 {
+                return Err(invalid("multipv answer has no lines"));
+            }
+            let lines = (0..count).map(|_| {
+                let mv = read_text(input)?;
+                if !legal_reply(moves, &mv) {
+                    return Err(invalid("multipv move is not legal"));
+                }
+                let (cp, mate) = read_score(input)?;
+                return Ok((mv, cp, mate));
+            });
+            Ok(Answer::MultiPv {
+                lines: lines.collect::<io::Result<_>>()?,
+            })
+        }
+        (Job::Search { moves, mv, .. }, [4]) => {
+            if !legal_reply(moves, mv) {
+                return Err(invalid("searched move is not legal"));
+            }
+            let (cp, mate) = read_score(input)?;
+            Ok(Answer::Search { cp, mate })
         }
         _ => Err(invalid("answer variant differs from its job")),
     };
@@ -386,8 +470,9 @@ fn serve(
     }
 }
 
-/// Runs `pool` Stockfish processes at `stockfish` as a leaf worker for the
-/// trainer at `address`, which must know `token`. Redials one second after
+/// Runs `pool` Stockfish processes at `stockfish` with `hash` MB of hash
+/// each as a leaf worker for the trainer at `address`, which must know
+/// `token`. Redials one second after
 /// a failed dial or a disconnect, with fresh processes after a disconnect,
 /// and tells `report` of each. Returns only when Stockfish fails to start.
 pub fn serve_leaves(
@@ -395,11 +480,12 @@ pub fn serve_leaves(
     token: &str,
     stockfish: &Path,
     pool: usize,
+    hash: u32,
     report: impl Fn(String),
 ) -> io::Result<Infallible> {
     let open = || {
         (0..pool)
-            .map(|_| open_stockfish(stockfish))
+            .map(|_| open_stockfish(stockfish, hash))
             .collect::<io::Result<Vec<_>>>()
     };
     let mut processes = open()?;
@@ -437,7 +523,7 @@ mod tests {
     }
 
     fn mixed(count: u32) -> Vec<Job> {
-        let job = |i: u32| match i % 4 {
+        let job = |i: u32| match i % 6 {
             0 => Job::Leaf {
                 fen: format!("fen {i}"),
                 limit: Limit::Nodes(u64::MAX - u64::from(i)),
@@ -451,9 +537,19 @@ mod tests {
                 nodes: u64::from(i),
                 fresh: i % 8 == 2,
             },
-            _ => Job::Oracle {
+            3 => Job::Oracle {
                 moves: line(i),
                 nodes: u64::MAX - u64::from(i),
+            },
+            4 => Job::MultiPv {
+                moves: line(i),
+                nodes: u64::from(i),
+                multipv: 1 + i % 3,
+            },
+            _ => Job::Search {
+                moves: line(i),
+                nodes: u64::from(i),
+                mv: String::from(["a2a3", "a7a6"][line(i).len() % 2]),
             },
         };
         return (0..count).map(job).collect();
@@ -475,6 +571,19 @@ mod tests {
                 mv: String::from(["a2a3", "a7a6"][moves.len() % 2]),
                 cp: -i32::try_from(nodes % 999).unwrap(),
                 mate: nodes.is_multiple_of(3).then_some(-2),
+            },
+            Job::MultiPv { moves, multipv, .. } => {
+                let replies = [["a2a3", "b2b3"], ["a7a6", "b7b6"]][moves.len() % 2];
+                let lines = replies.iter().zip(0..*multipv);
+                Answer::MultiPv {
+                    lines: lines
+                        .map(|(mv, n)| (String::from(*mv), -i32::try_from(n).unwrap(), None))
+                        .collect(),
+                }
+            }
+            Job::Search { nodes, .. } => Answer::Search {
+                cp: i32::try_from(*nodes).unwrap(),
+                mate: nodes.is_multiple_of(2).then_some(3),
             },
         };
         return jobs.iter().map(answer).collect();
@@ -525,6 +634,27 @@ mod tests {
         // Count, tag, "a2a3" and cp before the flag.
         let mut flag = a3.clone();
         flag[17] = 2;
+        // Black's two lines after e2e4 where White moves or one line is
+        // asked, and a search of Black's move where White moves.
+        let mut two = Vec::new();
+        write_answers(&mut two, &fake(&jobs[4..5], temperature));
+        let multipv = |moves: Vec<String>, multipv| {
+            return [Job::MultiPv {
+                moves,
+                nodes: 4,
+                multipv,
+            }];
+        };
+        let wrong_side = Job::Search {
+            moves: Vec::new(),
+            nodes: 5,
+            mv: String::from("a7a6"),
+        };
+        let mut searched = Vec::new();
+        write_answers(
+            &mut searched,
+            &fake(std::slice::from_ref(&wrong_side), temperature),
+        );
         for (bytes, jobs) in [
             (short, &jobs[..]),
             (&answers, &jobs[1..]),
@@ -532,6 +662,9 @@ mod tests {
             (&white, &black),
             (&a3, &after_e4),
             (&flag, &jobs[3..4]),
+            (&two, &multipv(Vec::new(), 2)),
+            (&two, &multipv(line(1), 1)),
+            (&searched, &[wrong_side]),
         ] {
             assert!(read_answers(&mut &bytes[..], jobs).is_err());
         }
