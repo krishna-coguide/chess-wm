@@ -173,7 +173,7 @@ pub(super) fn leaf_values(
         .collect::<Vec<_>>();
     let answers = stockfish(&jobs)?.into_iter().map(|answer| match answer {
         Answer::Leaf { expected, .. } => expected,
-        Answer::Reply(_) => unreachable!("leaf jobs answer leaves"),
+        Answer::Reply(_) | Answer::Oracle { .. } => unreachable!("leaf jobs answer leaves"),
     });
     return Ok(answers.collect());
 }

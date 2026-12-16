@@ -66,23 +66,28 @@ fn expand(
     return Ok(children);
 }
 
-// Node `i` after the legal `mv`. A forced ending or claimable draw is
-// exact: 1 or 0 for the root's mover winning or losing, else ½.
+// Node `i` after the legal `mv`, exact as `exact` gives it.
 fn child(roots: &[&Game], nodes: &[Node], i: usize, mv: Move) -> Node {
-    let us = roots[nodes[i].root].board.side();
     let mut game = nodes[i].game.clone();
     game::play(&mut game, mv).expect("legal moves play");
-    let value = outcome(&game).map(|end| match end.winner() {
-        Some(side) => f64::from(u8::from(side == us)),
-        None => 0.5,
-    });
     return Node {
+        value: exact(roots[nodes[i].root], &game),
         game,
         root: nodes[i].root,
         parent: i,
         mv,
-        value,
     };
+}
+
+/// The value of `game`, a position below `root`, when a forced ending or
+/// claimable draw makes it exact: 1 or 0 for the root's mover winning or
+/// losing, else ½.
+pub(super) fn exact(root: &Game, game: &Game) -> Option<f64> {
+    let us = root.board.side();
+    return outcome(game).map(|end| match end.winner() {
+        Some(side) => f64::from(u8::from(side == us)),
+        None => 0.5,
+    });
 }
 
 // Leaf values for every unfinished node of the last layer, then minimax up

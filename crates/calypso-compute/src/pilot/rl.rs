@@ -1,13 +1,14 @@
 //! RL Phase A driver (stage 2 design, 2-2): XL plays itself and Stockfish
 //! from book openings in lock step. Undecided own-move roots get micro-tree
-//! targets over a candidate set; rows wait for their game's result, and one
-//! learner update runs per `rows` kept rows.
+//! targets over a candidate set, or a verified Stockfish oracle move;
+//! rows wait for their game's result, and one learner update runs per
+//! `rows` kept rows.
 
 use super::ladder::{leaf_values, read_book, uci_moves};
 use super::learn::{Learn, LearnReport, Root, Sample, read_learner};
 use super::remote::{accept_workers, read_spread};
 use super::selfplay::{DEPTHS, PLY_CAP, argmax, outcome, sample, splitmix};
-use super::tree::{FOUR_PLY, TWO_PLY, choose, top, values};
+use super::tree::{FOUR_PLY, TWO_PLY, choose, exact, top, values};
 use super::*;
 use game::{Game, Move, Outcome};
 use std::collections::VecDeque;
@@ -95,6 +96,9 @@ pub struct RlKnobs {
     pub off_eps: f64,
     /// Q gain over the d1 argmax that a* needs to leave it, unless it mates.
     pub margin: f64,
+    /// Above 0, Stockfish at these nodes replaces the tree (`oracle`), and
+    /// π' is one-hot on a* as with `hard_target`.
+    pub oracle_nodes: u64,
     /// Rows whose target is closer than this KL (nats) to π_t are dropped.
     pub min_kl: f64,
     /// Keep rate of decided roots.
@@ -335,6 +339,61 @@ fn real_gap(scored: &[(f64, bool)], at: usize, margin: f64) -> bool {
     return at > 0 && (mates || value - scored[0].0 >= margin.max(REAL_GAP));
 }
 
+// The verified oracle at each root (DAgger), with `c0` its d1 argmax:
+// Stockfish's move at `nodes` and its value q for the mover. A move other
+// than `c0` replaces it when it mates now or q − q0 ≥ `margin`, where q0
+// is `c0`'s value: exact at a finished game or claimable draw, else 1 −
+// Stockfish's value at nodes/2 for the opponent after it. Per root the
+// replacing move, if any, and q.
+fn oracle(
+    roots: &[&Game],
+    c0: &[Move],
+    nodes: u64,
+    margin: f64,
+    stockfish: &mut impl FnMut(&[Job]) -> io::Result<Vec<Answer>>,
+) -> io::Result<Vec<(Option<Move>, f64)>> {
+    let jobs = roots
+        .iter()
+        .map(|game| Job::Oracle {
+            fen: game.board.to_string(),
+            nodes,
+        })
+        .collect::<Vec<_>>();
+    let (mut picks, mut verify) = (Vec::new(), Vec::new());
+    for ((&root, &c0), answer) in roots.iter().zip(c0).zip(stockfish(&jobs)?) {
+        let Answer::Oracle { mv, expected } = answer else {
+            unreachable!("oracle jobs answer oracles");
+        };
+        let r = picks.len();
+        picks.push((None, expected));
+        let mv = game::parse_uci(root, &mv).ok_or(ErrorKind::InvalidData)?;
+        let mut after = root.clone();
+        game::play(&mut after, mv).ok_or(ErrorKind::InvalidData)?;
+        if mv == c0 {
+            continue;
+        }
+        let mates = game::ending(&after).is_some_and(|end| end.winner().is_some());
+        let mut child = root.clone();
+        game::play(&mut child, c0).expect("C[0] is legal");
+        verify.push((r, mv, mates, exact(root, &child), child));
+    }
+    let open = verify
+        .iter()
+        .filter(|v| v.3.is_none())
+        .map(|v| &v.4)
+        .collect::<Vec<_>>();
+    let half = Limit::Nodes((nodes / 2).max(1));
+    let mut values = leaf_values(&open, half, stockfish)?.into_iter();
+    for (r, mv, mates, exact, _) in verify {
+        // The opponent moves after C[0], so its value flips.
+        let q0 = exact.unwrap_or_else(|| 1.0 - values.next().expect("a value per open child"));
+        if mates || picks[r].1 - q0 >= margin {
+            picks[r].0 = Some(mv);
+        }
+    }
+    return Ok(picks);
+}
+
 // KL(p‖q) in nats over the same legal cells.
 fn kl(p: &[f64], q: &[f64]) -> f64 {
     return p
@@ -429,7 +488,8 @@ fn scores(
 // mover depth, each group one forward with the d1 exit and its deepest.
 // Calypso plays at `play_tau` from the deepest exit. Its undecided roots
 // (max π_t ≤ FORCED) get Q over C from one tree call per tree depth, a*
-// and π' (one-hot on a* with `hard_target`); with `play_target` they play
+// and π' (one-hot on a* with `hard_target`), or with `oracle_nodes` a*
+// from `oracle` and a one-hot π'; with `play_target` they play
 // from π' at `play_tau` instead, and the row records that move. Then
 // decided roots keep at `keep_decided` and targets within `min_kl` drop.
 // Kept rows take the anchor's top REFERENCE cells from one forward.
@@ -505,52 +565,80 @@ fn step(
         }
     }
 
-    let four = found
-        .iter()
-        .map(|_| knobs.tree_ply == 4 || uniform(&mut generator.rng) < knobs.hard_ply4_frac)
-        .collect::<Vec<_>>();
     let mut scored = vec![Vec::new(); found.len()];
-    let mut d1 = |games: &[&Game], cells: &[Vec<u32>]| {
-        let mut d1 = scores(gpu, Call::Score(vec![1]), games, cells)?;
-        return Ok(d1.pop().expect("one exit"));
-    };
-    let mut leaf = |games: &[&Game]| match knobs.leaf {
-        Leaf::NnueDepth1 => leaf_values(games, Limit::Depth(1), stockfish),
-        Leaf::NnueDepth2 => leaf_values(games, Limit::Depth(2), stockfish),
-        Leaf::Material4 => Ok(games
-            .iter()
-            .map(|game| game::material_expected(game::material_qsearch(game)))
-            .collect()),
-    };
-    for (widths, ply4) in [(&TWO_PLY[1..], false), (&FOUR_PLY[1..], true)] {
-        let at = (0..found.len())
-            .filter(|&r| four[r] == ply4)
-            .collect::<Vec<_>>();
-        if at.is_empty() {
-            continue;
+    let verified = match knobs.oracle_nodes {
+        0 => None,
+        nodes => {
+            let roots = found
+                .iter()
+                .map(|f| &generator.live[f.i].game)
+                .collect::<Vec<_>>();
+            let c0 = found.iter().map(|f| f.moves[f.c[0]].0).collect::<Vec<_>>();
+            Some(oracle(&roots, &c0, nodes, knobs.margin, stockfish)?)
         }
-        let roots = at
+    };
+    if verified.is_none() {
+        let four = found
             .iter()
-            .map(|&r| &generator.live[found[r].i].game)
+            .map(|_| knobs.tree_ply == 4 || uniform(&mut generator.rng) < knobs.hard_ply4_frac)
             .collect::<Vec<_>>();
-        let moves = at
-            .iter()
-            .map(|&r| found[r].c.iter().map(|&a| found[r].moves[a].0).collect())
-            .collect::<Vec<Vec<Move>>>();
-        for (&r, v) in at
-            .iter()
-            .zip(values(&roots, &moves, widths, &mut d1, &mut leaf)?)
-        {
-            scored[r] = v;
+        let mut d1 = |games: &[&Game], cells: &[Vec<u32>]| {
+            let mut d1 = scores(gpu, Call::Score(vec![1]), games, cells)?;
+            return Ok(d1.pop().expect("one exit"));
+        };
+        let mut leaf = |games: &[&Game]| match knobs.leaf {
+            Leaf::NnueDepth1 => leaf_values(games, Limit::Depth(1), stockfish),
+            Leaf::NnueDepth2 => leaf_values(games, Limit::Depth(2), stockfish),
+            Leaf::Material4 => Ok(games
+                .iter()
+                .map(|game| game::material_expected(game::material_qsearch(game)))
+                .collect()),
+        };
+        for (widths, ply4) in [(&TWO_PLY[1..], false), (&FOUR_PLY[1..], true)] {
+            let at = (0..found.len())
+                .filter(|&r| four[r] == ply4)
+                .collect::<Vec<_>>();
+            if at.is_empty() {
+                continue;
+            }
+            let roots = at
+                .iter()
+                .map(|&r| &generator.live[found[r].i].game)
+                .collect::<Vec<_>>();
+            let moves = at
+                .iter()
+                .map(|&r| found[r].c.iter().map(|&a| found[r].moves[a].0).collect())
+                .collect::<Vec<Vec<Move>>>();
+            for (&r, v) in at
+                .iter()
+                .zip(values(&roots, &moves, widths, &mut d1, &mut leaf)?)
+            {
+                scored[r] = v;
+            }
         }
     }
 
+    let hard = knobs.hard_target || verified.is_some();
     let mut kept = Vec::new();
     for (r, (f, scored)) in found.iter_mut().zip(&scored).enumerate() {
         let q = scored.iter().map(|&(v, _)| v).collect::<Vec<_>>();
-        let pick = choose(scored, knobs.margin);
-        let star = f.c[pick];
-        if let Some(deep) = f.deep {
+        let (star, real, value) = match &verified {
+            Some(verified) => match verified[r] {
+                (Some(mv), value) => {
+                    let at = f.moves.iter().position(|&(m, _)| m == mv);
+                    (at.expect("the oracle's move is legal"), true, value)
+                }
+                (None, value) => (f.c[0], false, value),
+            },
+            None => {
+                let pick = choose(scored, knobs.margin);
+                let value = q.iter().copied().fold(f64::MIN, f64::max);
+                (f.c[pick], real_gap(scored, pick, knobs.margin), value)
+            }
+        };
+        if let Some(deep) = f.deep
+            && verified.is_none()
+        {
             generator.gauged = generator.gauged.strict_add(1);
             let at =
                 f.c.iter()
@@ -564,7 +652,7 @@ fn step(
                 );
             }
         }
-        let (pt, divergence) = match (knobs.hard_target, knobs.q_listwise) {
+        let (pt, divergence) = match (hard, knobs.q_listwise) {
             (true, _) => {
                 let mut pt = vec![0.0; f.pi.len()];
                 pt[star] = 1.0;
@@ -579,7 +667,6 @@ fn step(
             f.played = play(&logs, &f.cells, knobs.play_tau, &mut generator.rng);
             plays[f.at].1 = f.moves[f.played].0;
         }
-        let value = q.iter().copied().fold(f64::MIN, f64::max);
         if (value - 0.5).abs() > DECIDED && uniform(&mut generator.rng) >= knobs.keep_decided {
             continue;
         }
@@ -590,7 +677,7 @@ fn step(
                 star == f.c[0],
                 f.deep.map(|d| d == star),
             );
-            if real_gap(scored, pick, knobs.margin) {
+            if real {
                 agree(&mut generator.real, true, f.deep.map(|d| d == star));
             }
             kept.push((r, pt, star));
@@ -618,7 +705,7 @@ fn step(
             let live = &mut generator.live[f.i];
             let root = Root {
                 slot: u32::try_from(live.game.events.len()).expect("plies fit in u32"),
-                target: match knobs.hard_target {
+                target: match hard {
                     true => vec![(f.cells[star], 1.0)],
                     false => f
                         .cells
@@ -927,6 +1014,7 @@ mod tests {
             q_listwise: false,
             off_eps: 0.05,
             margin: 0.0,
+            oracle_nodes: 0,
             min_kl: 0.01,
             keep_decided: 0.2,
             reversal_reweight: true,
@@ -1209,7 +1297,7 @@ mod tests {
                     let legal = game::legal_moves(&game);
                     Answer::Reply(legal[legal.len() / 2].to_string())
                 }
-                Job::Leaf { .. } => panic!("depth 1 leaves only"),
+                _ => panic!("depth 1 leaves and replies only"),
             });
             return Ok(answers.collect());
         };
@@ -1425,6 +1513,17 @@ mod tests {
                 Some((1, false)),
                 [1, 0, 0],
             ),
+            // The oracle plays e2e4 at `e4`; a2a3 leaves 0.4 for Black, so
+            // e2e4 is a* and π' is one-hot without `hard_target`.
+            (
+                0.7,
+                RlKnobs {
+                    oracle_nodes: 1000,
+                    ..base()
+                },
+                Some((1, true)),
+                [0, 0, 0],
+            ),
         ];
         for (e4, knobs, expected, agree) in cases {
             let mut gpu = |call: Call, games: &[&Game], cells: &[Vec<u32>]| {
@@ -1443,8 +1542,15 @@ mod tests {
             };
             let mut stockfish = |jobs: &[Job]| {
                 let answers = jobs.iter().map(|job| {
-                    let Job::Leaf { fen, .. } = job else {
-                        panic!("leaves only");
+                    let fen = match job {
+                        Job::Oracle { .. } => {
+                            return Answer::Oracle {
+                                mv: String::from("e2e4"),
+                                expected: e4,
+                            };
+                        }
+                        Job::Leaf { fen, .. } => fen,
+                        Job::Reply { .. } => panic!("no replies"),
                     };
                     let expected = if fen.split('/').nth(4) == Some("4P3") {
                         e4
@@ -1496,6 +1602,82 @@ mod tests {
             }
             assert_eq!(generator.agree, agree, "{e4}");
         }
+    }
+
+    #[test]
+    fn oracle_verifies_its_move() {
+        let at = |fen| game::from_fen(fen).unwrap();
+        // Root, C[0], the oracle's move and value, the opponent's value after
+        // C[0] (None: exact, so no leaf) and whether the oracle's move is a*.
+        let rows = [
+            // C[0] hangs a queen: q0 = 1 − 0.95.
+            (game::initial(), "a2a3", "e2e4", 0.55, Some(0.95), true),
+            // A tie within the margin: q0 = 0.51.
+            (replay("e2e4"), "a7a6", "e7e5", 0.52, Some(0.49), false),
+            // C[0] mates now: q0 = 1 exactly.
+            (
+                at("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1"),
+                "a1a8",
+                "g1f1",
+                0.9,
+                None,
+                false,
+            ),
+            // The oracle mates now, though C[0] wins as much.
+            (
+                at("6k1/5ppp/8/8/8/8/8/1R4K1 w - - 0 1"),
+                "g1f1",
+                "b1b8",
+                1.0,
+                Some(0.0),
+                true,
+            ),
+            // The oracle agrees with C[0].
+            (replay("d2d4"), "d7d5", "d7d5", 0.5, None, false),
+        ];
+        let after = |root: &Game, text| {
+            let mut game = root.clone();
+            game::play(&mut game, game::parse_uci(root, text).unwrap()).unwrap();
+            return game.board.to_string();
+        };
+        let mut leaves = 0u32;
+        let mut stockfish = |jobs: &[Job]| {
+            let answers = jobs.iter().map(|job| match job {
+                Job::Oracle { fen, nodes: 1000 } => {
+                    let row = rows.iter().find(|row| row.0.board.to_string() == *fen);
+                    let (_, _, mv, expected, ..) = row.unwrap();
+                    Answer::Oracle {
+                        mv: String::from(*mv),
+                        expected: *expected,
+                    }
+                }
+                Job::Leaf {
+                    fen,
+                    limit: Limit::Nodes(500),
+                } => {
+                    leaves = leaves.strict_add(1);
+                    let row = rows.iter().find(|row| after(&row.0, row.1) == *fen);
+                    Answer::Leaf {
+                        expected: row.unwrap().4.unwrap(),
+                        depth: 1,
+                        nodes: 500,
+                    }
+                }
+                _ => panic!("oracles at 1000 nodes and leaves at 500 only"),
+            });
+            return Ok(answers.collect());
+        };
+        let roots = rows.iter().map(|row| &row.0).collect::<Vec<_>>();
+        let c0 = rows
+            .iter()
+            .map(|row| game::parse_uci(&row.0, row.1).unwrap())
+            .collect::<Vec<_>>();
+        let picks = oracle(&roots, &c0, 1000, 0.015, &mut stockfish).unwrap();
+        for (row, pick) in rows.iter().zip(picks) {
+            let star = row.5.then(|| game::parse_uci(&row.0, row.2).unwrap());
+            assert_eq!(pick, (star, row.3), "{}", row.0.board);
+        }
+        assert_eq!(leaves, 3);
     }
 
     #[test]
@@ -1618,6 +1800,7 @@ mod tests {
                     let legal = game::legal_moves(&replay(&moves.join(" ")));
                     Answer::Reply(legal[legal.len() / 2].to_string())
                 }
+                Job::Oracle { .. } => panic!("no oracle by default"),
             });
             return Ok(answers.collect());
         };

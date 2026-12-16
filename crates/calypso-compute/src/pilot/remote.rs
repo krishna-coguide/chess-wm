@@ -2,13 +2,14 @@
 //! which listens; the token travels as plaintext, so the trainer's port
 //! belongs behind a tunnel or an allowlist. Every frame is little-endian:
 //!
-//! - hello, worker to trainer: `CLW1`, token text, pool u32; the trainer
+//! - hello, worker to trainer: `CLW2`, token text, pool u32; the trainer
 //!   answers `OK\n` or closes;
 //! - request: temperature f64, count u32, then per job tag u8 0 (leaf: FEN
-//!   text, limit tag u8 0 nodes or 1 depth, limit u64) or 1 (reply: moves
-//!   text joined by spaces, nodes u64);
+//!   text, limit tag u8 0 nodes or 1 depth, limit u64), 1 (reply: moves
+//!   text joined by spaces, nodes u64) or 2 (oracle: FEN text, nodes u64);
 //! - response: count u32, then per answer tag u8 0 (leaf: expected f64,
-//!   depth u32, nodes u64) or 1 (reply: move text).
+//!   depth u32, nodes u64), 1 (reply: move text) or 2 (oracle: expected
+//!   f64, move text).
 //!
 //! Text is a length u32 and that many UTF-8 bytes. One frame at a time is in
 //! flight, so a reader buffered per frame loses nothing.
@@ -21,7 +22,7 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
-const HELLO: &[u8; 4] = b"CLW1";
+const HELLO: &[u8; 4] = b"CLW2";
 const OK: &[u8; 3] = b"OK\n";
 // Corrupt bytes cannot make a frame allocate past these.
 const MAX_JOBS: u32 = 1 << 20;
@@ -104,6 +105,11 @@ fn write_jobs(out: &mut Vec<u8>, jobs: &[Job], temperature: f64) {
                 write_text(out, &moves.join(" "));
                 out.extend(nodes.to_le_bytes());
             }
+            Job::Oracle { fen, nodes } => {
+                out.push(2);
+                write_text(out, fen);
+                out.extend(nodes.to_le_bytes());
+            }
         }
     }
 }
@@ -115,6 +121,10 @@ fn read_job(input: &mut impl Read) -> io::Result<Job> {
         let moves = text.split_whitespace().map(String::from).collect();
         let nodes = read_u64(input)?;
         return Ok(Job::Reply { moves, nodes });
+    }
+    if tag == 2 {
+        let nodes = read_u64(input)?;
+        return Ok(Job::Oracle { fen: text, nodes });
     }
     let [limit] = read_word(input)?;
     let value = read_u64(input)?;
@@ -151,6 +161,11 @@ fn write_answers(out: &mut Vec<u8>, answers: &[Answer]) {
                 out.push(1);
                 write_text(out, text);
             }
+            Answer::Oracle { mv, expected } => {
+                out.push(2);
+                out.extend(expected.to_le_bytes());
+                write_text(out, mv);
+            }
         }
     }
 }
@@ -158,10 +173,7 @@ fn write_answers(out: &mut Vec<u8>, answers: &[Answer]) {
 fn read_answer(input: &mut impl Read, job: &Job) -> io::Result<Answer> {
     return match (job, read_word(input)?) {
         (Job::Leaf { .. }, [0]) => {
-            let expected = f64::from_le_bytes(read_word(input)?);
-            if !(0.0..=1.0).contains(&expected) {
-                return Err(invalid("leaf value is outside [0, 1]"));
-            }
+            let expected = read_expected(input)?;
             let depth = read_u32(input)?;
             Ok(Answer::Leaf {
                 expected,
@@ -176,8 +188,35 @@ fn read_answer(input: &mut impl Read, job: &Job) -> io::Result<Answer> {
             }
             Ok(Answer::Reply(reply))
         }
+        (Job::Oracle { fen, .. }, [2]) => {
+            let expected = read_expected(input)?;
+            let mv = read_text(input)?;
+            if !legal_at(fen, &mv) {
+                return Err(invalid("oracle move is not legal"));
+            }
+            Ok(Answer::Oracle { mv, expected })
+        }
         _ => Err(invalid("answer variant differs from its job")),
     };
+}
+
+// Also refuses NaN.
+fn read_expected(input: &mut impl Read) -> io::Result<f64> {
+    let expected = f64::from_le_bytes(read_word(input)?);
+    if !(0.0..=1.0).contains(&expected) {
+        return Err(invalid("value is outside [0, 1]"));
+    }
+    return Ok(expected);
+}
+
+// Whether `text` is a legal move at `fen`.
+fn legal_at(fen: &str, text: &str) -> bool {
+    let Some(mut game) = game::from_fen(fen) else {
+        return false;
+    };
+    return game::parse_uci(&game, text)
+        .and_then(|mv| game::play(&mut game, mv))
+        .is_some();
 }
 
 // Whether `reply` is a legal move after the UCI `moves` from the start.
@@ -372,9 +411,10 @@ mod tests {
 
     const TOKEN: &str = "secret";
     const LINE: [&str; 3] = ["e2e4", "e7e5", "g1f3"];
+    const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
     fn mixed(count: u32) -> Vec<Job> {
-        let job = |i: u32| match i % 3 {
+        let job = |i: u32| match i % 4 {
             0 => Job::Leaf {
                 fen: format!("fen {i}"),
                 limit: Limit::Nodes(u64::MAX - u64::from(i)),
@@ -383,13 +423,17 @@ mod tests {
                 fen: String::new(),
                 limit: Limit::Depth(u32::MAX - i),
             },
-            _ => Job::Reply {
+            2 => Job::Reply {
                 moves: LINE
                     .iter()
-                    .take(usize::try_from(i % 4).unwrap())
+                    .take(usize::try_from(i % 3).unwrap())
                     .map(|m| String::from(*m))
                     .collect(),
                 nodes: u64::from(i),
+            },
+            _ => Job::Oracle {
+                fen: String::from(START),
+                nodes: u64::MAX - u64::from(i),
             },
         };
         return (0..count).map(job).collect();
@@ -407,6 +451,10 @@ mod tests {
                 Answer::Reply(String::from("a2a3"))
             }
             Job::Reply { .. } => Answer::Reply(String::from("a7a6")),
+            Job::Oracle { nodes, .. } => Answer::Oracle {
+                mv: String::from("a2a3"),
+                expected: 1.0 / (1.0 + temperature + f64::from(u32::try_from(nodes % 7).unwrap())),
+            },
         };
         return jobs.iter().map(answer).collect();
     }
@@ -429,8 +477,9 @@ mod tests {
         write_answers(&mut again, &read);
         assert_eq!(again, answers);
 
-        // A short frame, a count mismatch, answers of the wrong variants and
-        // White's reply where Black moves.
+        // A short frame, a count mismatch, answers of the wrong variants,
+        // White's reply where Black moves and an oracle's move where it is
+        // illegal.
         let mut reversed = mixed(9);
         reversed.reverse();
         let short = &answers[..answers.len() - 1];
@@ -444,20 +493,27 @@ mod tests {
             moves: vec![String::from(LINE[0])],
             nodes: 1,
         }];
+        let mut a3 = Vec::new();
+        write_answers(&mut a3, &fake(&jobs[3..4], temperature));
+        let pawnless = [Job::Oracle {
+            fen: String::from("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1"),
+            nodes: 1,
+        }];
         for (bytes, jobs) in [
             (short, &jobs[..]),
             (&answers, &jobs[1..]),
             (&answers, &reversed),
             (&white, &black),
+            (&a3, &pawnless),
         ] {
             assert!(read_answers(&mut &bytes[..], jobs).is_err());
         }
     }
 
-    // A worker with the wrong token is refused. The right one is picked up
-    // by `read_spread`, takes 3/4 of the jobs, fails its first batch, which
-    // then runs locally, and serves a later batch after it redials. Every
-    // batch matches the local answers.
+    // A worker with the wrong token or an older hello is refused. The right
+    // one is picked up by `read_spread`, takes 3/4 of the jobs, fails its
+    // first batch, which then runs locally, and serves a later batch after
+    // it redials. Every batch matches the local answers.
     #[test]
     fn workers_serve_and_fall_back() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -474,6 +530,12 @@ mod tests {
             scope.spawn(move || accept_workers(&listener, TOKEN, &stopped, &connected));
             let refused = TcpStream::connect(address).unwrap();
             assert!(serve(&refused, "wrong", 3, |jobs, t| Ok(fake(jobs, t))).is_err());
+            let mut old = TcpStream::connect(address).unwrap();
+            let mut hello = Vec::from(*b"CLW1");
+            write_text(&mut hello, TOKEN);
+            write_len(&mut hello, 3);
+            old.write_all(&hello).unwrap();
+            assert!(read_word::<3>(&mut old).is_err());
             scope.spawn(|| {
                 for round in 0..2 {
                     let stream = TcpStream::connect(address).unwrap();
@@ -504,7 +566,7 @@ mod tests {
             }
             drop(stop);
         });
-        // Refused, connected, dropped and connected again.
-        assert_eq!(lines.into_inner().len(), 4);
+        // Refused twice, connected, dropped and connected again.
+        assert_eq!(lines.into_inner().len(), 5);
     }
 }
