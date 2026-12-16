@@ -5,12 +5,15 @@
 
 use super::ladder::{leaf_values, read_book, uci_moves};
 use super::learn::{Learn, LearnReport, Root, Sample, read_learner};
+use super::remote::{accept_workers, read_spread};
 use super::selfplay::{DEPTHS, PLY_CAP, argmax, outcome, sample, splitmix};
 use super::tree::{FOUR_PLY, TWO_PLY, choose, top, values};
 use super::*;
 use game::{Game, Move, Outcome};
 use std::collections::VecDeque;
+use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::mpsc;
 
 // A root whose top legal d1 probability is above this is nearly forced.
 const FORCED: f64 = 0.97;
@@ -108,6 +111,9 @@ pub struct RlKnobs {
     pub sf_nodes: Vec<u64>,
     /// Stockfish processes.
     pub pool: usize,
+    /// The address to accept a remote leaf worker on (`remote.rs`) and the
+    /// token it must send.
+    pub worker: Option<(String, String)>,
     /// Updates between saves; 0 saves only at `max_updates`.
     pub save_every: u32,
     /// Batches each generation round trains on: the fresh one, then the
@@ -771,7 +777,8 @@ fn train(
 /// the frozen version 5 `anchor` as the reference, both only read. Plays
 /// `knobs.games` games in lock step from seeded openings of the PGN `book`
 /// against itself and Stockfish at `stockfish`, which runs as `knobs.pool`
-/// processes for its moves and the tree's leaves. Creates `rundir`, which
+/// processes for its moves and the tree's leaves, in parallel with a remote
+/// leaf worker that connects to `knobs.worker`. Creates `rundir`, which
 /// must not exist, with `rl.csv` (one line per update) and saves in
 /// `<update>/state`. Returns the last line. The caller owns and drains the
 /// client and supplies a microsecond clock.
@@ -807,10 +814,20 @@ pub fn read_write_rl(
         && knobs.replay > 0
         && !knobs.sf_nodes.is_empty()
         && !knobs.sf_nodes.contains(&0)
+        && knobs
+            .worker
+            .as_ref()
+            .is_none_or(|(_, token)| !token.is_empty())
         && (knobs.max_updates > 0 || knobs.save_every > 0);
     if !valid {
         return Err(ErrorKind::InvalidInput.into());
     }
+    let listen = |(address, _): &(String, String)| {
+        let listener = TcpListener::bind(address)?;
+        listener.set_nonblocking(true)?;
+        Ok::<_, io::Error>(listener)
+    };
+    let listener = knobs.worker.as_ref().map(listen).transpose()?;
     let openings = read_book(&std::fs::read_to_string(book)?).ok_or(ErrorKind::InvalidData)?;
     if openings.is_empty() {
         return Err(ErrorKind::InvalidInput.into());
@@ -857,12 +874,32 @@ pub fn read_write_rl(
     let mut processes = (0..knobs.pool)
         .map(|_| open_stockfish(stockfish))
         .collect::<io::Result<Vec<_>>>()?;
-    let mut jobs = |jobs: &[Job]| read_jobs(&mut processes, jobs, TEMPERATURE);
     std::fs::create_dir(rundir)?;
     let mut csv = File::create_new(rundir.join("rl.csv"))?;
-    return train(
-        knobs, &openings, rundir, &mut csv, &mut gpu, &mut jobs, &clock, &report,
-    );
+    return std::thread::scope(|scope| {
+        let (connected, remotes) = mpsc::channel();
+        // Dropped on return or unwind, which stops the accept loop before
+        // the scope joins it.
+        let (_stop, stopped) = mpsc::channel();
+        if let (Some(listener), Some((_, token))) = (listener, &knobs.worker) {
+            scope.spawn(move || accept_workers(&listener, token, &stopped, &connected));
+        }
+        let mut remote = None;
+        let mut jobs = |jobs: &[Job]| {
+            read_spread(
+                &mut remote,
+                &remotes,
+                jobs,
+                TEMPERATURE,
+                knobs.pool,
+                |jobs, t| read_jobs(&mut processes, jobs, t),
+                &report,
+            )
+        };
+        train(
+            knobs, &openings, rundir, &mut csv, &mut gpu, &mut jobs, &clock, &report,
+        )
+    });
 }
 
 #[cfg(test)]
@@ -900,6 +937,7 @@ mod tests {
             sf_share: 0.5,
             sf_nodes: vec![60, 120, 250],
             pool: 1,
+            worker: None,
             save_every: 0,
             replay: 1,
             seed: 5,
