@@ -25,7 +25,7 @@ const DECAY: f64 = 0.99;
 // Book positions of the anchor KL probe, read every PROBE_EVERY updates.
 const PROBE: usize = 1024;
 const PROBE_EVERY: u32 = 25;
-const HEADER: &str = "update,wall_s,kept_rows,keep_frac,targets_per_h,target_ce,kl_16724,entropy_d1,entropy_d2,entropy_d3,entropy_d4,flip_pct,skipped,d4_vs_d1,visit_rms,lg_state,probe_kl";
+const HEADER: &str = "update,wall_s,kept_rows,keep_frac,targets_per_h,target_ce,kl_16724,entropy_d1,entropy_d2,entropy_d3,entropy_d4,flip_pct,skipped,d4_vs_d1,d4_d1_disagree,visit_rms,lg_state,probe_kl";
 
 /// The value of a tree leaf for its side to move.
 #[derive(Clone, Copy)]
@@ -107,11 +107,12 @@ enum Done {
 }
 
 // One live game: Calypso's visit depth per side (White first), 0 for the
-// side Stockfish plays at `nodes`, and its kept roots with their depths.
+// side Stockfish plays at `nodes` (None in self-play), and its kept roots
+// with their depths.
 struct Live {
     game: Game,
     depths: [usize; 2],
-    nodes: u64,
+    nodes: Option<u64>,
     rows: Vec<(Root, usize)>,
 }
 
@@ -120,8 +121,8 @@ struct Live {
 type Baseline = [[[f64; 4]; 2]; 2];
 
 // Live games, baselines and the finished samples with their row count;
-// since the last update, the roots treed and kept and the summed Q gap of
-// d4 roots whose d4 and d1 argmaxes differ with its count.
+// since the last update, the roots treed and kept, the d4 roots treed and
+// the summed Q gap of those whose d4 and d1 argmaxes differ with its count.
 struct Gen {
     live: Vec<Live>,
     baseline: Baseline,
@@ -130,6 +131,7 @@ struct Gen {
     rows: usize,
     roots: u32,
     kept: u32,
+    gauged: u32,
     gap: (f64, u32),
 }
 
@@ -164,10 +166,10 @@ fn fresh(openings: &[Game], knobs: &RlKnobs, rng: &mut u64) -> Live {
     let game = openings[below(openings.len(), rng)].clone();
     let word = u32::try_from(splitmix(rng) >> 32).expect("the high half fits in u32");
     let mut depths = [0, 1].map(|side| draw(word, side, &DEPTHS));
-    let mut nodes = 0;
+    let mut nodes = None;
     if uniform(rng) < knobs.sf_share {
         depths[below(2, rng)] = 0;
-        nodes = knobs.sf_nodes[below(knobs.sf_nodes.len(), rng)];
+        nodes = Some(knobs.sf_nodes[below(knobs.sf_nodes.len(), rng)]);
     }
     return Live {
         game,
@@ -206,7 +208,8 @@ fn best(p: &[f64], cells: &[u32]) -> usize {
 }
 
 // The candidate set C: the top `k` legal indices by d1 score, then the
-// played index and, at depth 4, the d4 and d1 argmaxes, each once.
+// played index and, at depth 4, the d4 argmax, each once (the d1 argmax
+// leads the top k).
 fn candidates(
     d1: &[f32],
     cells: &[u32],
@@ -215,10 +218,7 @@ fn candidates(
     deep: Option<usize>,
 ) -> Vec<usize> {
     let mut c = top(d1, cells, k);
-    for i in [Some(played), deep, deep.map(|_| argmax(d1, cells))]
-        .into_iter()
-        .flatten()
-    {
+    for i in [Some(played), deep].into_iter().flatten() {
         if !c.contains(&i) {
             c.push(i);
         }
@@ -267,7 +267,7 @@ fn finish(live: Live, end: Option<Outcome>, baseline: &mut Baseline) -> Sample {
         let winner = end.and_then(|o| o.winner());
         return winner.map_or(0.5, |w| f64::from(u8::from((w == white) == (side == 0))));
     };
-    let kind = usize::from(live.nodes > 0);
+    let kind = usize::from(live.nodes.is_some());
     let roots = live
         .rows
         .into_iter()
@@ -347,7 +347,9 @@ fn step(
         .iter()
         .map(|&i| Job::Reply {
             moves: uci_moves(&generator.live[i].game),
-            nodes: generator.live[i].nodes,
+            nodes: generator.live[i]
+                .nodes
+                .expect("Stockfish plays at its nodes"),
         })
         .collect::<Vec<_>>();
     for (&i, answer) in theirs.iter().zip(stockfish(&jobs)?) {
@@ -444,6 +446,7 @@ fn step(
     let mut kept = Vec::new();
     for (r, (f, q)) in found.iter().zip(&q).enumerate() {
         if let Some(deep) = f.deep {
+            generator.gauged = generator.gauged.strict_add(1);
             let at =
                 f.c.iter()
                     .position(|&a| a == deep)
@@ -549,6 +552,7 @@ fn train(
         rows: 0,
         roots: 0,
         kept: 0,
+        gauged: 0,
         gap: (0.0, 0),
     };
     let ratio = |n: f64, d: f64| if d > 0.0 { n / d } else { 0.0 };
@@ -585,7 +589,7 @@ fn train(
         let rows = r.rows as f64;
         let [e1, e2, e3, e4] = r.entropy;
         let line = format!(
-            "{update},{:.1},{},{:.4},{:.0},{:.6},{:.6},{e1:.4},{e2:.4},{e3:.4},{e4:.4},{:.4},{},{:.6},{:.6},{},{probe_kl}",
+            "{update},{:.1},{},{:.4},{:.0},{:.6},{:.6},{e1:.4},{e2:.4},{e3:.4},{e4:.4},{:.4},{},{:.6},{:.4},{:.6},{},{probe_kl}",
             now.saturating_sub(start) as f64 / 1e6,
             r.rows,
             ratio(f64::from(generator.kept), f64::from(generator.roots)),
@@ -595,6 +599,7 @@ fn train(
             r.flip_pct,
             u8::from(r.skipped),
             ratio(generator.gap.0, f64::from(generator.gap.1)),
+            ratio(f64::from(generator.gap.1), f64::from(generator.gauged)),
             r.visit_rms,
             r.lg_state.as_str(),
         );
@@ -605,8 +610,9 @@ fn train(
             generator.rows,
             generator.roots,
             generator.kept,
+            generator.gauged,
             generator.gap,
-        ) = (0, 0, 0, (0.0, 0));
+        ) = (0, 0, 0, 0, (0.0, 0));
         if last {
             return Ok(line);
         }
@@ -644,7 +650,8 @@ pub fn read_write_rl(
         && share.contains(&knobs.sf_share)
         && knobs.eta.is_finite()
         && !knobs.sf_nodes.is_empty()
-        && !knobs.sf_nodes.contains(&0);
+        && !knobs.sf_nodes.contains(&0)
+        && (knobs.max_updates > 0 || knobs.save_every > 0);
     if !valid {
         return Err(ErrorKind::InvalidInput.into());
     }
@@ -652,8 +659,6 @@ pub fn read_write_rl(
     if openings.is_empty() {
         return Err(ErrorKind::InvalidInput.into());
     }
-    std::fs::create_dir(rundir)?;
-    let mut csv = File::create_new(rundir.join("rl.csv"))?;
     let mut d = Dispatch::new(client, Size::Xl)?;
     let (mut learner, model) = read_learner(&mut d, state, knobs.reset_momentum)?;
     let (values, ..) = checkpoint::read_masters(anchor)?;
@@ -697,6 +702,8 @@ pub fn read_write_rl(
         .map(|_| open_stockfish(stockfish))
         .collect::<io::Result<Vec<_>>>()?;
     let mut jobs = |jobs: &[Job]| read_jobs(&mut processes, jobs, TEMPERATURE);
+    std::fs::create_dir(rundir)?;
+    let mut csv = File::create_new(rundir.join("rl.csv"))?;
     return train(
         knobs, &openings, rundir, &mut csv, &mut gpu, &mut jobs, &clock, &report,
     );
@@ -834,14 +841,14 @@ mod tests {
         let against = Live {
             game: replay("f2f3 e7e5 g2g4"),
             depths: [2, 0],
-            nodes: 60,
+            nodes: Some(60),
             rows: vec![(root(2), 2)],
         };
         // Self-play, White at depth 1 and Black at depth 3.
         let selfplay = Live {
             game: replay("e2e4 e7e5 g1f3"),
             depths: [1, 3],
-            nodes: 0,
+            nodes: None,
             rows: vec![(root(1), 3), (root(2), 1)],
         };
         let mut generator = Gen {
@@ -852,6 +859,7 @@ mod tests {
             rows: 0,
             roots: 0,
             kept: 0,
+            gauged: 0,
             gap: (0.0, 0),
         };
         let mv = |generator: &Gen, i: usize, text| {
@@ -869,7 +877,7 @@ mod tests {
             live: vec![Live {
                 game: replay("f2f3 e7e5 g2g4"),
                 depths: [2, 0],
-                nodes: 60,
+                nodes: Some(60),
                 rows: vec![(root(2), 2)],
             }],
             ..generator
@@ -892,7 +900,7 @@ mod tests {
         let capped = Live {
             game: replay("e2e4 e7e5 g1f3 b8c6"),
             depths: [1, 3],
-            nodes: 0,
+            nodes: None,
             rows: vec![(root(1), 3), (root(2), 1)],
         };
         let sample = finish(capped, None, &mut generator.baseline);
