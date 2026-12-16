@@ -893,6 +893,7 @@ pub fn read_write_rl(
                 TEMPERATURE,
                 knobs.pool,
                 |jobs, t| read_jobs(&mut processes, jobs, t),
+                &report,
             )
         };
         train(

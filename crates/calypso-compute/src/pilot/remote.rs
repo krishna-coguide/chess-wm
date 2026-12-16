@@ -16,7 +16,7 @@
 use super::stockfish::{Answer, Job, Limit, open_stockfish, read_jobs};
 use std::convert::Infallible;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Duration;
@@ -169,9 +169,26 @@ fn read_answer(input: &mut impl Read, job: &Job) -> io::Result<Answer> {
                 nodes: read_u64(input)?,
             })
         }
-        (Job::Reply { .. }, [1]) => Ok(Answer::Reply(read_text(input)?)),
+        (Job::Reply { moves, .. }, [1]) => {
+            let reply = read_text(input)?;
+            if !legal_reply(moves, &reply) {
+                return Err(invalid("reply is not a legal move"));
+            }
+            Ok(Answer::Reply(reply))
+        }
         _ => Err(invalid("answer variant differs from its job")),
     };
+}
+
+// Whether `reply` is a legal move after the UCI `moves` from the start.
+fn legal_reply(moves: &[String], reply: &str) -> bool {
+    let mut game = game::initial();
+    let played = moves.iter().all(|text| {
+        game::parse_uci(&game, text)
+            .and_then(|mv| game::play(&mut game, mv))
+            .is_some()
+    });
+    return played && game::parse_uci(&game, reply).is_some();
 }
 
 // One answer per job and of its variant, so a bad worker cannot hand the
@@ -193,6 +210,9 @@ fn read_hello(stream: TcpStream, token: &str) -> io::Result<Remote> {
         return Err(invalid("bad hello or token"));
     }
     let pool = usize::try_from(read_u32(&mut socket)?).expect("u32 fits usize");
+    if pool == 0 {
+        return Err(invalid("the worker has no processes"));
+    }
     socket.write_all(OK)?;
     stream.set_read_timeout(Some(BATCH_WAIT))?;
     stream.set_write_timeout(Some(BATCH_WAIT))?;
@@ -200,34 +220,22 @@ fn read_hello(stream: TcpStream, token: &str) -> io::Result<Remote> {
 }
 
 /// Accepts leaf workers on the non-blocking `listener` until `stopped`
-/// closes, and sends each one that knows `token` to `connected`.
+/// closes, and sends each one, or why it was refused, to `connected`.
 pub(crate) fn accept_workers(
     listener: &TcpListener,
     token: &str,
     stopped: &Receiver<()>,
-    connected: &Sender<Remote>,
+    connected: &Sender<(SocketAddr, io::Result<Remote>)>,
 ) {
     // Nothing is sent on `stopped`; it closes when its sender drops.
     while let Err(TryRecvError::Empty) = stopped.try_recv() {
-        match listener.accept() {
-            Ok((stream, peer)) => match read_hello(stream, token) {
-                Ok(remote) => {
-                    eprintln!(
-                        "leaf worker {peer} connected with {} processes",
-                        remote.pool
-                    );
-                    // The trainer reads `connected` until it stops us.
-                    connected.send(remote).ok();
-                }
-                Err(error) => eprintln!("leaf worker {peer} refused: {error}"),
-            },
-            Err(error) => {
-                if error.kind() != ErrorKind::WouldBlock {
-                    eprintln!("leaf worker accept failed: {error}");
-                }
-                std::thread::sleep(POLL);
-            }
-        }
+        // A failed accept (none waiting, or out of descriptors) retries.
+        let Ok((stream, peer)) = listener.accept() else {
+            std::thread::sleep(POLL);
+            continue;
+        };
+        // The trainer reads `connected` until it stops us.
+        connected.send((peer, read_hello(stream, token))).ok();
     }
 }
 
@@ -244,17 +252,27 @@ fn write_read(stream: &TcpStream, jobs: &[Job], temperature: f64) -> io::Result<
 /// `connected` replaces `remote`. With a worker and at least SPLIT jobs, the
 /// worker takes the leading share of jobs in proportion to its processes,
 /// in parallel with `local`. Any worker failure drops the worker and runs
-/// its share on `local`.
+/// its share on `local`. Connects, refusals and drops go to `report`.
 pub(crate) fn read_spread(
     remote: &mut Option<Remote>,
-    connected: &Receiver<Remote>,
+    connected: &Receiver<(SocketAddr, io::Result<Remote>)>,
     jobs: &[Job],
     temperature: f64,
     local_pool: usize,
     mut local: impl FnMut(&[Job], f64) -> io::Result<Vec<Answer>>,
+    report: &impl Fn(String),
 ) -> io::Result<Vec<Answer>> {
-    if let Some(newest) = connected.try_iter().last() {
-        *remote = Some(newest);
+    for (peer, hello) in connected.try_iter() {
+        match hello {
+            Ok(newest) => {
+                report(format!(
+                    "leaf worker {peer} connected with {} processes",
+                    newest.pool
+                ));
+                *remote = Some(newest);
+            }
+            Err(error) => report(format!("leaf worker {peer} refused: {error}")),
+        }
     }
     let Some(worker) = remote.as_ref().filter(|_| jobs.len() >= SPLIT) else {
         return local(jobs, temperature);
@@ -273,7 +291,9 @@ pub(crate) fn read_spread(
     let answers = match answers {
         Ok(answers) => answers,
         Err(error) => {
-            eprintln!("leaf worker dropped, its {share} jobs run locally: {error}");
+            report(format!(
+                "leaf worker dropped, its {share} jobs run locally: {error}"
+            ));
             *remote = None;
             local(theirs, temperature)?
         }
@@ -291,6 +311,7 @@ fn serve(
 ) -> io::Result<Infallible> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(IDLE_WAIT))?;
+    stream.set_write_timeout(Some(BATCH_WAIT))?;
     let mut hello = Vec::from(*HELLO);
     write_text(&mut hello, token);
     write_len(&mut hello, pool);
@@ -309,13 +330,14 @@ fn serve(
 
 /// Runs `pool` Stockfish processes at `stockfish` as a leaf worker for the
 /// trainer at `address`, which must know `token`. Redials one second after
-/// a failed dial or a disconnect, with fresh processes after a disconnect.
-/// Returns only when Stockfish fails to start.
+/// a failed dial or a disconnect, with fresh processes after a disconnect,
+/// and tells `report` of each. Returns only when Stockfish fails to start.
 pub fn serve_leaves(
     address: &str,
     token: &str,
     stockfish: &Path,
     pool: usize,
+    report: impl Fn(String),
 ) -> io::Result<Infallible> {
     let open = || {
         (0..pool)
@@ -326,16 +348,16 @@ pub fn serve_leaves(
     loop {
         match TcpStream::connect(address) {
             Ok(stream) => {
-                eprintln!("leaf worker connected to {address}");
+                report(format!("leaf worker connected to {address}"));
                 let Err(error) = serve(&stream, token, pool, |jobs, temperature| {
                     read_jobs(&mut processes, jobs, temperature)
                 });
-                eprintln!("leaf worker disconnected from {address}: {error}");
+                report(format!("leaf worker disconnected from {address}: {error}"));
                 // A failed batch can leave a process mid-search.
                 drop(processes);
                 processes = open()?;
             }
-            Err(error) => eprintln!("leaf worker cannot reach {address}: {error}"),
+            Err(error) => report(format!("leaf worker cannot reach {address}: {error}")),
         }
         std::thread::sleep(RETRY);
     }
@@ -345,9 +367,11 @@ pub fn serve_leaves(
 mod tests {
     use super::super::stockfish::TEMPERATURE;
     use super::*;
+    use std::cell::RefCell;
     use std::sync::mpsc;
 
     const TOKEN: &str = "secret";
+    const LINE: [&str; 3] = ["e2e4", "e7e5", "g1f3"];
 
     fn mixed(count: u32) -> Vec<Job> {
         let job = |i: u32| match i % 3 {
@@ -360,14 +384,18 @@ mod tests {
                 limit: Limit::Depth(u32::MAX - i),
             },
             _ => Job::Reply {
-                moves: (0..i % 4).map(|m| format!("e2e{m}")).collect(),
+                moves: LINE
+                    .iter()
+                    .take(usize::try_from(i % 4).unwrap())
+                    .map(|m| String::from(*m))
+                    .collect(),
                 nodes: u64::from(i),
             },
         };
         return (0..count).map(job).collect();
     }
 
-    // Answers that depend on each job and the temperature.
+    // Answers that depend on each job and the temperature; replies are legal.
     fn fake(jobs: &[Job], temperature: f64) -> Vec<Answer> {
         let answer = |job: &Job| match job {
             Job::Leaf { fen, limit } => Answer::Leaf {
@@ -375,7 +403,10 @@ mod tests {
                 depth: u32::from(matches!(limit, Limit::Depth(_))),
                 nodes: u64::MAX,
             },
-            Job::Reply { moves, nodes } => Answer::Reply(format!("{}{nodes}", moves.join(""))),
+            Job::Reply { moves, .. } if moves.len().is_multiple_of(2) => {
+                Answer::Reply(String::from("a2a3"))
+            }
+            Job::Reply { .. } => Answer::Reply(String::from("a7a6")),
         };
         return jobs.iter().map(answer).collect();
     }
@@ -398,22 +429,35 @@ mod tests {
         write_answers(&mut again, &read);
         assert_eq!(again, answers);
 
-        // A short frame, a count mismatch and answers of the wrong variants.
+        // A short frame, a count mismatch, answers of the wrong variants and
+        // White's reply where Black moves.
         let mut reversed = mixed(9);
         reversed.reverse();
         let short = &answers[..answers.len() - 1];
+        let mut white = Vec::new();
+        let start = [Job::Reply {
+            moves: Vec::new(),
+            nodes: 1,
+        }];
+        write_answers(&mut white, &fake(&start, temperature));
+        let black = [Job::Reply {
+            moves: vec![String::from(LINE[0])],
+            nodes: 1,
+        }];
         for (bytes, jobs) in [
             (short, &jobs[..]),
             (&answers, &jobs[1..]),
             (&answers, &reversed),
+            (&white, &black),
         ] {
             assert!(read_answers(&mut &bytes[..], jobs).is_err());
         }
     }
 
-    // A worker with the wrong token is refused. The right one takes 3/4 of
-    // the jobs, fails its first batch, which then runs locally, and serves
-    // the next batch after it redials. Every batch matches the local answers.
+    // A worker with the wrong token is refused. The right one is picked up
+    // by `read_spread`, takes 3/4 of the jobs, fails its first batch, which
+    // then runs locally, and serves a later batch after it redials. Every
+    // batch matches the local answers.
     #[test]
     fn workers_serve_and_fall_back() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -424,6 +468,8 @@ mod tests {
         let (connected, remotes) = mpsc::channel();
         let (stop, stopped) = mpsc::channel::<()>();
         let (served, batches) = mpsc::channel();
+        let lines = RefCell::new(Vec::new());
+        let report = |line: String| lines.borrow_mut().push(line);
         std::thread::scope(|scope| {
             scope.spawn(move || accept_workers(&listener, TOKEN, &stopped, &connected));
             let refused = TcpStream::connect(address).unwrap();
@@ -440,17 +486,25 @@ mod tests {
                     });
                 }
             });
+            let mut remote = None;
             for fell_back in [true, false] {
-                let mut remote = Some(remotes.recv().unwrap());
-                let answers =
-                    read_spread(&mut remote, &remotes, &jobs, TEMPERATURE, 1, |jobs, t| {
-                        Ok(fake(jobs, t))
-                    });
-                assert_eq!(format!("{:?}", answers.unwrap()), expected);
-                assert_eq!(batches.recv().unwrap(), 30);
+                // Local batches until the worker has taken one.
+                let taken = loop {
+                    let local = |jobs: &[Job], t| Ok(fake(jobs, t));
+                    let answers =
+                        read_spread(&mut remote, &remotes, &jobs, TEMPERATURE, 1, local, &report);
+                    assert_eq!(format!("{:?}", answers.unwrap()), expected);
+                    if let Ok(taken) = batches.try_recv() {
+                        break taken;
+                    }
+                    std::thread::sleep(POLL);
+                };
+                assert_eq!(taken, 30);
                 assert_eq!(remote.is_none(), fell_back);
             }
             drop(stop);
         });
+        // Refused, connected, dropped and connected again.
+        assert_eq!(lines.into_inner().len(), 4);
     }
 }

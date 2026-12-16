@@ -44,9 +44,9 @@ fn run(args: &[OsString]) -> io::Result<()> {
     }
     let bad = ErrorKind::InvalidInput;
     // `leaf-worker <address> token=T [sf=PATH] [pool=N]` dials an `xl rl` run
-    // with `worker_listen` on the CPU. The token is plaintext: reach the
-    // trainer through an SSH or SSM tunnel or an allowlisted port, never an
-    // open 0.0.0.0.
+    // with `worker_listen` on the CPU; `sf` must be the trainer's Stockfish 19
+    // build. The token is plaintext: reach the trainer through an SSH or SSM
+    // tunnel or an allowlisted port, never an open 0.0.0.0.
     if let [cmd, address, rest @ ..] = args
         && cmd == "leaf-worker"
     {
@@ -60,7 +60,10 @@ fn run(args: &[OsString]) -> io::Result<()> {
             }
         }
         let address = address.to_str().ok_or(bad)?;
-        let Err(error) = calypso_compute::serve_leaves(address, token.ok_or(bad)?, sf, pool);
+        let Err(error) =
+            calypso_compute::serve_leaves(address, token.ok_or(bad)?, sf, pool, |line| {
+                eprintln!("{line}");
+            });
         return Err(error);
     }
     let uci = args.first().is_some_and(|cmd| cmd == "uci");
