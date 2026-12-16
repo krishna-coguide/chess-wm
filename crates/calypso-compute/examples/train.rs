@@ -153,7 +153,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => None,
     };
-    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [hard_target=B] [margin=X] [min_kl=X] [keep_decided=F] [reversal_reweight=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [save_every=N] [seed=S]`
+    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [hard_target=B] [q_listwise=B] [off_eps=X] [margin=X] [min_kl=X] [keep_decided=F] [reversal_reweight=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [save_every=N] [replay=N] [seed=S]`
     let rl = match args {
         [cmd, action, _, _, rest @ ..] if cmd == "xl" && action == "rl" => {
             let mut knobs = calypso_compute::RlKnobs {
@@ -171,6 +171,8 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 play_tau: 1.0,
                 play_target: false,
                 hard_target: false,
+                q_listwise: false,
+                off_eps: 0.05,
                 margin: 0.0,
                 min_kl: 0.01,
                 keep_decided: 0.2,
@@ -183,6 +185,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 sf_nodes: vec![60, 120, 250],
                 pool: POOL,
                 save_every: 25,
+                replay: 1,
                 seed: 0,
             };
             let (mut anchor, mut book, mut sf) = (None, Path::new(BOOK), Path::new("stockfish"));
@@ -208,6 +211,8 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     "play_tau" => knobs.play_tau = parse(value)?,
                     "play_target" => knobs.play_target = parse(value)?,
                     "hard_target" => knobs.hard_target = parse(value)?,
+                    "q_listwise" => knobs.q_listwise = parse(value)?,
+                    "off_eps" => knobs.off_eps = parse(value)?,
                     "margin" => knobs.margin = parse(value)?,
                     "min_kl" => knobs.min_kl = parse(value)?,
                     "keep_decided" => knobs.keep_decided = parse(value)?,
@@ -223,6 +228,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     "sf" => sf = Path::new(value),
                     "pool" => knobs.pool = parse(value)?,
                     "save_every" => knobs.save_every = parse(value)?,
+                    "replay" => knobs.replay = parse(value)?,
                     "seed" => knobs.seed = parse(value)?,
                     _ => return Err(bad.into()),
                 }
