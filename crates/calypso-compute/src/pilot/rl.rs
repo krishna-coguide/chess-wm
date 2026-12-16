@@ -322,11 +322,11 @@ fn listwise(pi: &[f64], c: &[usize], q: &[f64], eta: f64, eps: f64) -> (Vec<f64>
     return (out, divergence);
 }
 
-// Whether a*, at `at` in C, mates now or gains at least max(margin,
-// REAL_GAP) in Q over C[0], the d1 argmax.
+// Whether a*, at `at` in C, leaves C[0], the d1 argmax, and mates now or
+// gains at least max(margin, REAL_GAP) in Q over it.
 fn real_gap(scored: &[(f64, bool)], at: usize, margin: f64) -> bool {
     let (value, mates) = scored[at];
-    return mates || value - scored[0].0 >= margin.max(REAL_GAP);
+    return at > 0 && (mates || value - scored[0].0 >= margin.max(REAL_GAP));
 }
 
 // KL(p‖q) in nats over the same legal cells.
@@ -697,11 +697,12 @@ fn train(
         }
         batches.push_front(std::mem::take(&mut generator.ready));
         batches.truncate(knobs.replay);
-        // The round's generation logs repeat on its replay updates.
+        // The round's generation logs repeat on its replay updates;
+        // targets_per_h is blank there, as their time is the learner's only.
         let [d1, d4, deep] = generator.agree.map(f64::from);
         let [real, real_d4, real_deep] = generator.real.map(f64::from);
         let kept = f64::from(generator.kept);
-        for samples in &batches {
+        for (n, samples) in batches.iter().enumerate() {
             update = update.strict_add(1);
             let last = update == knobs.max_updates;
             let save = (update.is_multiple_of(knobs.save_every) || last)
@@ -723,14 +724,16 @@ fn train(
             }
             let now = clock().max(begun);
             let hours = now.strict_sub(begun) as f64 / 3.6e9;
-            let rows = r.rows as f64;
+            let per_h = match n {
+                0 => format!("{:.0}", ratio(r.rows as f64, hours)),
+                _ => String::new(),
+            };
             let [e1, e2, e3, e4] = r.entropy;
             let line = format!(
-                "{update},{:.1},{},{:.4},{:.0},{:.6},{:.6},{e1:.4},{e2:.4},{e3:.4},{e4:.4},{:.4},{},{:.6},{:.4},{:.6},{},{probe_kl},{:.4},{:.4},{:.4},{:.4}",
+                "{update},{:.1},{},{:.4},{per_h},{:.6},{:.6},{e1:.4},{e2:.4},{e3:.4},{e4:.4},{:.4},{},{:.6},{:.4},{:.6},{},{probe_kl},{:.4},{:.4},{:.4},{:.4}",
                 now.strict_sub(start) as f64 / 1e6,
                 r.rows,
                 ratio(kept, f64::from(generator.roots)),
-                ratio(rows, hours),
                 r.target_ce,
                 r.kl_anchor,
                 r.flip_pct,
@@ -1515,7 +1518,7 @@ mod tests {
     #[test]
     fn counts_real_gaps() {
         for (scored, at, margin, real) in [
-            (&[(0.5, false)][..], 0, 0.0, false),
+            (&[(0.5, true)][..], 0, 0.0, false),
             (&[(0.5, false), (0.51, false)], 1, 0.0, false),
             (&[(0.5, false), (0.52, false)], 1, 0.0, true),
             (&[(0.5, false), (0.52, false)], 1, 0.03, false),
@@ -1612,5 +1615,7 @@ mod tests {
             lines[3].starts_with(&format!("3,0.0,{},", once[0].0)),
             "{csv}"
         );
+        // The replay update leaves targets_per_h blank.
+        assert_eq!(lines[3].split(',').nth(4), Some(""), "{csv}");
     }
 }
