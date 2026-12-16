@@ -16,7 +16,7 @@ mod policy;
 #[cfg(feature = "cuda")]
 pub use pilot::{
     Answer, Job, Leaf, Limit, RlKnobs, RunLimit, Stockfish, TEMPERATURE, Variant, open_stockfish,
-    pentanomial_elo, read_heldout, read_jobs, read_legal, read_norms, read_score,
+    pentanomial_elo, read_heldout, read_jobs, read_legal, read_norms, read_probe, read_score,
     read_write_ladder, read_write_rl, read_write_run, read_write_selfplay, read_write_training,
     read_write_uci, serve_leaves,
 };

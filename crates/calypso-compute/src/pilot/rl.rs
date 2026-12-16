@@ -6,13 +6,14 @@
 
 use super::ladder::{leaf_values, read_book, uci_moves};
 use super::learn::{Learn, LearnReport, Root, Sample, read_learner};
+use super::probe::{self, Position};
 use super::remote::{accept_workers, read_spread};
 use super::selfplay::{DEPTHS, PLY_CAP, argmax, outcome, sample, splitmix};
 use super::stockfish::{LABEL_HASH, MAX_MULTIPV, score_cp};
 use super::tree::{FOUR_PLY, TWO_PLY, choose, exact, top, values};
 use super::*;
 use game::{Game, Move, Outcome};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -139,6 +140,8 @@ pub struct RlKnobs {
     /// Batches each generation round trains on: the fresh one, then the
     /// `replay - 1` before it, one update each.
     pub replay: usize,
+    /// Book openings held out of play at the front of the book.
+    pub book_skip: usize,
     pub seed: u64,
 }
 
@@ -252,13 +255,13 @@ fn mover(live: &Live) -> usize {
     return live.depths[live.game.events.len() % 2];
 }
 
-fn legal_u32(legal: &[(Move, usize)]) -> Vec<u32> {
+pub(super) fn legal_u32(legal: &[(Move, usize)]) -> Vec<u32> {
     let index = |cell: usize| u32::try_from(cell).expect("cells fit in u32");
     return legal.iter().map(|&(_, cell)| index(cell)).collect();
 }
 
 // Softmax over legal raw scores in FP64, relative to the top score.
-fn policy(scores: &[f32]) -> Vec<f64> {
+pub(super) fn policy(scores: &[f32]) -> Vec<f64> {
     let top = f64::from(scores.iter().copied().fold(f32::MIN, f32::max));
     let weights = scores
         .iter()
@@ -841,11 +844,14 @@ fn step(
 // kept rows are in finished games, then one learner update over them and
 // one over each of the last `replay - 1` batches before, newest first; a
 // save every `save_every` updates and at the last into `rundir/<update>`,
-// and one `csv` line per update. Every PROBE_EVERY updates the mean KL(anchor‖current)
-// of d1 over the first PROBE openings. Returns the last line.
+// and one `csv` line per update. Games start from the openings after the
+// first `book_skip`. Every PROBE_EVERY updates the mean KL(anchor‖current)
+// of d1 over the first PROBE openings, and with `held` positions their
+// probe (probe.rs), blank otherwise. Returns the last line.
 fn train(
     knobs: &RlKnobs,
     openings: &[Game],
+    held: &[Position],
     rundir: &Path,
     csv: &mut impl Write,
     gpu: &mut impl FnMut(Call, &[&Game], &[Vec<u32>]) -> io::Result<Done>,
@@ -853,7 +859,7 @@ fn train(
     clock: &impl Fn() -> u64,
     report: &impl Fn(String),
 ) -> io::Result<String> {
-    writeln!(csv, "{HEADER}")?;
+    writeln!(csv, "{HEADER},{}", probe::COLUMNS)?;
     let probe = openings.iter().take(PROBE).collect::<Vec<_>>();
     let probe_cells = probe
         .iter()
@@ -863,6 +869,8 @@ fn train(
         .pop()
         .expect("one exit");
     let anchor = anchor.iter().map(|s| policy(s)).collect::<Vec<_>>();
+    let openings = &openings[knobs.book_skip..];
+    let mut searched = HashMap::new();
     let mut rng = knobs.seed;
     let live = (0..knobs.games)
         .map(|_| fresh(openings, knobs, &mut rng))
@@ -912,7 +920,15 @@ fn train(
                 unreachable!("learn calls answer reports");
             };
             let mut probe_kl = String::new();
+            let mut held_probe = ",".repeat(probe::COLUMNS.matches(',').count());
             if update.is_multiple_of(PROBE_EVERY) {
+                if !held.is_empty() {
+                    let mut score = |games: &[&Game], cells: &[Vec<u32>]| {
+                        return scores(gpu, Call::Score(probe::EXITS.to_vec()), games, cells);
+                    };
+                    let exits = probe::evaluate(held, &mut searched, &mut score, stockfish)?;
+                    held_probe = probe::columns(&exits);
+                }
                 let current = scores(gpu, Call::Score(vec![1]), &probe, &probe_cells)?
                     .pop()
                     .expect("one exit");
@@ -940,7 +956,7 @@ fn train(
                 _ => String::new(),
             };
             let line = format!(
-                "{update},{:.1},{},{:.4},{per_h},{:.6},{:.6},{e1:.4},{e2:.4},{e3:.4},{e4:.4},{:.4},{},{d4_vs_d1},{:.4},{:.6},{},{probe_kl},{:.4},{:.4},{:.4},{:.4},{:.4},{:.6},{times},{}",
+                "{update},{:.1},{},{:.4},{per_h},{:.6},{:.6},{e1:.4},{e2:.4},{e3:.4},{e4:.4},{:.4},{},{d4_vs_d1},{:.4},{:.6},{},{probe_kl},{:.4},{:.4},{:.4},{:.4},{:.4},{:.6},{times},{},{held_probe}",
                 now.strict_sub(start) as f64 / 1e6,
                 r.rows,
                 ratio(kept, f64::from(generator.roots)),
@@ -984,18 +1000,21 @@ fn train(
 /// Phase A RL of XL (stage 2 design, 2-2) from the version 5 `state` with
 /// the frozen version 5 `anchor` as the reference, both only read. Plays
 /// `knobs.games` games in lock step from seeded openings of the PGN `book`
-/// against itself and Stockfish at `stockfish`, which runs as `knobs.pool`
-/// processes for its moves and the tree's leaves, in parallel with a remote
-/// leaf worker that connects to `knobs.worker`. Creates `rundir`, which
-/// must not exist, with `rl.csv` (one line per update) and saves in
-/// `<update>/state`. Returns the last line. The caller owns and drains the
-/// client and supplies a microsecond clock.
+/// past its first `knobs.book_skip`, against itself and Stockfish at
+/// `stockfish`, which runs as `knobs.pool` processes for its moves and the
+/// tree's leaves, in parallel with a remote leaf worker that connects to
+/// `knobs.worker`. Creates `rundir`, which must not exist, with `rl.csv`
+/// (one line per update) and saves in `<update>/state`. With a `probe`
+/// file, scores its positions every PROBE_EVERY updates (probe.rs).
+/// Returns the last line. The caller owns and drains the client and
+/// supplies a microsecond clock.
 pub fn read_write_rl(
     client: &Client,
     state: &Path,
     anchor: &Path,
     rundir: &Path,
     book: &Path,
+    probe: Option<&Path>,
     stockfish: &Path,
     knobs: &RlKnobs,
     clock: impl Fn() -> u64,
@@ -1042,9 +1061,13 @@ pub fn read_write_rl(
     };
     let listener = knobs.worker.as_ref().map(listen).transpose()?;
     let openings = read_book(&std::fs::read_to_string(book)?).ok_or(ErrorKind::InvalidData)?;
-    if openings.is_empty() {
+    if openings.len() <= knobs.book_skip {
         return Err(ErrorKind::InvalidInput.into());
     }
+    let held = probe
+        .map(|path| probe::read_probe_file(path, &report))
+        .transpose()?
+        .unwrap_or_default();
     let mut d = Dispatch::new(client, Size::Xl)?;
     let (mut learner, model) = read_learner(&mut d, state, knobs.reset_momentum)?;
     let (values, ..) = checkpoint::read_masters(anchor)?;
@@ -1110,7 +1133,7 @@ pub fn read_write_rl(
             )
         };
         train(
-            knobs, &openings, rundir, &mut csv, &mut gpu, &mut jobs, &clock, &report,
+            knobs, &openings, &held, rundir, &mut csv, &mut gpu, &mut jobs, &clock, &report,
         )
     });
 }
@@ -1159,6 +1182,7 @@ mod tests {
             worker: None,
             save_every: 0,
             replay: 1,
+            book_skip: 0,
             seed: 5,
         };
     }
@@ -1448,6 +1472,7 @@ mod tests {
         train(
             &knobs,
             &openings,
+            &[],
             rundir,
             &mut csv,
             &mut gpu,
@@ -1468,7 +1493,8 @@ mod tests {
         // Every clock read ticks 1 ms, so the learner's call reads 1 ms.
         let first = lines[1].split(',').collect::<Vec<_>>();
         assert_eq!(first[2], seen[0].0.to_string(), "{csv}");
-        assert_eq!(first.last(), Some(&"0.001"), "{csv}");
+        let learn = HEADER.split(',').count().strict_sub(1);
+        assert_eq!(first[learn], "0.001", "{csv}");
     }
 
     #[test]
@@ -2099,14 +2125,8 @@ mod tests {
         assert_eq!(real, [2, 1, 1]);
     }
 
-    // Per learner update of `train` at `replay`: its rows and the moves of
-    // its first game.
-    fn trained(batches: usize, max_updates: u32) -> (Vec<(usize, Vec<String>)>, String) {
-        let knobs = RlKnobs {
-            replay: batches,
-            max_updates,
-            ..knobs()
-        };
+    // Per learner update of `train`: its rows and the moves of its games.
+    fn trained(knobs: RlKnobs) -> (Vec<(usize, Vec<String>)>, String) {
         let openings = ["e2e4 e7e5", "d2d4 d7d5 c2c4", "g1f3"].map(replay);
         let seen = Cell::new(Vec::new());
         let mut gpu = |call: Call, games: &[&Game], cells: &[Vec<u32>]| match call {
@@ -2118,7 +2138,8 @@ mod tests {
             Call::Learn(samples, _) => {
                 let rows = samples.iter().map(|s| s.roots.len()).sum::<usize>();
                 let mut updates = seen.take();
-                updates.push((rows, uci_moves(&samples[0].game)));
+                let games = samples.iter().map(|s| uci_moves(&s.game).join(" "));
+                updates.push((rows, games.collect()));
                 seen.set(updates);
                 Ok(Done::Learned(LearnReport {
                     rows,
@@ -2154,6 +2175,7 @@ mod tests {
         train(
             &knobs,
             &openings,
+            &[],
             rundir,
             &mut csv,
             &mut gpu,
@@ -2167,14 +2189,21 @@ mod tests {
 
     #[test]
     fn replay_trains_the_fresh_batch_first() {
-        let (once, _) = trained(1, 2);
-        let (twice, csv) = trained(2, 3);
+        let (once, _) = trained(RlKnobs {
+            max_updates: 2,
+            ..knobs()
+        });
+        let (twice, csv) = trained(RlKnobs {
+            replay: 2,
+            max_updates: 3,
+            ..knobs()
+        });
         // Round 2 trains its fresh batch, then round 1's again, and stops
         // at max_updates.
         assert_eq!(twice, [once[0].clone(), once[1].clone(), once[0].clone()]);
         let lines = csv.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 4, "{csv}");
-        let width = HEADER.split(',').count();
+        let width = HEADER.split(',').count() + probe::COLUMNS.split(',').count();
         assert!(lines.iter().all(|l| l.split(',').count() == width), "{csv}");
         assert!(
             lines[3].starts_with(&format!("3,0.0,{},", once[0].0)),
@@ -2182,5 +2211,17 @@ mod tests {
         );
         // The replay update leaves targets_per_h blank.
         assert_eq!(lines[3].split(',').nth(4), Some(""), "{csv}");
+    }
+
+    #[test]
+    fn book_skip_holds_out_the_first_openings() {
+        // Of the three openings only g1f3 is past the first two.
+        let (updates, _) = trained(RlKnobs {
+            book_skip: 2,
+            ..knobs()
+        });
+        let games = updates.iter().flat_map(|(_, games)| games);
+        assert!(games.clone().all(|moves| moves.starts_with("g1f3 ")));
+        assert!(games.count() > 1);
     }
 }

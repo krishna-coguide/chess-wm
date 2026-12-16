@@ -176,7 +176,22 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => None,
     };
-    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [hard_target=B] [q_listwise=B] [off_eps=X] [margin=X] [oracle_nodes=N] [multipv=N] [multipv_alpha=X] [multipv_eps=X] [multipv_tau=X] [multipv_hard=B] [min_kl=X] [keep_decided=F] [reversal_reweight=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [worker_listen=ADDR worker_token=T] [save_every=N] [replay=N] [seed=S]`
+    // `xl probe <state> <probe_file> [sf=PATH] [pool=N]`
+    let probe = match args {
+        [cmd, action, _, _, rest @ ..] if cmd == "xl" && action == "probe" => {
+            let (mut sf, mut pool) = (None, None);
+            for arg in rest {
+                match arg.to_str().ok_or(bad)?.split_once('=') {
+                    Some(("sf", path)) if sf.is_none() => sf = Some(Path::new(path)),
+                    Some(("pool", n)) if pool.is_none() => pool = Some(parse(n)?),
+                    _ => return Err(bad.into()),
+                }
+            }
+            Some((sf.unwrap_or(Path::new("stockfish")), pool.unwrap_or(POOL)))
+        }
+        _ => None,
+    };
+    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [book_skip=N] [probe=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [hard_target=B] [q_listwise=B] [off_eps=X] [margin=X] [oracle_nodes=N] [multipv=N] [multipv_alpha=X] [multipv_eps=X] [multipv_tau=X] [multipv_hard=B] [min_kl=X] [keep_decided=F] [reversal_reweight=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [worker_listen=ADDR worker_token=T] [save_every=N] [replay=N] [seed=S]`
     let rl = match args {
         [cmd, action, _, _, rest @ ..] if cmd == "xl" && action == "rl" => {
             let mut knobs = calypso_compute::RlKnobs {
@@ -216,9 +231,11 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 worker: None,
                 save_every: 25,
                 replay: 1,
+                book_skip: 0,
                 seed: 0,
             };
             let (mut anchor, mut book, mut sf) = (None, Path::new(BOOK), Path::new("stockfish"));
+            let mut probe = None;
             let (mut listen, mut token) = (None, None);
             for arg in rest {
                 let text = arg.to_str().ok_or(bad)?;
@@ -228,6 +245,8 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     "reset_momentum" => knobs.reset_momentum = parse(value)?,
                     "max_updates" => knobs.max_updates = parse(value)?,
                     "book" => book = Path::new(value),
+                    "book_skip" => knobs.book_skip = parse(value)?,
+                    "probe" => probe = Some(Path::new(value)),
                     "games" => knobs.games = parse(value)?,
                     "rows" => knobs.rows = parse(value)?,
                     "pass" => knobs.pass = parse(value)?,
@@ -277,7 +296,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 (Some(listen), Some(token)) => Some((listen, token)),
                 _ => return Err(bad.into()),
             };
-            Some((knobs, anchor, book, sf))
+            Some((knobs, anchor, book, probe, sf))
         }
         _ => None,
     };
@@ -288,6 +307,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
         [_, _, state, ..] if selfplay.is_some() => (state, None, None, None),
         [_, _, state, book, ..] if ladder.is_some() => (state, Some(book), None, None),
         [_, _, state, rundir, ..] if rl.is_some() => (state, Some(rundir), None, None),
+        [_, _, state, file, ..] if probe.is_some() => (state, Some(file), None, None),
         [_, state @ ..] if uci && state.len() <= 1 => {
             (state.first().unwrap_or(&seeded), None, None, None)
         }
@@ -473,16 +493,28 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     |line| eprintln!("{line}"),
                 );
             }
-            if let Some((knobs, anchor, book, sf)) = rl {
+            if let Some((knobs, anchor, book, probe, sf)) = rl {
                 return calypso_compute::read_write_rl(
                     &client,
                     sample,
                     anchor.unwrap_or(sample),
                     reserved.expect("run directory"),
                     book,
+                    probe,
                     sf,
                     &knobs,
                     micros,
+                    memory,
+                    |line| eprintln!("{line}"),
+                );
+            }
+            if let Some((sf, pool)) = probe {
+                return calypso_compute::read_probe(
+                    &client,
+                    sample,
+                    reserved.expect("probe file"),
+                    sf,
+                    pool,
                     memory,
                     |line| eprintln!("{line}"),
                 );
