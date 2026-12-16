@@ -33,7 +33,7 @@ pub enum Job {
 }
 
 /// The answer to one `Job`, same variant.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub enum Answer {
     /// Expected score for the side to move: exactly 1/0 for a mate for or
     /// against it, else σ(logit(E)/T) for E = (W + D/2)/1000 clamped to
@@ -62,6 +62,10 @@ impl Drop for Stockfish {
     }
 }
 
+fn invalid(text: &'static str) -> io::Error {
+    return io::Error::new(ErrorKind::InvalidData, text);
+}
+
 fn write_command(stockfish: &mut Stockfish, text: &str) -> io::Result<()> {
     let input = stockfish
         .child
@@ -81,12 +85,15 @@ fn read_lines(stockfish: &mut Stockfish, last: &str) -> io::Result<Vec<String>> 
             .read_until(b'\n', &mut line)?
             == 0
         {
-            return Err(ErrorKind::UnexpectedEof.into());
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "stockfish closed its output",
+            ));
         }
         if line.pop() != Some(b'\n') {
-            return Err(ErrorKind::InvalidData.into());
+            return Err(invalid("stockfish line is unterminated or too long"));
         }
-        let text = String::from_utf8(line).map_err(|_| ErrorKind::InvalidData)?;
+        let text = String::from_utf8(line).map_err(|_| invalid("stockfish line is not UTF-8"))?;
         let done = text.split_whitespace().next() == Some(last);
         lines.push(text);
         if done {
@@ -172,18 +179,19 @@ fn read_job(stockfish: &mut Stockfish, job: &Job, temperature: f64) -> io::Resul
     };
     write_command(stockfish, &commands)?;
     let lines = read_lines(stockfish, "bestmove")?;
-    let answer = match job {
+    return match job {
         Job::Leaf { .. } => lines
             .iter()
             .rev()
             .find(|line| line.starts_with("info ") && line.contains(" score "))
-            .and_then(|line| read_info(line, temperature)),
+            .and_then(|line| read_info(line, temperature))
+            .ok_or_else(|| invalid("stockfish gave no info line with depth, nodes, score and wdl")),
         Job::Reply { .. } => lines
             .last()
             .and_then(|line| line.split_whitespace().nth(1))
-            .map(|word| Answer::Reply(String::from(word))),
+            .map(|word| Answer::Reply(String::from(word)))
+            .ok_or_else(|| invalid("stockfish gave no move after bestmove")),
     };
-    return answer.ok_or_else(|| ErrorKind::InvalidData.into());
 }
 
 /// Answers to `jobs` in job order, at leaf temperature T = `temperature`.
@@ -243,6 +251,7 @@ pub fn pentanomial_elo(counts: [u32; 5]) -> Option<(f64, f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn reads_info_lines() {
@@ -258,18 +267,13 @@ mod tests {
             ("mate -2", "0 0 1000", 4.0, 0.0),
         ] {
             let text = line(score, wdl);
-            let answer = read_info(&text, temperature);
-            let Some(Answer::Leaf {
-                expected,
-                depth,
-                nodes,
-            }) = answer
-            else {
-                panic!("{text}: {answer:?}");
-            };
             // One pow, one division and a few roundings near 0.5.
-            assert!((expected - value).abs() <= 1e-15, "{text}: {expected}");
-            assert_eq!((depth, nodes), (1, 20), "{text}");
+            assert_matches!(
+                read_info(&text, temperature),
+                Some(Answer::Leaf { expected, depth: 1, nodes: 20 })
+                    if (expected - value).abs() <= 1e-15,
+                "{text}"
+            );
         }
         for text in [
             line("cp x", "50 900 50"),
@@ -278,7 +282,7 @@ mod tests {
             String::from("info depth 1 score cp 20 nodes 20"),
             String::from("info depth 1 wdl 50 900 50 nodes 20"),
         ] {
-            assert_eq!(read_info(&text, TEMPERATURE), None, "{text}");
+            assert_matches!(read_info(&text, TEMPERATURE), None, "{text}");
         }
     }
 

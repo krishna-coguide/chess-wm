@@ -310,7 +310,7 @@ pub fn square_rows(game: &Game) -> Vec<SquareRow> {
 /// Search score in pawns of a checkmated side to move (`material_qsearch`).
 pub const MATE: i32 = 1_000;
 // Bounds per material_qsearch call. They end every capture and evasion
-// chain, perpetual checks included.
+// chain, including any cycle of evasions that give check.
 const QSEARCH_NODES: u32 = 2_000;
 const QSEARCH_PLIES: u32 = 16;
 
@@ -402,7 +402,14 @@ pub fn material_qsearch(game: &Game) -> i32 {
 }
 
 /// Expected score of a `material_qsearch` score in pawns, σ(score / 2.5).
+/// `MATE` and `-MATE` give exactly 1 and 0.
 pub fn material_expected(score: i32) -> f64 {
+    if score == MATE {
+        return 1.0;
+    }
+    if score == MATE.strict_neg() {
+        return 0.0;
+    }
     return 1.0 / (1.0 + (-f64::from(score) / 2.5).exp());
 }
 
@@ -639,14 +646,22 @@ mod tests {
             // Rxd8 takes the queen with mate.
             ("3q2k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", MATE),
             ("k7/8/1QK5/8/8/8/8/8 b - - 0 49710", 0),
+            // The node bound cuts these: unbounded, the queens' capture and
+            // check chain mates after 4,708 nodes at ply 18, and the eight
+            // queens in contact score 0 after 16,077 nodes.
+            ("8/5pp1/7p/p3Q2p/2Kp3k/8/1p2p1pp/7Q w - - 0 1", 9),
+            (
+                "r3k2r/1p1p1p1p/p1p1p1p1/1Q1Q1Q1Q/q1q1q1q1/P1P1P1P1/1P1P1P1P/R3K2R w KQkq - 0 1",
+                9,
+            ),
         ] {
             let game = from_fen(fen).unwrap();
             assert_eq!(material_qsearch(&game), expected, "{fen}");
         }
-        // Eight queens in contact: an unbounded search takes 16,077 nodes.
-        let fen = "r3k2r/1p1p1p1p/p1p1p1p1/1Q1Q1Q1Q/q1q1q1q1/P1P1P1P1/1P1P1P1P/R3K2R w KQkq - 0 1";
-        let score = material_qsearch(&from_fen(fen).unwrap());
-        assert!(score.abs() < MATE, "{score}");
+        for (score, expected) in [(MATE, 1.0), (0, 0.5), (MATE.strict_neg(), 0.0)] {
+            let value = material_expected(score);
+            assert_eq!(value.to_bits(), f64::to_bits(expected), "{score}");
+        }
     }
 
     #[test]
