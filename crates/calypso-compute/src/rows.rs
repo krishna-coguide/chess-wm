@@ -398,12 +398,15 @@ fn norm_gain(
         sums[step] = 0.0;
     }
     let mut failed = false;
-    // DEPTH rows at a time keep more loads in flight.
+    // DEPTH rows at a time keep more loads in flight: their dots meet in one
+    // exchange, and unit zero folds each row's slots as cube_sum does, so the
+    // means are bit-identical. Barriers order every slot and total reuse.
+    let mut slots = Shared::<[f32]>::new_slice(DEPTH * UNITS);
+    let mut totals = Shared::<[f32]>::new_slice(DEPTH);
     let lanes = CUBE_COUNT;
     let mut first = CUBE_POS;
     while first < rows {
         let mut dy = Array::<f32>::new(DEPTH * steps);
-        let mut means = Array::<f32>::new(DEPTH);
         #[unroll]
         for k in 0..DEPTH {
             let row = first + k * lanes;
@@ -422,15 +425,23 @@ fn norm_gain(
                     sums[step] += scaled(xv, a, value);
                 }
             }
-            means[k] = cube_sum(dot, UNITS) / f32::cast_from(width);
+            slots[k * UNITS + unit] = dot;
         }
+        sync_cube();
+        if UNIT_POS == 0 {
+            #[unroll]
+            for k in 0..DEPTH {
+                totals[k] = sum(&slots.as_slice()[k * UNITS..(k + 1) * UNITS]);
+            }
+        }
+        sync_cube();
         #[unroll]
         for k in 0..DEPTH {
             let row = first + k * lanes;
             if row < rows {
                 let start = row * width;
                 let a = inv[row];
-                let mean = means[k];
+                let mean = totals[k] / f32::cast_from(width);
                 failed = failed || invalid(mean);
                 #[unroll]
                 for step in 0..steps {

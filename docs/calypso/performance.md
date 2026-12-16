@@ -426,7 +426,8 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
    reverse on the original input and saved inverse RMS. With a gain gradient,
    `ff_norm_gain` does both in one read: of 512 cubes, cube l reverses rows
    l, l + 512, ... with `ff_norm_backward`'s row math, so dX and its BF16
-   copy are unchanged, and sums its rows' gain products in row order.
+   copy are unchanged, and sums its rows' gain products in row order. It
+   loads four rows before one shared exchange of their row sums.
    `ff_gain_total` folds the 512 lane sums in a fixed order. Without a gain
    gradient, `ff_norm_backward` takes one row per cube.
    Add direct feedback once. Sum shared gradients in FP32 and finish cross
