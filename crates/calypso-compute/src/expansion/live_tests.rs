@@ -322,15 +322,32 @@ fn fused_tiles_on_sm120() {
 
 // The fused reverse matches ff_norm_backward bit for bit, and dgain matches a
 // binary64 sum of the same products: FP32 and BF16 parts, three terms and one,
-// with a NaN row and an overflowing row, over 1100 rows so lanes take 2 or 3.
+// with a NaN row and an overflowing row, near the XL live size (1,023 roots of
+// 64 squares), so lanes 448 to 511 take 127 rows and end on a group of three.
+// Prints both kernels' time per call.
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn norm_gain_on_sm120() {
     use crate::rows::{ff_norm_backward_narrow, ff_norm_gain_narrow};
-    // Per channel, relative to the sum of the products' magnitudes.
-    const TOLERANCE: f64 = 1e-5;
+    use std::time::SystemTime;
+    // Per channel, relative to the sum of the products' magnitudes: two
+    // product roundings and 127 + 3 + 127 ordered additions (a lane's rows,
+    // ff_gain_total's lanes per unit, its cube fold): 259 x 2^-24 < 1.6e-5.
+    const TOLERANCE: f64 = 1.6e-5;
+    const REPEATS: u32 = 20;
+    // Milliseconds per call between two drains.
+    fn per_call(trial: &Trial, launch: impl Fn()) -> f64 {
+        trial.wait();
+        let start = SystemTime::now();
+        for _ in 0..REPEATS {
+            launch();
+        }
+        trial.wait();
+        let elapsed = SystemTime::now().duration_since(start).unwrap();
+        return 1000.0 * elapsed.as_secs_f64() / f64::from(REPEATS);
+    }
     test_support::on_cuda(|client| {
-        const ROWS: usize = 1100;
+        const ROWS: usize = 65_472;
         const WIDTH: usize = 1024;
         let n = ROWS * WIDTH;
         let units = CubeDim::new_1d(128);
@@ -348,6 +365,7 @@ fn norm_gain_on_sm120() {
         parts[0][7 * WIDTH..8 * WIDTH].fill(3e38);
         let gain: Vec<f32> = random(WIDTH, 5).iter().map(|v| 1.0 + v / 64.0).collect();
         let host_inv: Vec<f32> = random(ROWS, 6).iter().map(|v| 1.0 / (17.0 + v)).collect();
+        let host_direct = sixteenths(7);
         for narrow in [false, true] {
             // The values the kernels widen.
             let parts = parts.clone().map(|p| {
@@ -362,7 +380,7 @@ fn norm_gain_on_sm120() {
                 let x = trial.upload(host_x.clone());
                 let gain = trial.upload(gain.clone());
                 let inv = trial.upload(host_inv.clone());
-                let direct = trial.upload(sixteenths(7));
+                let direct = trial.upload(host_direct.clone());
                 let [first, second, third] = parts.clone().map(|p| {
                     if narrow {
                         trial.upload(bits(p))
@@ -378,8 +396,13 @@ fn norm_gain_on_sm120() {
                 let b1 = trial.upload(vec![7u32; GAIN_LANES]);
                 let total = trial.upload(vec![7u32; WIDTH]);
                 trial.wait();
-                if narrow {
-                    ff_norm_backward_narrow::launch(
+                let reverse = || {
+                    let launch = if narrow {
+                        ff_norm_backward_narrow::launch
+                    } else {
+                        ff_norm_backward::launch
+                    };
+                    launch(
                         &client,
                         grid(ROWS),
                         units,
@@ -397,7 +420,14 @@ fn norm_gain_on_sm120() {
                         true,
                         true,
                     );
-                    ff_norm_gain_narrow::launch(
+                };
+                let fused = || {
+                    let launch = if narrow {
+                        ff_norm_gain_narrow::launch
+                    } else {
+                        ff_norm_gain::launch
+                    };
+                    launch(
                         &client,
                         grid(GAIN_LANES),
                         units,
@@ -415,44 +445,9 @@ fn norm_gain_on_sm120() {
                         (terms, true, true),
                         WIDTH / 128,
                     );
-                } else {
-                    ff_norm_backward::launch(
-                        &client,
-                        grid(ROWS),
-                        units,
-                        arg(&x),
-                        arg(&gain),
-                        arg(&inv),
-                        arg(&first),
-                        arg(&second),
-                        arg(&third),
-                        arg(&direct),
-                        arg(&dx0),
-                        arg(&g0),
-                        arg(&b0),
-                        terms,
-                        true,
-                        true,
-                    );
-                    ff_norm_gain::launch(
-                        &client,
-                        grid(GAIN_LANES),
-                        units,
-                        arg(&x),
-                        arg(&gain),
-                        arg(&inv),
-                        arg(&first),
-                        arg(&second),
-                        arg(&third),
-                        arg(&direct),
-                        arg(&dx1),
-                        arg(&g1),
-                        arg(&partials),
-                        arg(&b1),
-                        (terms, true, true),
-                        WIDTH / 128,
-                    );
-                }
+                };
+                reverse();
+                fused();
                 ff_gain_total::launch(
                     &client,
                     grid(WIDTH),
@@ -483,10 +478,10 @@ fn norm_gain_on_sm120() {
                 assert_eq!(failing(&b0), [5, 7], "{label}");
                 assert_eq!(failing(&b1), [5, 7], "{label}");
                 assert_eq!(failing(&total), [17], "{label}");
-                let dgain = trial.read::<f32>(&dgain);
-                for (c, &got) in dgain.iter().enumerate() {
-                    let (mut sum, mut magnitude) = (0.0f64, 0.0f64);
-                    for (row, &a) in host_inv.iter().enumerate() {
+                // Row by row, each channel in row order.
+                let mut sums = vec![(0.0f64, 0.0f64); WIDTH];
+                for (row, &a) in host_inv.iter().enumerate() {
+                    for (c, (sum, magnitude)) in sums.iter_mut().enumerate() {
                         let i = row * WIDTH + c;
                         let dy = if terms == 1 {
                             parts[0][i]
@@ -494,9 +489,12 @@ fn norm_gain_on_sm120() {
                             (parts[0][i] + parts[1][i]) + parts[2][i]
                         };
                         let product = f64::from(widen(&host_x[i])) * f64::from(a) * f64::from(dy);
-                        sum += product;
-                        magnitude += product.abs();
+                        *sum += product;
+                        *magnitude += product.abs();
                     }
+                }
+                let dgain = trial.read::<f32>(&dgain);
+                for (c, (&got, (sum, magnitude))) in dgain.iter().zip(sums).enumerate() {
                     if c == 17 {
                         assert!(got.is_nan(), "dgain[17] = {got}, {label}");
                     } else {
@@ -507,6 +505,14 @@ fn norm_gain_on_sm120() {
                         );
                     }
                 }
+                // x, the terms, direct and dx, g: the bytes both kernels move.
+                let bytes = n * (12 + terms * if narrow { 2 } else { 4 });
+                let fused_ms = per_call(&trial, fused);
+                let reverse_ms = per_call(&trial, reverse);
+                println!(
+                    "{label}: ff_norm_gain {fused_ms:.3} ms/call ({:.0} GB/s), ff_norm_backward {reverse_ms:.3} ms/call",
+                    f64::from(u32::try_from(bytes).unwrap()) / fused_ms / 1e6
+                );
             }
         }
     });
