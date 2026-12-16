@@ -159,7 +159,8 @@ fn step(
             }
         }
         let n = u32::try_from(group.len()).expect("live games fit in u32");
-        let elapsed = clock().strict_sub(start);
+        // A wall clock can step back.
+        let elapsed = clock().saturating_sub(start);
         let slot = depth.strict_sub(1);
         stats.plies[slot] = stats.plies[slot].strict_add(n);
         stats.micros[slot] = stats.micros[slot].strict_add(elapsed);
@@ -167,33 +168,40 @@ fn step(
     return Ok(());
 }
 
-// Plies, finished games by result, the mean and upper median length,
-// the d1-vs-d4 argmax disagreement rate and plies per second per depth.
+// Plies, finished games by result, the mean and upper median length, the
+// d1-vs-d4 argmax disagreement rate and plies per second of wall time per
+// depth group. An empty count reads as 0.
 fn line(stats: &Stats) -> String {
+    let ratio = |n: f64, d: f64| if d > 0.0 { n / d } else { 0.0 };
     let plies = stats.plies.iter().copied().fold(0, u32::strict_add);
     let mut lengths = stats.ends.iter().map(|&(_, n)| n).collect::<Vec<_>>();
     lengths.sort_unstable();
     let done = u32::try_from(lengths.len()).expect("games fit in u32");
     let total = lengths.iter().copied().fold(0, u32::strict_add);
     let median = lengths.get(lengths.len() / 2).copied().unwrap_or_default();
-    // A mate's winner played its last ply: White after an odd count.
-    let won = |side| {
-        let wins = stats
-            .ends
-            .iter()
-            .filter(|(end, n)| end.is_some_and(|o| o.winner().is_some()) && n % 2 == side);
-        return wins.count();
+    let ends = stats.ends.iter().map(|&(end, _)| end);
+    let white = game::initial().board.side();
+    let wins = |side| {
+        let won = ends
+            .clone()
+            .filter(|end| end.is_some_and(|o| o.winner() == Some(side)));
+        return won.count();
     };
+    let draws = ends
+        .clone()
+        .filter(|end| end.is_some_and(|o| o.winner().is_none()));
+    let capped = ends.clone().filter(Option::is_none);
     let rates = (1..)
         .zip(stats.plies.iter().zip(stats.micros))
-        .map(|(d, (&n, us))| format!("d{d}={:.0}", f64::from(n) * 1e6 / us as f64));
+        .map(|(d, (&n, us))| format!("d{d}={:.0}", ratio(f64::from(n) * 1e6, us as f64)));
     return format!(
-        "plies={plies} games={done} white={} black={} draws={} length_mean={:.1} length_median={median} d1_d4_disagree={:.4} plies_per_s {}",
-        won(1),
-        won(0),
-        lengths.len().strict_sub(won(0)).strict_sub(won(1)),
-        f64::from(total) / f64::from(done),
-        f64::from(stats.disagree) / f64::from(stats.gauged),
+        "plies={plies} games={done} white={} black={} draws={} capped={} length_mean={:.1} length_median={median} d1_d4_disagree={:.4} wall_plies_per_s {}",
+        wins(white),
+        wins(white.inv()),
+        draws.count(),
+        capped.count(),
+        ratio(f64::from(total), f64::from(done)),
+        ratio(f64::from(stats.disagree), f64::from(stats.gauged)),
         rates.collect::<Vec<_>>().join(" "),
     );
 }

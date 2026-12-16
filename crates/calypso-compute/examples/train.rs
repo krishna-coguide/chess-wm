@@ -52,6 +52,8 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => None,
     };
+    let weight = |w: &str| w.parse::<u32>().map_err(|_| bad);
+    let depths_of = move |list: &str| list.split(',').map(weight).collect::<Result<_, _>>();
     // `xl selfplay <state> <games> <plies> [depths=a,b,c,d] [omega=W] [tau=T] [seed=S]`
     let selfplay = match args {
         [cmd, action, _, games, plies, rest @ ..]
@@ -60,11 +62,8 @@ fn run(args: &[OsString]) -> io::Result<()> {
             let (mut depths, mut omega, mut tau, mut seed) = (None, None, None, None);
             for arg in rest {
                 let text = arg.to_str().ok_or(bad)?;
-                let weight = |w: &str| w.parse::<u32>().map_err(|_| bad);
                 match text.split_once('=') {
-                    Some(("depths", list)) if depths.is_none() => {
-                        depths = Some(list.split(',').map(weight).collect::<Result<_, _>>()?);
-                    }
+                    Some(("depths", list)) if depths.is_none() => depths = Some(depths_of(list)?),
                     Some(("omega", w)) if omega.is_none() => {
                         omega = Some(w.parse::<f32>().map_err(|_| bad)?);
                     }
@@ -117,7 +116,6 @@ fn run(args: &[OsString]) -> io::Result<()> {
             let mut sphere = false;
             let mut alldepths = None;
             let mut env_file = None;
-            let weight = |w: &str| w.parse::<u32>().map_err(|_| bad);
             // `S<k>:<weight>`
             let pool = move |p: &str| {
                 let (stage, w) = p.split_once(':').ok_or(bad)?;
@@ -125,7 +123,6 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 let k = k.filter(|k| format!("S{k}") == stage).ok_or(bad)?;
                 Ok::<_, ErrorKind>((k, weight(w)?))
             };
-            let depths_of = move |list: &str| list.split(',').map(weight).collect::<Result<_, _>>();
             let pools_of = move |list: &str| list.split(',').map(pool).collect::<Result<_, _>>();
             let cap = move |tau: &str| {
                 let tau = tau.parse::<f32>().ok();
