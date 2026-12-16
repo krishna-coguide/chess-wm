@@ -214,10 +214,6 @@ fn targets_and_anchor(diag: &Diagnostics, rows: &[(Vec<f32>, Vec<f32>)]) -> (f64
 // (stage2-design.md). Returns the batch and each row's π' and π_ref values.
 fn pass(games: Vec<Sample>, knobs: &Learn) -> io::Result<(Batch, Reported)> {
     let index = |i: usize| u32::try_from(i).expect("batch slots and game indices fit in u32");
-    let rows = games
-        .iter()
-        .map(|s| s.roots.len())
-        .fold(0, usize::strict_add);
     let mut batch = Batch {
         games: games.len(),
         features: Vec::new(),
@@ -234,10 +230,12 @@ fn pass(games: Vec<Sample>, knobs: &Learn) -> io::Result<(Batch, Reported)> {
         roots: Vec::new(),
         cells: Vec::new(),
     };
-    soft.q.try_reserve(rows.strict_mul(MOVE_COUNT))?;
-    soft.q.resize(rows.strict_mul(MOVE_COUNT), 0.0);
     let mut values = Vec::new();
     for sample in games {
+        // Reader ranges need each game's asks in slot order.
+        if !sample.roots.is_sorted_by_key(|root| root.slot) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let start = batch.bounds.len() / 2;
         let (_, earlier) = sample
             .game
@@ -255,15 +253,16 @@ fn pass(games: Vec<Sample>, knobs: &Learn) -> io::Result<(Batch, Reported)> {
                 batch.features.extend(square.features);
             }
             batch.targets.push(root.played);
-            let q = &mut soft.q[row.strict_mul(MOVE_COUNT)..][..MOVE_COUNT];
             let pull = knobs.pg_weight * root.advantage;
-            for &(cell, p) in &root.target {
-                q[usize::try_from(cell).expect("u32 fits in usize")] += p;
-            }
-            for &(cell, p) in &root.reference {
-                q[usize::try_from(cell).expect("u32 fits in usize")] += knobs.kl_beta * p;
-            }
-            q[usize::try_from(root.played).expect("u32 fits in usize")] += pull;
+            let at = |cell: u32| {
+                let cell = usize::try_from(cell).expect("u32 fits in usize");
+                row.strict_mul(MOVE_COUNT).strict_add(cell)
+            };
+            let target = root.target.iter().map(|&(cell, p)| (at(cell), p));
+            let reference = root.reference.iter();
+            let reference = reference.map(|&(cell, p)| (at(cell), knobs.kl_beta * p));
+            soft.q.extend(target.chain(reference));
+            soft.q.push((at(root.played), pull));
             let c = 1.0 + knobs.kl_beta + pull;
             for (scales, share) in soft.scales.iter_mut().zip(exit_shares(root.reversal)) {
                 scales.extend([c, share]);
@@ -393,7 +392,7 @@ impl Dispatch {
         let skips = learner.skips.iter().filter(|&&s| s).count();
         let drifted =
             (report.visit_rms - learner.visit_start).abs() > LG_DRIFT * learner.visit_start;
-        if learner.lg == Lg::Open && (drifted || skips.strict_mul(100) > learner.skips.len()) {
+        if learner.lg == Lg::Open && (drifted || skips.strict_mul(100) > SKIP_WINDOW) {
             learner.lg = Lg::Refrozen;
         }
         report.lg_state = learner.lg;
@@ -406,6 +405,7 @@ impl Dispatch {
         fs::create_dir(dir)?;
         let t = &learner.training;
         let h = &learner.header;
+        // The learner's optimizer step: counted from zero after a momentum reset.
         write_file(&dir.join("state"), |out| {
             let p = Progress::default();
             p.write_header(out, h.roots, h.moves, h.multiplier, t.step, &h.depths)?;
@@ -582,10 +582,10 @@ mod live_tests {
                         let n = batch.targets.len();
                         assert_eq!(n, 1024);
                         if soft {
-                            let mut q = vec![0.0f32; n.strict_mul(MOVE_COUNT)];
-                            for (row, &cell) in batch.targets.iter().enumerate() {
-                                q[row * MOVE_COUNT + usize::try_from(cell).unwrap()] = 1.0;
-                            }
+                            let q = (0..).zip(&batch.targets).map(|(row, &cell)| {
+                                (row * MOVE_COUNT + usize::try_from(cell).unwrap(), 1.0)
+                            });
+                            let q = q.collect();
                             batch.soft = Some(Soft {
                                 q,
                                 scales: vec![vec![1.0; n.strict_mul(2)]; EXITS.len()],
