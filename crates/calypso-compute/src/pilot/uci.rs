@@ -223,7 +223,7 @@ impl Dispatch {
                 asks: Vec::new(),
             };
             let (mut roots, mut flat) = (Vec::new(), Vec::<u32>::new());
-            for (root, &i) in (0..).zip(chunk) {
+            for (root, &i) in (0u32..).zip(chunk) {
                 push_slots(&mut batch, &games[i].events);
                 batch.asks.push(index(batch.bounds.len() / 2).strict_sub(1));
                 for row in game::square_rows(games[i]) {
