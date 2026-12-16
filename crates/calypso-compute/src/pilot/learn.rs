@@ -442,17 +442,20 @@ fn learner(
 }
 
 // An XL state (v2 to v5) as learner masters. With `reset_momentum` the Muon
-// momentum and Adam moments start at zero, else as saved.
+// momentum and Adam moments start at zero at step zero, else as saved.
 pub(super) fn read_learner(
     d: &mut Dispatch,
     state: &Path,
     reset_momentum: bool,
 ) -> io::Result<(Learner, Model<Projection>)> {
     let (header, mut values) = checkpoint::read_state(state)?;
+    // Zero moments restart Adam's bias correction at step one.
+    let mut step = header.step;
     if reset_momentum {
         values[super::model::layout(d.size).values..].fill(0.0);
+        step = 0;
     }
-    let (training, model) = read_training(d, header.step, Some(values))?;
+    let (training, model) = read_training(d, step, Some(values))?;
     let learner = learner(d, training, &model, header)?;
     return Ok((learner, model));
 }
@@ -485,5 +488,220 @@ mod tests {
             define_kernel(&kernel).unwrap(),
             &[ReadOnly, ReadOnly, ReadWrite],
         );
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::super::live_tests::check;
+    use super::super::model::Size;
+    use super::super::{BATCH_ROOTS, deepest, read_batch};
+    use super::*;
+    use std::fmt::Write;
+
+    // Plies of a game that never repeats a position five times: the knights
+    // return together only every 40 plies (live_tests.rs::time_xl_updates).
+    fn line(plies: usize) -> String {
+        let mut game = String::from("f2f3 d7d5 g2g4 e7e5");
+        let white = "b1a3 a3c4 c4e3 e3g2 g2f4 f4d3 d3f2 f2e4 e4c3 c3b1";
+        let black = "b8a6 a6c5 c5d7 d7b8";
+        let pairs = white.split(' ').cycle().zip(black.split(' ').cycle());
+        for (w, b) in pairs.take(plies.strict_sub(4) / 2) {
+            write!(game, " {w} {b}").unwrap();
+        }
+        game.push('\n');
+        return game;
+    }
+
+    fn values(
+        d: &mut Dispatch,
+        training: &Training,
+        model: &Model<Projection>,
+        passes: Vec<Batch>,
+        exits: &[u32],
+    ) -> Vec<f32> {
+        let (gradient, ..) = d
+            .read_accumulation(training, model, passes, 3, exits)
+            .unwrap()
+            .expect("finite passes");
+        return d.read_values(&gradient.values).unwrap();
+    }
+
+    fn same(a: &[f32], b: &[f32]) {
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().any(|&x| x != 0.0));
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "{i}");
+        }
+    }
+
+    // Every slot asking, in slot order, is the contiguous training pass:
+    // the reader ranges equal [k, game end), so all four exits' gradients
+    // match bit for bit.
+    #[test]
+    #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+    fn identity_asks() {
+        check(|d| {
+            if d.size == Size::Pilot {
+                return;
+            }
+            let (training, model) = read_training(d, 0, None).unwrap();
+            let games = "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6\nd2d4 d7d5 c2c4\ng1f3 g8f6 c2c4 e7e6 b1c3\n";
+            let batch = |asks: bool| {
+                let mut batch = read_batch(&mut games.as_bytes(), &mut None, 3, BATCH_ROOTS)
+                    .unwrap()
+                    .unwrap();
+                if asks {
+                    batch.asks = (0..u32::try_from(batch.targets.len()).unwrap()).collect();
+                }
+                batch
+            };
+            let plain = values(d, &training, &model, vec![batch(false)], &EXITS);
+            let asked = values(d, &training, &model, vec![batch(true)], &EXITS);
+            same(&plain, &asked);
+        });
+    }
+
+    // Eight passes of 1,024 moves: q one-hot at the played cell with c = s = 1
+    // gives the cross-entropy gradient bit for bit, both normalized by the
+    // update's 8,192 moves.
+    #[test]
+    #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+    fn soft_targets_match_cross_entropy() {
+        check(|d| {
+            if d.size == Size::Pilot {
+                return;
+            }
+            let (training, model) = read_training(d, 0, None).unwrap();
+            let games = line(128).repeat(8);
+            let passes = |soft: bool| {
+                (0..8)
+                    .map(|_| {
+                        let mut batch =
+                            read_batch(&mut games.as_bytes(), &mut None, 8, BATCH_ROOTS)
+                                .unwrap()
+                                .unwrap();
+                        let n = batch.targets.len();
+                        assert_eq!(n, 1024);
+                        if soft {
+                            let mut q = vec![0.0f32; n.strict_mul(MOVE_COUNT)];
+                            for (row, &cell) in batch.targets.iter().enumerate() {
+                                q[row * MOVE_COUNT + usize::try_from(cell).unwrap()] = 1.0;
+                            }
+                            batch.soft = Some(Soft {
+                                q,
+                                scales: vec![vec![1.0; n.strict_mul(2)]; EXITS.len()],
+                                roots: (0..u32::try_from(n).unwrap()).collect(),
+                                cells: batch.targets.clone(),
+                            });
+                        }
+                        batch
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let exits = deepest(EXITS.len());
+            let plain = values(d, &training, &model, passes(false), &exits);
+            let soft = values(d, &training, &model, passes(true), &exits);
+            same(&plain, &soft);
+        });
+    }
+
+    // Uniform targets on every legal cell, the first 16 as the anchor.
+    fn samples(games: usize, plies: usize) -> Vec<Sample> {
+        return (0..games)
+            .map(|_| {
+                let mut game = game::initial();
+                let mut roots = Vec::new();
+                for (slot, text) in (0u32..).zip(line(plies).trim_end().split(' ')) {
+                    let legal = game::legal_cells(&game);
+                    let cell = |&(_, c): &(game::Move, usize)| u32::try_from(c).unwrap();
+                    let share = |n: usize| 1.0 / f32::from(u16::try_from(n).unwrap());
+                    let target = legal.iter().map(|m| (cell(m), share(legal.len())));
+                    let anchor = legal.len().min(16);
+                    let reference = legal[..anchor].iter().map(|m| (cell(m), share(anchor)));
+                    let mv = game::parse_uci(&game, text).unwrap();
+                    let played = game::play(&mut game, mv).unwrap();
+                    if slot % 2 == 0 {
+                        roots.push(Root {
+                            slot,
+                            target: target.collect(),
+                            reference: reference.collect(),
+                            played: u32::try_from(played).unwrap(),
+                            advantage: if slot % 4 == 0 { 0.5 } else { -0.5 },
+                            reversal: slot % 3 == 0,
+                        });
+                    }
+                }
+                Sample { game, roots }
+            })
+            .collect();
+    }
+
+    // The seed model saved, loaded with fresh moments and updated once over
+    // two passes of at most 64 rows; then the save reads back as masters.
+    #[test]
+    #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
+    fn rl_update_round_trip() {
+        check(|d| {
+            if d.size == Size::Pilot {
+                return;
+            }
+            let root = std::env::temp_dir().join(format!("rl_update-{}", std::process::id()));
+            if root.try_exists().unwrap() {
+                fs::remove_dir_all(&root).unwrap();
+            }
+            fs::create_dir(&root).unwrap();
+            let (training, model) = read_training(d, 0, None).unwrap();
+            let header = Header {
+                roots: 64,
+                moves: 80,
+                step: 0,
+                multiplier: 1.0,
+                depths: vec![30, 25, 25, 20],
+            };
+            let seed = learner(d, training, &model, header).unwrap();
+            d.write_rl_save(&seed, &root.join("seed")).unwrap();
+            drop((seed, model));
+            let (mut learner, model) = read_learner(d, &root.join("seed/state"), true).unwrap();
+            let knobs = Learn {
+                pass: 64,
+                multiplier: 0.1,
+                pg_weight: 0.15,
+                kl_beta: 0.01,
+                lg_after: 0,
+            };
+            let (model, report) = d
+                .read_rl_update(&mut learner, model, samples(4, 40), &knobs)
+                .unwrap();
+            println!(
+                "rows={} target_ce={} kl_anchor={} entropy={:?} norm={} flip_pct={} visit_rms={} lg={}",
+                report.rows,
+                report.target_ce,
+                report.kl_anchor,
+                report.entropy,
+                report.norm,
+                report.flip_pct,
+                report.visit_rms,
+                report.lg_state.as_str()
+            );
+            assert_eq!(report.rows, 80);
+            assert!(!report.skipped);
+            assert!(report.target_ce.is_finite() && report.target_ce > 0.0);
+            assert!(report.kl_anchor.is_finite());
+            assert!(report.entropy.iter().all(|h| h.is_finite() && *h > 0.0));
+            assert!(report.norm.is_finite() && report.norm > 0.0);
+            assert!(report.flip_pct > 0.0 && report.flip_pct <= 100.0);
+            assert!(report.lg_state != Lg::Frozen);
+            drop(model);
+            let dir = root.join("one");
+            d.write_rl_save(&learner, &dir).unwrap();
+            let again = d.write_rl_save(&learner, &dir).unwrap_err();
+            assert_eq!(again.kind(), ErrorKind::AlreadyExists);
+            let (masters, visits, roots, step, _) =
+                checkpoint::read_masters(&dir.join("state")).unwrap();
+            assert_eq!((visits, roots, step), (4, 64, 1));
+            same(&masters, &d.read_values(&learner.training.master).unwrap());
+            fs::remove_dir_all(&root).unwrap();
+        });
     }
 }
