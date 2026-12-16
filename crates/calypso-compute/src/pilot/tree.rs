@@ -126,15 +126,16 @@ fn back_up(
 }
 
 /// The value for the root's mover of each of the given legal `moves` of
-/// every root, in move order: after each move, each ply of `widths` keeps
-/// the top-k replies as `decide` does, with the same leaves and minimax.
+/// every root, in move order, and whether the move mates now: after each
+/// move, each ply of `widths` keeps the top-k replies as `decide` does,
+/// with the same leaves and minimax.
 pub(super) fn values(
     roots: &[&Game],
     moves: &[Vec<Move>],
     widths: &[usize],
     score: &mut impl FnMut(&[&Game], &[Vec<u32>]) -> io::Result<Vec<Vec<f32>>>,
     leaf: &mut impl FnMut(&[&Game]) -> io::Result<Vec<f64>>,
-) -> io::Result<Vec<Vec<f64>>> {
+) -> io::Result<Vec<Vec<(f64, bool)>>> {
     let start = (0..roots.len())
         .map(|r| Node {
             game: roots[r].clone(),
@@ -154,9 +155,7 @@ pub(super) fn values(
         layers.push(children);
     }
     back_up(roots, &mut layers, leaf)?;
-    let mut rest = layers[1]
-        .iter()
-        .map(|node| node.value.expect("every child has a value"));
+    let mut rest = layers[1].iter().map(scored);
     return Ok(moves
         .iter()
         .map(|m| rest.by_ref().take(m.len()).collect())
@@ -178,7 +177,7 @@ pub(super) fn decide(
     score: &mut impl FnMut(&[&Game], &[Vec<u32>]) -> io::Result<Vec<Vec<f32>>>,
     leaf: &mut impl FnMut(&[&Game]) -> io::Result<Vec<f64>>,
 ) -> io::Result<Vec<(Move, Move)>> {
-    let mut picks = roots
+    let picks = roots
         .iter()
         .map(|root| match game::legal_moves(root).as_slice() {
             [mv] => Some((*mv, *mv)),
@@ -202,22 +201,47 @@ pub(super) fn decide(
     }
     back_up(roots, &mut layers, leaf)?;
     // Children follow their root in policy order, so the first is the
-    // plain argmax and a strict comparison keeps the higher policy score.
-    let mut best: Vec<Option<(f64, bool)>> = vec![None; roots.len()];
+    // plain argmax.
+    let mut children: Vec<Vec<(Move, (f64, bool))>> = vec![Vec::new(); roots.len()];
     for child in layers.get(1).into_iter().flatten() {
-        let value = child.value.expect("every child has a value");
-        let mates = game::ending(&child.game).is_some_and(|end| end.winner().is_some());
-        let pick = picks[child.root].get_or_insert((child.mv, child.mv));
-        let better = best[child.root].is_none_or(|best| (value, mates) > best);
-        if better {
-            pick.0 = child.mv;
-            best[child.root] = Some((value, mates));
-        }
+        children[child.root].push((child.mv, scored(child)));
     }
     return Ok(picks
         .into_iter()
-        .map(|pick| pick.expect("every root has a move"))
+        .zip(children)
+        .map(|(pick, c)| {
+            pick.unwrap_or_else(|| {
+                let at = choose(&c.iter().map(|&(_, s)| s).collect::<Vec<_>>(), 0.0);
+                return (c[at].0, c[0].0);
+            })
+        })
         .collect());
+}
+
+// A child's value and whether its move mates now.
+fn scored(child: &Node) -> (f64, bool) {
+    let value = child.value.expect("every child has a value");
+    let mates = game::ending(&child.game).is_some_and(|end| end.winner().is_some());
+    return (value, mates);
+}
+
+/// The index `decide` plays among candidates in policy order, from their
+/// (value, mates now): the highest value, a mate now first among equals
+/// (values are at most 1, a mate's), ties to the earlier. A `margin` above 0
+/// leaves the first only for a mate now or a value at least `margin` above
+/// the first's.
+pub(super) fn choose(scored: &[(f64, bool)], margin: f64) -> usize {
+    let mut at = 0;
+    for (i, &s) in scored.iter().enumerate() {
+        if s > scored[at] {
+            at = i;
+        }
+    }
+    let (value, mates) = scored[at];
+    if mates || value - scored[0].0 >= margin {
+        return at;
+    }
+    return 0;
 }
 
 #[cfg(test)]
@@ -294,6 +318,24 @@ mod tests {
                     assert_eq!(found, (pick.into(), plain.into()), "{fen} {widths:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn chooses_like_decide() {
+        let (mate, win) = ((1.0, true), (1.0, false));
+        for (scored, margin, expected) in [
+            // A mate now beats an equal value and any margin.
+            (&[win, (0.5, false), mate][..], 0.0, 2),
+            (&[(0.5, false), mate], 0.9, 1),
+            // A tie keeps the first, the policy argmax.
+            (&[(0.6, false), (0.6, false)], 0.0, 0),
+            (&[(0.5, false), (0.6, false), (0.6, false)], 0.0, 1),
+            // The margin vetoes a small gain only.
+            (&[(0.5, false), (0.51, false)], 0.02, 0),
+            (&[(0.5, false), (0.53, false)], 0.02, 1),
+        ] {
+            assert_eq!(choose(scored, margin), expected, "{scored:?} {margin}");
         }
     }
 }
