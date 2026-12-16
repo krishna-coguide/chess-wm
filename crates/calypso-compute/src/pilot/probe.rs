@@ -6,7 +6,7 @@
 use super::ladder::uci_moves;
 use super::rl::{legal_u32, policy};
 use super::selfplay::argmax;
-use super::stockfish::{LABEL_HASH, score_cp};
+use super::stockfish::score_cp;
 use super::*;
 use game::{Game, Move};
 use std::collections::HashMap;
@@ -192,7 +192,8 @@ pub(super) fn columns([d1, d4]: &[Probe; 2]) -> String {
 
 /// The held-out probe (RUN10 spec, section 2) of XL with the masters of a
 /// version 2 to 5 `state` over the probe file at `probe`, with Stockfish
-/// at `stockfish` as `pool` processes for argmaxes off the stored moves.
+/// at `stockfish` as `pool` processes of `hash` MB hash for argmaxes off
+/// the stored moves.
 /// Returns one line: the position count and the rl.csv probe columns as
 /// `name=value`. Reports a bad probe line. The caller owns and drains the client.
 pub fn read_probe(
@@ -200,11 +201,12 @@ pub fn read_probe(
     state: &Path,
     probe: &Path,
     stockfish: &Path,
+    hash: u32,
     pool: usize,
     memory: impl Fn(bool) -> io::Result<()>,
     report: impl Fn(String),
 ) -> io::Result<String> {
-    if pool == 0 {
+    if pool == 0 || hash == 0 {
         return Err(ErrorKind::InvalidInput.into());
     }
     let positions = read_probe_file(probe, &report)?;
@@ -214,7 +216,7 @@ pub fn read_probe(
         return d.read_legal_scores(&model, games, cells, &EXITS, 0.0);
     };
     let mut processes = (0..pool)
-        .map(|_| open_stockfish(stockfish, LABEL_HASH))
+        .map(|_| open_stockfish(stockfish, hash))
         .collect::<io::Result<Vec<_>>>()?;
     let mut jobs = |jobs: &[Job]| read_jobs(&mut processes, jobs, TEMPERATURE);
     let probe = evaluate(&positions, &mut HashMap::new(), &mut score, &mut jobs)?;
