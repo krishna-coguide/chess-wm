@@ -37,8 +37,7 @@ pub(super) fn top(scores: &[f32], cells: &[u32], k: usize) -> Vec<usize> {
 }
 
 // The top `k` children of every unfinished node in one `score` call, in
-// node then policy order. A forced ending or claimable draw is exact: 1 or
-// 0 for the root's mover winning or losing, else ½.
+// node then policy order.
 fn expand(
     roots: &[&Game],
     nodes: &[Node],
@@ -61,24 +60,107 @@ fn expand(
     let scores = score(&games, &cells)?;
     let mut children = Vec::new();
     for (((&i, moves), cells), row) in open.iter().zip(&legal).zip(&cells).zip(&scores) {
-        let us = roots[nodes[i].root].board.side();
-        for j in top(row, cells, k) {
-            let mut game = nodes[i].game.clone();
-            game::play(&mut game, moves[j].0).expect("legal moves play");
-            let value = outcome(&game).map(|end| match end.winner() {
-                Some(side) => f64::from(u8::from(side == us)),
-                None => 0.5,
-            });
-            children.push(Node {
-                game,
-                root: nodes[i].root,
-                parent: i,
-                mv: moves[j].0,
-                value,
-            });
-        }
+        let picks = top(row, cells, k).into_iter();
+        children.extend(picks.map(|j| child(roots, nodes, i, moves[j].0)));
     }
     return Ok(children);
+}
+
+// Node `i` after the legal `mv`. A forced ending or claimable draw is
+// exact: 1 or 0 for the root's mover winning or losing, else ½.
+fn child(roots: &[&Game], nodes: &[Node], i: usize, mv: Move) -> Node {
+    let us = roots[nodes[i].root].board.side();
+    let mut game = nodes[i].game.clone();
+    game::play(&mut game, mv).expect("legal moves play");
+    let value = outcome(&game).map(|end| match end.winner() {
+        Some(side) => f64::from(u8::from(side == us)),
+        None => 0.5,
+    });
+    return Node {
+        game,
+        root: nodes[i].root,
+        parent: i,
+        mv,
+        value,
+    };
+}
+
+// Leaf values for every unfinished node of the last layer, then minimax up
+// to the root's children: the max at the root mover's nodes, else the min.
+fn back_up(
+    roots: &[&Game],
+    layers: &mut [Vec<Node>],
+    leaf: &mut impl FnMut(&[&Game]) -> io::Result<Vec<f64>>,
+) -> io::Result<()> {
+    let last = layers.last_mut().expect("the root layer");
+    let open = (0..last.len())
+        .filter(|&i| last[i].value.is_none())
+        .collect::<Vec<_>>();
+    let games = open.iter().map(|&i| &last[i].game).collect::<Vec<_>>();
+    let values = leaf(&games)?;
+    for (&i, value) in open.iter().zip(values) {
+        let node = &mut last[i];
+        let ours = node.game.board.side() == roots[node.root].board.side();
+        node.value = Some(if ours { value } else { 1.0 - value });
+    }
+    for d in (1..layers.len().strict_sub(1)).rev() {
+        let (upper, lower) = layers.split_at_mut(d.strict_add(1));
+        let nodes = &mut upper[d];
+        let mut backed: Vec<Option<f64>> = vec![None; nodes.len()];
+        for child in &lower[0] {
+            let value = child.value.expect("every child has a value");
+            let node = &nodes[child.parent];
+            let ours = node.game.board.side() == roots[node.root].board.side();
+            backed[child.parent] = Some(match backed[child.parent] {
+                None => value,
+                Some(best) if ours => best.max(value),
+                Some(best) => best.min(value),
+            });
+        }
+        // Finished nodes have no children and keep their exact values.
+        for (node, value) in nodes.iter_mut().zip(backed) {
+            node.value = node.value.or(value);
+        }
+    }
+    return Ok(());
+}
+
+/// The value for the root's mover of each of the given legal `moves` of
+/// every root, in move order: after each move, each ply of `widths` keeps
+/// the top-k replies as `decide` does, with the same leaves and minimax.
+pub(super) fn values(
+    roots: &[&Game],
+    moves: &[Vec<Move>],
+    widths: &[usize],
+    score: &mut impl FnMut(&[&Game], &[Vec<u32>]) -> io::Result<Vec<Vec<f32>>>,
+    leaf: &mut impl FnMut(&[&Game]) -> io::Result<Vec<f64>>,
+) -> io::Result<Vec<Vec<f64>>> {
+    let start = (0..roots.len())
+        .map(|r| Node {
+            game: roots[r].clone(),
+            root: r,
+            parent: r,
+            mv: Move::NULL,
+            value: None,
+        })
+        .collect::<Vec<_>>();
+    let first = (0..roots.len())
+        .flat_map(|r| moves[r].iter().map(move |&mv| (r, mv)))
+        .map(|(r, mv)| child(roots, &start, r, mv))
+        .collect();
+    let mut layers = vec![start, first];
+    for &k in widths {
+        let children = expand(roots, layers.last().expect("the first layer"), k, score)?;
+        layers.push(children);
+    }
+    back_up(roots, &mut layers, leaf)?;
+    let mut rest = layers[1]
+        .iter()
+        .map(|node| node.value.expect("every child has a value"));
+    return Ok(moves
+        .iter()
+        .map(|m| rest.by_ref().take(m.len()).collect())
+        .collect());
 }
 
 /// One move per root, all live, and the policy's top move: a root with a
@@ -118,36 +200,7 @@ pub(super) fn decide(
         let children = expand(roots, layers.last().expect("the root layer"), k, score)?;
         layers.push(children);
     }
-    let last = layers.last_mut().expect("the root layer");
-    let open = (0..last.len())
-        .filter(|&i| last[i].value.is_none())
-        .collect::<Vec<_>>();
-    let games = open.iter().map(|&i| &last[i].game).collect::<Vec<_>>();
-    let values = leaf(&games)?;
-    for (&i, value) in open.iter().zip(values) {
-        let node = &mut last[i];
-        let ours = node.game.board.side() == roots[node.root].board.side();
-        node.value = Some(if ours { value } else { 1.0 - value });
-    }
-    for d in (1..layers.len().strict_sub(1)).rev() {
-        let (upper, lower) = layers.split_at_mut(d.strict_add(1));
-        let nodes = &mut upper[d];
-        let mut backed: Vec<Option<f64>> = vec![None; nodes.len()];
-        for child in &lower[0] {
-            let value = child.value.expect("every child has a value");
-            let node = &nodes[child.parent];
-            let ours = node.game.board.side() == roots[node.root].board.side();
-            backed[child.parent] = Some(match backed[child.parent] {
-                None => value,
-                Some(best) if ours => best.max(value),
-                Some(best) => best.min(value),
-            });
-        }
-        // Finished nodes have no children and keep their exact values.
-        for (node, value) in nodes.iter_mut().zip(backed) {
-            node.value = node.value.or(value);
-        }
-    }
+    back_up(roots, &mut layers, leaf)?;
     // Children follow their root in policy order, so the first is the
     // plain argmax and a strict comparison keeps the higher policy score.
     let mut best: Vec<Option<(f64, bool)>> = vec![None; roots.len()];

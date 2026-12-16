@@ -15,12 +15,18 @@ const WAIT: Duration = Duration::from_mins(1);
 // Ladder defaults: book pairs per rung and Stockfish processes.
 const PAIRS: usize = 200;
 const POOL: usize = 14;
+// RL default opening book, as in the ladder runs.
+const BOOK: &str = "8moves_v3.pgn";
 
 fn micros() -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     return u64::try_from(now.as_micros()).expect("Unix microseconds fit");
+}
+
+fn parse<T: std::str::FromStr>(value: &str) -> Result<T, ErrorKind> {
+    return value.parse().map_err(|_| ErrorKind::InvalidInput);
 }
 
 fn run(args: &[OsString]) -> io::Result<()> {
@@ -147,12 +153,75 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => None,
     };
+    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [save_every=N] [seed=S]`
+    let rl = match args {
+        [cmd, action, _, _, rest @ ..] if cmd == "xl" && action == "rl" => {
+            let mut knobs = calypso_compute::RlKnobs {
+                reset_momentum: true,
+                max_updates: 0,
+                games: 2048,
+                rows: 8192,
+                pass: 768,
+                leaf: calypso_compute::Leaf::NnueDepth1,
+                tree_ply: 2,
+                hard_ply4_frac: 0.0,
+                k: 4,
+                eta: 10.0,
+                pg_weight: 0.15,
+                kl_beta: 0.01,
+                mult: 0.10,
+                lg_after: 200,
+                sf_share: 0.15,
+                sf_nodes: vec![60, 120, 250],
+                pool: POOL,
+                save_every: 25,
+                seed: 0,
+            };
+            let (mut anchor, mut book, mut sf) = (None, Path::new(BOOK), Path::new("stockfish"));
+            for arg in rest {
+                let text = arg.to_str().ok_or(bad)?;
+                let (key, value) = text.split_once('=').ok_or(bad)?;
+                match key {
+                    "anchor" => anchor = Some(Path::new(value)),
+                    "reset_momentum" => knobs.reset_momentum = parse(value)?,
+                    "max_updates" => knobs.max_updates = parse(value)?,
+                    "book" => book = Path::new(value),
+                    "games" => knobs.games = parse(value)?,
+                    "rows" => knobs.rows = parse(value)?,
+                    "pass" => knobs.pass = parse(value)?,
+                    "leaf" => {
+                        knobs.leaf = calypso_compute::Leaf::from_str_value(value).ok_or(bad)?;
+                    }
+                    "tree_ply" => knobs.tree_ply = parse(value)?,
+                    "hard_ply4_frac" => knobs.hard_ply4_frac = parse(value)?,
+                    "k" => knobs.k = parse(value)?,
+                    "eta" => knobs.eta = parse(value)?,
+                    "pg_weight" => knobs.pg_weight = parse(value)?,
+                    "kl_beta" => knobs.kl_beta = parse(value)?,
+                    "mult" => knobs.mult = parse(value)?,
+                    "lg_after" => knobs.lg_after = parse(value)?,
+                    "sf_share" => knobs.sf_share = parse(value)?,
+                    "sf_nodes" => {
+                        knobs.sf_nodes = value.split(',').map(parse).collect::<Result<_, _>>()?;
+                    }
+                    "sf" => sf = Path::new(value),
+                    "pool" => knobs.pool = parse(value)?,
+                    "save_every" => knobs.save_every = parse(value)?,
+                    "seed" => knobs.seed = parse(value)?,
+                    _ => return Err(bad.into()),
+                }
+            }
+            Some((knobs, anchor, book, sf))
+        }
+        _ => None,
+    };
     let seeded = OsString::new();
     let (sample, reserved, prior, xl) = match args {
         [_, _, state, games, ..] if legal.is_some() => (state, Some(games), None, None),
         [_, _, state, list, ..] if heldout.is_some() => (state, Some(list), None, None),
         [_, _, state, ..] if selfplay.is_some() => (state, None, None, None),
         [_, _, state, book, ..] if ladder.is_some() => (state, Some(book), None, None),
+        [_, _, state, rundir, ..] if rl.is_some() => (state, Some(rundir), None, None),
         [_, state @ ..] if uci && state.len() <= 1 => {
             (state.first().unwrap_or(&seeded), None, None, None)
         }
@@ -333,6 +402,20 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     sf,
                     pool,
                     seed,
+                    micros,
+                    memory,
+                    |line| eprintln!("{line}"),
+                );
+            }
+            if let Some((knobs, anchor, book, sf)) = rl {
+                return calypso_compute::read_write_rl(
+                    &client,
+                    sample,
+                    anchor.unwrap_or(sample),
+                    reserved.expect("run directory"),
+                    book,
+                    sf,
+                    &knobs,
                     micros,
                     memory,
                     |line| eprintln!("{line}"),

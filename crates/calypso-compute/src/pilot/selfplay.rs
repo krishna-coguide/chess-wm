@@ -6,7 +6,7 @@ pub(super) const PLY_CAP: usize = 512;
 // Lock-step plies between progress lines.
 const REPORT_STEPS: usize = 64;
 // Default depth weights for visits 1 to 4.
-const DEPTHS: [u32; 4] = [40, 20, 20, 20];
+pub(super) const DEPTHS: [u32; 4] = [40, 20, 20, 20];
 // The four-visit group also exits after visit 1: its argmax against the
 // last exit's is the d1-vs-d4 disagreement gauge without another forward.
 const GAUGE: [u32; 4] = [1, 0, 0, 1];
@@ -51,7 +51,7 @@ fn fresh(depths: &[u32], state: &mut u64) -> Live {
 
 // Index of the highest legal score; equal scores, including signed zeros,
 // favor the lowest cell, as in game::choose.
-fn argmax(scores: &[f32], cells: &[u32]) -> usize {
+pub(super) fn argmax(scores: &[f32], cells: &[u32]) -> usize {
     return (0..scores.len())
         .max_by(|&a, &b| {
             scores[a]
@@ -66,7 +66,7 @@ fn argmax(scores: &[f32], cells: &[u32]) -> usize {
 // `tau`. FP64 weights are relative to the top score, so the total is at
 // least 1. A 53-bit uniform below 1 times the total rounds below the total,
 // and the running sum ends at exactly the total, so some prefix exceeds it.
-fn sample(scores: &[f32], tau: f64, state: &mut u64) -> usize {
+pub(super) fn sample(scores: &[f32], tau: f64, state: &mut u64) -> usize {
     let top = f64::from(scores.iter().copied().fold(f32::MIN, f32::max));
     let weights = scores
         .iter()

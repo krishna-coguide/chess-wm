@@ -61,7 +61,7 @@ struct Tally {
 // The openings of a PGN book in file order, replayed from the start: tag
 // lines, comments, move numbers and results are dropped, and
 // a result ends a game. None for a move that is not legal SAN.
-fn read_book(text: &str) -> Option<Vec<Game>> {
+pub(super) fn read_book(text: &str) -> Option<Vec<Game>> {
     // A brace comment runs to `}`, a `;` comment to the end of its line.
     let mut close = None;
     let movetext = text
@@ -119,7 +119,7 @@ fn select(mut openings: Vec<Game>, pairs: usize, seed: Option<u64>) -> Option<Ve
 }
 
 // The UCI moves of a game from the start position.
-fn uci_moves(game: &Game) -> Vec<String> {
+pub(super) fn uci_moves(game: &Game) -> Vec<String> {
     let square = |s: usize| {
         let file = char::from(b"abcdefgh"[s % 8]);
         return format!("{file}{}", (s / 8).strict_add(1));
@@ -155,6 +155,27 @@ fn result(live: &Live) -> Option<(usize, bool)> {
         return Some((points, false));
     }
     return (live.game.events.len() >= PLY_CAP).then_some((1, true));
+}
+
+// Stockfish's expected score at `limit` for the side to move of each
+// unfinished game.
+pub(super) fn leaf_values(
+    games: &[&Game],
+    limit: Limit,
+    stockfish: &mut impl FnMut(&[Job]) -> io::Result<Vec<Answer>>,
+) -> io::Result<Vec<f64>> {
+    let jobs = games
+        .iter()
+        .map(|game| Job::Leaf {
+            fen: game.board.to_string(),
+            limit,
+        })
+        .collect::<Vec<_>>();
+    let answers = stockfish(&jobs)?.into_iter().map(|answer| match answer {
+        Answer::Leaf { expected, .. } => expected,
+        Answer::Reply(_) => unreachable!("leaf jobs answer leaves"),
+    });
+    return Ok(answers.collect());
 }
 
 // One rung: every opening twice, Calypso White then Black, in lock step.
@@ -214,18 +235,7 @@ fn play_rung(
             })?,
             Variant::NnueDepth1 => decide(&roots, &TWO_PLY, score, &mut |games: &[&Game]| {
                 *leaves = leaves.strict_add(games.len());
-                let jobs = games
-                    .iter()
-                    .map(|game| Job::Leaf {
-                        fen: game.board.to_string(),
-                        limit: Limit::Depth(1),
-                    })
-                    .collect::<Vec<_>>();
-                let answers = stockfish(&jobs)?.into_iter().map(|answer| match answer {
-                    Answer::Leaf { expected, .. } => expected,
-                    Answer::Reply(_) => unreachable!("leaf jobs answer leaves"),
-                });
-                return Ok(answers.collect());
+                return leaf_values(games, Limit::Depth(1), stockfish);
             })?,
             Variant::Material4 => decide(&roots, &FOUR_PLY, score, &mut |games: &[&Game]| {
                 *leaves = leaves.strict_add(games.len());
