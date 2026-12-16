@@ -14,14 +14,15 @@ use std::collections::HashMap;
 /// The exits of one probe forward: d1 and d4.
 pub(super) const EXITS: [u32; 4] = [1, 0, 0, 1];
 /// The rl.csv columns of `columns`.
-pub(super) const COLUMNS: &str = "probe_top1_d1,probe_top1_d4,probe_cpl_d1,probe_cpl_d4,probe_blunder_d1,probe_blunder_d4,probe_H_d1,probe_H_d4";
+pub(super) const COLUMNS: &str = "probe_top1_d1,probe_top1_d4,probe_ce_d1,probe_ce_d4,probe_cpl_d1,probe_cpl_d4,probe_blunder_d1,probe_blunder_d4,probe_H_d1,probe_H_d4";
 // Nodes of the exact search of an argmax off a position's stored moves.
 const SEARCH_NODES: u64 = 20_000;
 // A loss of at least this many centipawns is a blunder.
 const BLUNDER: f64 = 100.0;
 
 // One probe position: the game from the start, its legal moves and cells,
-// and the stored (legal index, score_cp) pairs, best first.
+// and the stored (legal index, score_cp) pairs, best first, in centipawns
+// for the side to move.
 pub(super) struct Position {
     game: Game,
     legal: Vec<(Move, usize)>,
@@ -39,8 +40,9 @@ pub(super) struct Probe {
 }
 
 // The probe positions of a probe file: per line the UCI moves from the
-// start, a tab and best-first pairs of a legal move and its score_cp; `#`
-// lines and blank lines are skipped. Err is the first bad line, from 1.
+// start, a tab and best-first pairs of a legal move and its score_cp
+// (stockfish.rs::score_cp, centipawns for the side to move); `#` lines and
+// blank lines are skipped. Err is the first bad line, from 1.
 fn read_positions(text: &str) -> Result<Vec<Position>, usize> {
     let read = |line: &str| {
         let (moves, pairs) = line.split_once('\t')?;
@@ -174,17 +176,25 @@ pub(super) fn evaluate(
 // The values of COLUMNS.
 pub(super) fn columns([d1, d4]: &[Probe; 2]) -> String {
     return format!(
-        "{:.4},{:.4},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4}",
-        d1.top1, d4.top1, d1.cpl, d4.cpl, d1.blunder, d4.blunder, d1.entropy, d4.entropy
+        "{:.4},{:.4},{:.4},{:.4},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4}",
+        d1.top1,
+        d4.top1,
+        d1.ce,
+        d4.ce,
+        d1.cpl,
+        d4.cpl,
+        d1.blunder,
+        d4.blunder,
+        d1.entropy,
+        d4.entropy
     );
 }
 
 /// The held-out probe (RUN10 spec, section 2) of XL with the masters of a
 /// version 2 to 5 `state` over the probe file at `probe`, with Stockfish
 /// at `stockfish` as `pool` processes for argmaxes off the stored moves.
-/// Returns one line: the rl.csv probe columns as `name=value`, then the
-/// cross-entropy of the best stored move at d1 and d4. Reports a bad
-/// probe line. The caller owns and drains the client.
+/// Returns one line: the position count and the rl.csv probe columns as
+/// `name=value`. Reports a bad probe line. The caller owns and drains the client.
 pub fn read_probe(
     client: &Client,
     state: &Path,
@@ -211,13 +221,10 @@ pub fn read_probe(
     let values = columns(&probe);
     let pairs = COLUMNS.split(',').zip(values.split(','));
     let pairs = pairs.map(|(name, value)| format!("{name}={value}"));
-    let [d1, d4] = &probe;
     return Ok(format!(
-        "positions={} {} probe_ce_d1={:.4} probe_ce_d4={:.4}",
+        "positions={} {}",
         positions.len(),
-        pairs.collect::<Vec<_>>().join(" "),
-        d1.ce,
-        d4.ce
+        pairs.collect::<Vec<_>>().join(" ")
     ));
 }
 
