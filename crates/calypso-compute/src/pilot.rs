@@ -64,11 +64,12 @@ struct Batch {
     soft: Option<Soft>,
 }
 
-// A pass's soft targets: q per root over every cell, then per exit in visit
+// A pass's soft targets: q's terms as (root · MOVE_COUNT + cell, value),
+// summed into a dense table only when the pass runs, then per exit in visit
 // order (c, s) per root (policy.rs::coefficient). `cells` lists the cells
 // whose raw scores the update reports, at root `roots[j]` for entry j.
 struct Soft {
-    q: Vec<f32>,
+    q: Vec<(usize, f32)>,
     scales: Vec<Vec<f32>>,
     roots: Vec<u32>,
     cells: Vec<u32>,
@@ -1434,7 +1435,13 @@ impl Dispatch {
                     cells = cells.strict_add(soft.cells.len());
                     let scales = soft.scales.into_iter().map(|s| self.upload(s));
                     let scales = scales.collect::<io::Result<Vec<_>>>()?;
-                    let q = self.upload(soft.q)?;
+                    let cells = usize::try_from(n).expect("u32 fits in usize");
+                    let cells = cells.strict_mul(MOVE_COUNT);
+                    let mut dense = Vec::new();
+                    dense.try_reserve(cells)?;
+                    dense.resize(cells, 0.0f32);
+                    soft.q.iter().for_each(|&(i, value)| dense[i] += value);
+                    let q = self.upload(dense)?;
                     Ok((
                         q,
                         scales,
