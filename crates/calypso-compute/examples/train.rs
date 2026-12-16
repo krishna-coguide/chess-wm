@@ -176,7 +176,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => None,
     };
-    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [hard_target=B] [q_listwise=B] [off_eps=X] [margin=X] [oracle_nodes=N] [min_kl=X] [keep_decided=F] [reversal_reweight=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [worker_listen=ADDR worker_token=T] [save_every=N] [replay=N] [seed=S]`
+    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [hard_target=B] [q_listwise=B] [off_eps=X] [margin=X] [oracle_nodes=N] [multipv=N] [multipv_alpha=X] [multipv_eps=X] [multipv_tau=X] [multipv_hard=B] [min_kl=X] [keep_decided=F] [reversal_reweight=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [worker_listen=ADDR worker_token=T] [save_every=N] [replay=N] [seed=S]`
     let rl = match args {
         [cmd, action, _, _, rest @ ..] if cmd == "xl" && action == "rl" => {
             let mut knobs = calypso_compute::RlKnobs {
@@ -198,6 +198,11 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 off_eps: 0.05,
                 margin: 0.0,
                 oracle_nodes: 0,
+                multipv: 0,
+                multipv_alpha: 0.5,
+                multipv_eps: 0.05,
+                multipv_tau: 25.0,
+                multipv_hard: false,
                 min_kl: 0.01,
                 keep_decided: 0.2,
                 reversal_reweight: true,
@@ -241,6 +246,11 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     "off_eps" => knobs.off_eps = parse(value)?,
                     "margin" => knobs.margin = parse(value)?,
                     "oracle_nodes" => knobs.oracle_nodes = parse(value)?,
+                    "multipv" => knobs.multipv = parse(value)?,
+                    "multipv_alpha" => knobs.multipv_alpha = parse(value)?,
+                    "multipv_eps" => knobs.multipv_eps = parse(value)?,
+                    "multipv_tau" => knobs.multipv_tau = parse(value)?,
+                    "multipv_hard" => knobs.multipv_hard = parse(value)?,
                     "min_kl" => knobs.min_kl = parse(value)?,
                     "keep_decided" => knobs.keep_decided = parse(value)?,
                     "reversal_reweight" => knobs.reversal_reweight = parse(value)?,

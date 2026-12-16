@@ -173,7 +173,7 @@ pub(super) fn leaf_values(
         .collect::<Vec<_>>();
     let answers = stockfish(&jobs)?.into_iter().map(|answer| match answer {
         Answer::Leaf { expected, .. } => expected,
-        Answer::Reply(_) | Answer::Oracle { .. } => unreachable!("leaf jobs answer leaves"),
+        _ => unreachable!("leaf jobs answer leaves"),
     });
     return Ok(answers.collect());
 }
@@ -341,7 +341,7 @@ pub fn read_write_ladder(
         return Ok(scores.pop().expect("the deepest exit is weighted"));
     };
     let mut processes = (0..pool)
-        .map(|_| open_stockfish(stockfish))
+        .map(|_| open_stockfish(stockfish, 1))
         .collect::<io::Result<Vec<_>>>()?;
     let mut jobs = |jobs: &[Job]| read_jobs(&mut processes, jobs, TEMPERATURE);
     let mut lines = Vec::new();
