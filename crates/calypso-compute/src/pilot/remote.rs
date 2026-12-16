@@ -2,14 +2,15 @@
 //! which listens; the token travels as plaintext, so the trainer's port
 //! belongs behind a tunnel or an allowlist. Every frame is little-endian:
 //!
-//! - hello, worker to trainer: `CLW2`, token text, pool u32; the trainer
+//! - hello, worker to trainer: `CLW3`, token text, pool u32; the trainer
 //!   answers `OK\n` or closes;
 //! - request: temperature f64, count u32, then per job tag u8 0 (leaf: FEN
 //!   text, limit tag u8 0 nodes or 1 depth, limit u64), 1 (reply: moves
-//!   text joined by spaces, nodes u64) or 2 (oracle: FEN text, nodes u64);
+//!   text joined by spaces, nodes u64, fresh u8 0 or 1) or 2 (oracle: moves
+//!   text, nodes u64);
 //! - response: count u32, then per answer tag u8 0 (leaf: expected f64,
-//!   depth u32, nodes u64), 1 (reply: move text) or 2 (oracle: expected
-//!   f64, move text).
+//!   depth u32, nodes u64), 1 (reply: move text) or 2 (oracle: move text,
+//!   cp i32, mate flag u8 0 or 1, mate i32).
 //!
 //! Text is a length u32 and that many UTF-8 bytes. One frame at a time is in
 //! flight, so a reader buffered per frame loses nothing.
@@ -22,7 +23,7 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
-const HELLO: &[u8; 4] = b"CLW2";
+const HELLO: &[u8; 4] = b"CLW3";
 const OK: &[u8; 3] = b"OK\n";
 // Corrupt bytes cannot make a frame allocate past these.
 const MAX_JOBS: u32 = 1 << 20;
@@ -55,6 +56,10 @@ fn read_word<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
 
 fn read_u32(input: &mut impl Read) -> io::Result<u32> {
     return Ok(u32::from_le_bytes(read_word(input)?));
+}
+
+fn read_i32(input: &mut impl Read) -> io::Result<i32> {
+    return Ok(i32::from_le_bytes(read_word(input)?));
 }
 
 fn read_u64(input: &mut impl Read) -> io::Result<u64> {
@@ -100,14 +105,19 @@ fn write_jobs(out: &mut Vec<u8>, jobs: &[Job], temperature: f64) {
                 out.extend(value.to_le_bytes());
             }
             // UCI moves hold no spaces.
-            Job::Reply { moves, nodes } => {
+            Job::Reply {
+                moves,
+                nodes,
+                fresh,
+            } => {
                 out.push(1);
                 write_text(out, &moves.join(" "));
                 out.extend(nodes.to_le_bytes());
+                out.push(u8::from(*fresh));
             }
-            Job::Oracle { fen, nodes } => {
+            Job::Oracle { moves, nodes } => {
                 out.push(2);
-                write_text(out, fen);
+                write_text(out, &moves.join(" "));
                 out.extend(nodes.to_le_bytes());
             }
         }
@@ -117,14 +127,26 @@ fn write_jobs(out: &mut Vec<u8>, jobs: &[Job], temperature: f64) {
 fn read_job(input: &mut impl Read) -> io::Result<Job> {
     let [tag] = read_word(input)?;
     let text = read_text(input)?;
+    let moves = || text.split_whitespace().map(String::from).collect();
     if tag == 1 {
-        let moves = text.split_whitespace().map(String::from).collect();
         let nodes = read_u64(input)?;
-        return Ok(Job::Reply { moves, nodes });
+        let fresh = match read_word(input)? {
+            [0] => false,
+            [1] => true,
+            _ => return Err(invalid("unknown job")),
+        };
+        return Ok(Job::Reply {
+            moves: moves(),
+            nodes,
+            fresh,
+        });
     }
     if tag == 2 {
         let nodes = read_u64(input)?;
-        return Ok(Job::Oracle { fen: text, nodes });
+        return Ok(Job::Oracle {
+            moves: moves(),
+            nodes,
+        });
     }
     let [limit] = read_word(input)?;
     let value = read_u64(input)?;
@@ -161,10 +183,12 @@ fn write_answers(out: &mut Vec<u8>, answers: &[Answer]) {
                 out.push(1);
                 write_text(out, text);
             }
-            Answer::Oracle { mv, expected } => {
+            Answer::Oracle { mv, cp, mate } => {
                 out.push(2);
-                out.extend(expected.to_le_bytes());
                 write_text(out, mv);
+                out.extend(cp.to_le_bytes());
+                out.push(u8::from(mate.is_some()));
+                out.extend(mate.unwrap_or(0).to_le_bytes());
             }
         }
     }
@@ -188,13 +212,18 @@ fn read_answer(input: &mut impl Read, job: &Job) -> io::Result<Answer> {
             }
             Ok(Answer::Reply(reply))
         }
-        (Job::Oracle { fen, .. }, [2]) => {
-            let expected = read_expected(input)?;
+        (Job::Oracle { moves, .. }, [2]) => {
             let mv = read_text(input)?;
-            if !legal_at(fen, &mv) {
+            if !legal_reply(moves, &mv) {
                 return Err(invalid("oracle move is not legal"));
             }
-            Ok(Answer::Oracle { mv, expected })
+            let cp = read_i32(input)?;
+            let mate = match (read_word(input)?, read_i32(input)?) {
+                ([0], _) => None,
+                ([1], moves) => Some(moves),
+                _ => return Err(invalid("unknown mate flag")),
+            };
+            Ok(Answer::Oracle { mv, cp, mate })
         }
         _ => Err(invalid("answer variant differs from its job")),
     };
@@ -207,16 +236,6 @@ fn read_expected(input: &mut impl Read) -> io::Result<f64> {
         return Err(invalid("value is outside [0, 1]"));
     }
     return Ok(expected);
-}
-
-// Whether `text` is a legal move at `fen`.
-fn legal_at(fen: &str, text: &str) -> bool {
-    let Some(mut game) = game::from_fen(fen) else {
-        return false;
-    };
-    return game::parse_uci(&game, text)
-        .and_then(|mv| game::play(&mut game, mv))
-        .is_some();
 }
 
 // Whether `reply` is a legal move after the UCI `moves` from the start.
@@ -411,7 +430,11 @@ mod tests {
 
     const TOKEN: &str = "secret";
     const LINE: [&str; 3] = ["e2e4", "e7e5", "g1f3"];
-    const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+    fn line(i: u32) -> Vec<String> {
+        let plies = LINE.iter().take(usize::try_from(i % 3).unwrap());
+        return plies.map(|m| String::from(*m)).collect();
+    }
 
     fn mixed(count: u32) -> Vec<Job> {
         let job = |i: u32| match i % 4 {
@@ -424,15 +447,12 @@ mod tests {
                 limit: Limit::Depth(u32::MAX - i),
             },
             2 => Job::Reply {
-                moves: LINE
-                    .iter()
-                    .take(usize::try_from(i % 3).unwrap())
-                    .map(|m| String::from(*m))
-                    .collect(),
+                moves: line(i),
                 nodes: u64::from(i),
+                fresh: i % 8 == 2,
             },
             _ => Job::Oracle {
-                fen: String::from(START),
+                moves: line(i),
                 nodes: u64::MAX - u64::from(i),
             },
         };
@@ -451,9 +471,10 @@ mod tests {
                 Answer::Reply(String::from("a2a3"))
             }
             Job::Reply { .. } => Answer::Reply(String::from("a7a6")),
-            Job::Oracle { nodes, .. } => Answer::Oracle {
-                mv: String::from("a2a3"),
-                expected: 1.0 / (1.0 + temperature + f64::from(u32::try_from(nodes % 7).unwrap())),
+            Job::Oracle { moves, nodes } => Answer::Oracle {
+                mv: String::from(["a2a3", "a7a6"][moves.len() % 2]),
+                cp: -i32::try_from(nodes % 999).unwrap(),
+                mate: nodes.is_multiple_of(3).then_some(-2),
             },
         };
         return jobs.iter().map(answer).collect();
@@ -478,8 +499,8 @@ mod tests {
         assert_eq!(again, answers);
 
         // A short frame, a count mismatch, answers of the wrong variants,
-        // White's reply where Black moves and an oracle's move where it is
-        // illegal.
+        // White's reply where Black moves, White's oracle move where Black
+        // moves and an unknown mate flag.
         let mut reversed = mixed(9);
         reversed.reverse();
         let short = &answers[..answers.len() - 1];
@@ -487,24 +508,30 @@ mod tests {
         let start = [Job::Reply {
             moves: Vec::new(),
             nodes: 1,
+            fresh: false,
         }];
         write_answers(&mut white, &fake(&start, temperature));
         let black = [Job::Reply {
             moves: vec![String::from(LINE[0])],
             nodes: 1,
+            fresh: false,
         }];
         let mut a3 = Vec::new();
         write_answers(&mut a3, &fake(&jobs[3..4], temperature));
-        let pawnless = [Job::Oracle {
-            fen: String::from("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1"),
-            nodes: 1,
+        let after_e4 = [Job::Oracle {
+            moves: vec![String::from(LINE[0])],
+            nodes: 3,
         }];
+        // Count, tag, "a2a3" and cp before the flag.
+        let mut flag = a3.clone();
+        flag[17] = 2;
         for (bytes, jobs) in [
             (short, &jobs[..]),
             (&answers, &jobs[1..]),
             (&answers, &reversed),
             (&white, &black),
-            (&a3, &pawnless),
+            (&a3, &after_e4),
+            (&flag, &jobs[3..4]),
         ] {
             assert!(read_answers(&mut &bytes[..], jobs).is_err());
         }
@@ -531,7 +558,7 @@ mod tests {
             let refused = TcpStream::connect(address).unwrap();
             assert!(serve(&refused, "wrong", 3, |jobs, t| Ok(fake(jobs, t))).is_err());
             let mut old = TcpStream::connect(address).unwrap();
-            let mut hello = Vec::from(*b"CLW1");
+            let mut hello = Vec::from(*b"CLW2");
             write_text(&mut hello, TOKEN);
             write_len(&mut hello, 3);
             old.write_all(&hello).unwrap();
