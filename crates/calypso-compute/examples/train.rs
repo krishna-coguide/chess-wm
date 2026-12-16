@@ -43,6 +43,26 @@ fn run(args: &[OsString]) -> io::Result<()> {
         return Ok(());
     }
     let bad = ErrorKind::InvalidInput;
+    // `leaf-worker <address> token=T [sf=PATH] [pool=N]` dials an `xl rl` run
+    // with `worker_listen` on the CPU. The token is plaintext: reach the
+    // trainer through an SSH or SSM tunnel or an allowlisted port, never an
+    // open 0.0.0.0.
+    if let [cmd, address, rest @ ..] = args
+        && cmd == "leaf-worker"
+    {
+        let (mut token, mut sf, mut pool) = (None, Path::new("stockfish"), POOL);
+        for arg in rest {
+            match arg.to_str().ok_or(bad)?.split_once('=') {
+                Some(("token", t)) if token.is_none() && !t.is_empty() => token = Some(t),
+                Some(("sf", path)) => sf = Path::new(path),
+                Some(("pool", n)) => pool = n.parse().ok().filter(|&n| n > 0).ok_or(bad)?,
+                _ => return Err(bad.into()),
+            }
+        }
+        let address = address.to_str().ok_or(bad)?;
+        let Err(error) = calypso_compute::serve_leaves(address, token.ok_or(bad)?, sf, pool);
+        return Err(error);
+    }
     let uci = args.first().is_some_and(|cmd| cmd == "uci");
     // A trailing number sets the UCI visit depth.
     let depth = args
@@ -153,7 +173,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => None,
     };
-    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [hard_target=B] [q_listwise=B] [off_eps=X] [margin=X] [min_kl=X] [keep_decided=F] [reversal_reweight=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [save_every=N] [replay=N] [seed=S]`
+    // `xl rl <state> <rundir> [anchor=PATH] [reset_momentum=B] [max_updates=N] [book=PATH] [games=B] [rows=N] [pass=N] [leaf=L] [tree_ply=2|4] [hard_ply4_frac=F] [k=N] [eta=X] [prior_weight=X] [play_tau=X] [play_target=B] [hard_target=B] [q_listwise=B] [off_eps=X] [margin=X] [min_kl=X] [keep_decided=F] [reversal_reweight=B] [pg_weight=X] [kl_beta=X] [mult=X] [lg_after=N] [sf_share=F] [sf_nodes=a,b,..] [sf=PATH] [pool=N] [worker_listen=ADDR worker_token=T] [save_every=N] [replay=N] [seed=S]`
     let rl = match args {
         [cmd, action, _, _, rest @ ..] if cmd == "xl" && action == "rl" => {
             let mut knobs = calypso_compute::RlKnobs {
@@ -184,11 +204,13 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 sf_share: 0.15,
                 sf_nodes: vec![60, 120, 250],
                 pool: POOL,
+                worker: None,
                 save_every: 25,
                 replay: 1,
                 seed: 0,
             };
             let (mut anchor, mut book, mut sf) = (None, Path::new(BOOK), Path::new("stockfish"));
+            let (mut listen, mut token) = (None, None);
             for arg in rest {
                 let text = arg.to_str().ok_or(bad)?;
                 let (key, value) = text.split_once('=').ok_or(bad)?;
@@ -227,12 +249,19 @@ fn run(args: &[OsString]) -> io::Result<()> {
                     }
                     "sf" => sf = Path::new(value),
                     "pool" => knobs.pool = parse(value)?,
+                    "worker_listen" => listen = Some(String::from(value)),
+                    "worker_token" => token = Some(String::from(value)),
                     "save_every" => knobs.save_every = parse(value)?,
                     "replay" => knobs.replay = parse(value)?,
                     "seed" => knobs.seed = parse(value)?,
                     _ => return Err(bad.into()),
                 }
             }
+            knobs.worker = match (listen, token) {
+                (None, None) => None,
+                (Some(listen), Some(token)) => Some((listen, token)),
+                _ => return Err(bad.into()),
+            };
             Some((knobs, anchor, book, sf))
         }
         _ => None,
