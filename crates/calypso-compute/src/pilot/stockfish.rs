@@ -26,6 +26,7 @@ pub enum Limit {
 }
 
 /// One request to a pool process.
+#[derive(Clone)]
 pub enum Job {
     /// Value of a FEN for its side to move, searched in the hash and
     /// histories earlier jobs left. Never send a finished position.
