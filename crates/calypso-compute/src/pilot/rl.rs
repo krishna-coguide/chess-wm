@@ -37,6 +37,14 @@ const PROBE_EVERY: u32 = 25;
 // The least Q gain of a* over the d1 argmax that the real-gap logs count:
 // about 25-35 cp near equal on the T=4 scale.
 const REAL_GAP: f64 = 0.015;
+// Label batches out at once (async_label) before a step waits for the
+// oldest. At run10 sizes an update is about six steps of about five
+// seconds of labels each against a 28 s learner update, so eight keep
+// Stockfish busy through it.
+const LEAD: usize = 8;
+// Jobs of a label batch per labeler call, so a call waits for one chunk at
+// most.
+const CHUNK: usize = 256;
 const HEADER: &str = "update,wall_s,kept_rows,keep_frac,targets_per_h,target_ce,kl_16724,entropy_d1,entropy_d2,entropy_d3,entropy_d4,flip_pct,skipped,d4_vs_d1,d4_d1_disagree,visit_rms,lg_state,probe_kl,agree_d1,agree_d4,real_frac,real_agree_d4,decided_frac,grad_norm,t_reply_s,t_label_s,t_score_s,t_anchor_s,t_learn_s";
 
 /// The value of a tree leaf for its side to move.
@@ -116,6 +124,11 @@ pub struct RlKnobs {
     pub multipv_eps: f64,
     pub multipv_tau: f64,
     pub multipv_hard: bool,
+    /// With `oracle_nodes` and without `play_target`, Stockfish labels the
+    /// roots on its own thread while generation and the learner go on; a
+    /// game's sample waits for its labels. The rl.csv root counts land in
+    /// the update a label arrives in, and t_label_s is the wait for labels.
+    pub async_label: bool,
     /// Rows whose target is closer than this KL (nats) to π_t are dropped.
     pub min_kl: f64,
     /// Keep rate of decided roots.
@@ -187,8 +200,9 @@ type Baseline = [[[f64; 4]; 2]; 2];
 // argmaxes differ with its count, and of the kept roots those whose d1
 // argmax is a*, the depth-4 ones and those whose d4 argmax is a*; `real`
 // counts the same over the kept real-gap roots (with the oracle, a* off the
-// d1 argmax), so its first entry counts them all; and the microseconds in
-// Stockfish replies, labels, generation scores and anchor forwards.
+// d1 argmax), so its first entry counts them all; the microseconds in
+// Stockfish replies, labels, generation scores and anchor forwards; and
+// the async labels. With them a root counts when its label applies.
 struct Gen {
     live: Vec<Live>,
     baseline: Baseline,
@@ -203,6 +217,38 @@ struct Gen {
     agree: [u32; 3],
     real: [u32; 3],
     times: [u64; 4],
+    labels: Option<Labels>,
+}
+
+// One request to the labeler thread: jobs to answer at once on their
+// channel, or a label batch (async_label).
+enum Work {
+    Now(Vec<Job>, mpsc::Sender<io::Result<Vec<Answer>>>),
+    Label(Vec<Job>),
+}
+
+// Async labels (async_label): the labeler's work channel and its label
+// batch answers; the batches out, oldest first, and the batches sent; the
+// finished games in the order they ended, each with the batches sent by
+// then, its id and its sample; and each live game's id. A new game at
+// live index i takes the id there plus the live game count, so ids stay
+// distinct.
+struct Labels {
+    work: mpsc::Sender<Work>,
+    results: mpsc::Receiver<io::Result<Vec<Answer>>>,
+    out: VecDeque<Vec<Wait>>,
+    sent: u64,
+    waiting: VecDeque<(u64, u64, Sample)>,
+    ids: Vec<u64>,
+}
+
+// One root out for its label (async_label): as `step` found it, its game
+// at the root, its keep_decided draw and its game's id.
+struct Wait {
+    found: Found,
+    game: Game,
+    keep: f64,
+    id: u64,
 }
 
 // One undecided own-move root of live game `i`: the mover's depth, π_t
@@ -369,36 +415,34 @@ fn real_gap(scored: &[(f64, bool)], at: usize, margin: f64) -> bool {
     return at > 0 && (mates || value - scored[0].0 >= margin.max(REAL_GAP));
 }
 
-// Stockfish's lines at `nodes` at each root (DAgger): its move, or with
+// Stockfish's jobs at `nodes` at each root (DAgger): its move, or with
 // `multipv` above 0 its best `multipv` lines, searched after the game's
-// moves from the start so it sees repetitions. Each root gets its distinct
-// legal moves best first (the first of a repeated move kept) with their
-// `score_cp` scores, and whether it is decided: line 1 scores a mate
-// against the mover, or beyond DECIDED_CP either way short of a mate. A
-// line 1 move that ends the game or allows a draw claim is exactly a win
-// (2000) or a draw (0), never decided.
-fn oracle(
-    roots: &[&Game],
-    nodes: u64,
-    multipv: u32,
-    stockfish: &mut impl FnMut(&[Job]) -> io::Result<Vec<Answer>>,
-) -> io::Result<Vec<Label>> {
-    let jobs = roots
-        .iter()
-        .map(|game| {
-            let moves = uci_moves(game);
-            return match multipv {
-                0 => Job::Oracle { moves, nodes },
-                multipv => Job::MultiPv {
-                    moves,
-                    nodes,
-                    multipv,
-                },
-            };
-        })
-        .collect::<Vec<_>>();
+// moves from the start so it sees repetitions.
+fn oracle_jobs(roots: &[&Game], nodes: u64, multipv: u32) -> Vec<Job> {
+    let jobs = roots.iter().map(|game| {
+        let moves = uci_moves(game);
+        return match multipv {
+            0 => Job::Oracle { moves, nodes },
+            multipv => Job::MultiPv {
+                moves,
+                nodes,
+                multipv,
+            },
+        };
+    });
+    return jobs.collect();
+}
+
+// The labels of the roots from Stockfish's `answers` to their
+// `oracle_jobs`. Each root gets its distinct legal moves best first (the
+// first of a repeated move kept) with their `score_cp` scores, and whether
+// it is decided: line 1 scores a mate against the mover, or beyond
+// DECIDED_CP either way short of a mate. A line 1 move that ends the game
+// or allows a draw claim is exactly a win (2000) or a draw (0), never
+// decided.
+fn oracle(roots: &[&Game], answers: Vec<Answer>) -> io::Result<Vec<Label>> {
     let mut picks = Vec::new();
-    for (&root, answer) in roots.iter().zip(stockfish(&jobs)?) {
+    for (&root, answer) in roots.iter().zip(answers) {
         let lines = match answer {
             Answer::Oracle { mv, cp, mate } => vec![(mv, cp, mate)],
             Answer::MultiPv { lines } => lines,
@@ -513,7 +557,8 @@ fn finish(live: Live, end: Option<Outcome>, baseline: &mut Baseline) -> Sample {
 }
 
 // Play `mv` in live game `i`. A finished game hands its rows over as a
-// sample and a fresh game takes its place. None for an illegal move.
+// sample, with async labels once they are back (`release`), and a fresh
+// game takes its place. None for an illegal move.
 fn advance(
     generator: &mut Gen,
     i: usize,
@@ -530,6 +575,14 @@ fn advance(
     let next = fresh(openings, knobs, &mut generator.rng);
     let done = std::mem::replace(&mut generator.live[i], next);
     let sample = finish(done, end, &mut generator.baseline);
+    if let Some(labels) = &mut generator.labels {
+        labels
+            .waiting
+            .push_back((labels.sent, labels.ids[i], sample));
+        let games = u64::try_from(generator.live.len()).expect("games fit in u64");
+        labels.ids[i] = labels.ids[i].strict_add(games);
+        return Some(());
+    }
     if !sample.roots.is_empty() {
         generator.rows = generator.rows.strict_add(sample.roots.len());
         generator.ready.push(sample);
@@ -568,8 +621,10 @@ fn scores(
 // over its lines; with `play_target` they play
 // from π' at `play_tau` instead, and the row records that move. Then
 // decided roots keep at `keep_decided` and targets within `min_kl` drop.
-// Kept rows take the anchor's top REFERENCE cells from one forward. The
-// replies, labels, scores and anchor forward add their time on `clock`.
+// Kept rows take the anchor's top REFERENCE cells from one forward. With
+// `async_label` the label batches back apply first (`drain`), and the
+// oracle jobs go to the labeler (`submit`). The replies, labels, scores
+// and anchor forward add their time on `clock`.
 fn step(
     generator: &mut Gen,
     openings: &[Game],
@@ -578,6 +633,7 @@ fn step(
     stockfish: &mut impl FnMut(&[Job]) -> io::Result<Vec<Answer>>,
     clock: &impl Fn() -> u64,
 ) -> io::Result<()> {
+    drain(generator, knobs, gpu, clock)?;
     let theirs = (0..generator.live.len())
         .filter(|&i| mover(&generator.live[i]) == 0)
         .collect::<Vec<_>>();
@@ -652,6 +708,38 @@ fn step(
         }
     }
 
+    // Every root draws its keep_decided uniform here, decided or not, so
+    // async labels draw the same stream as labels in line.
+    let keep = found
+        .iter()
+        .map(|_| uniform(&mut generator.rng))
+        .collect::<Vec<_>>();
+    match generator.labels.is_some() {
+        true => submit(generator, knobs, found, keep)?,
+        false => label_now(
+            generator, knobs, found, keep, &mut plays, gpu, stockfish, clock,
+        )?,
+    }
+    for (i, mv) in plays {
+        advance(generator, i, mv, openings, knobs).expect("sampled moves are legal");
+    }
+    return Ok(());
+}
+
+// The roots' labels in line: Q over C from one tree call per tree depth,
+// or the oracle's lines, then π' and the kept rows by `judge` with each
+// root's `keep` draw; with `play_target` roots play from π' at `play_tau`
+// instead, and the row records that move.
+fn label_now(
+    generator: &mut Gen,
+    knobs: &RlKnobs,
+    mut found: Vec<Found>,
+    keep: Vec<f64>,
+    plays: &mut [(usize, Move)],
+    gpu: &mut impl FnMut(Call, &[&Game], &[Vec<u32>]) -> io::Result<Done>,
+    stockfish: &mut impl FnMut(&[Job]) -> io::Result<Vec<Answer>>,
+    clock: &impl Fn() -> u64,
+) -> io::Result<()> {
     let mut scored = vec![Vec::new(); found.len()];
     let verified = match knobs.oracle_nodes {
         0 => None,
@@ -660,7 +748,8 @@ fn step(
                 .iter()
                 .map(|f| &generator.live[f.i].game)
                 .collect::<Vec<_>>();
-            let label = || oracle(&roots, nodes, knobs.multipv, stockfish);
+            let jobs = oracle_jobs(&roots, nodes, knobs.multipv);
+            let label = || oracle(&roots, stockfish(&jobs)?);
             Some(timed(clock, &mut generator.times[1], label)?)
         }
     };
@@ -710,136 +799,404 @@ fn step(
         }
     }
 
-    // Hard and MultiPV targets are sparse.
-    let hard = knobs.hard_target || verified.is_some();
-    let multipv = knobs.multipv > 0 && verified.is_some();
     let mut kept = Vec::new();
     for (r, (f, scored)) in found.iter_mut().zip(&scored).enumerate() {
-        let q = scored.iter().map(|&(v, _)| v).collect::<Vec<_>>();
-        // With the oracle, Stockfish's lines as legal indices and scores,
-        // best first.
-        let (star, real, decided, lines) = match &verified {
-            Some(verified) => {
-                let (picked, decided) = &verified[r];
-                let index = |mv: Move| f.moves.iter().position(|&(m, _)| m == mv);
-                let lines = picked
-                    .iter()
-                    .map(|&(mv, s)| (index(mv).expect("Stockfish's moves are legal"), s))
-                    .collect::<Vec<_>>();
-                let star = lines[0].0;
-                (star, star != f.c[0], *decided, lines)
-            }
-            None => {
-                let pick = choose(scored, knobs.margin);
-                let value = q.iter().copied().fold(f64::MIN, f64::max);
-                let decided = (value - 0.5).abs() > DECIDED;
-                let real = real_gap(scored, pick, knobs.margin);
-                (f.c[pick], real, decided, Vec::new())
-            }
-        };
-        // C starts with the d1 argmax and holds the d4 one; the oracle
-        // leaves Q empty.
-        if let Some(deep) = f.deep {
-            generator.gauged = generator.gauged.strict_add(1);
-            if deep != f.c[0] {
-                let at = f.c.iter().position(|&a| a == deep);
-                let gain = q
-                    .get(at.expect("C holds the d4 argmax"))
-                    .map_or(0.0, |v| v - q[0]);
-                generator.gap = (generator.gap.0 + gain, generator.gap.1.strict_add(1));
-            }
-        }
-        let (pt, divergence) = match (hard, knobs.q_listwise) {
-            _ if multipv => {
-                let (alpha, eps, tau) = (knobs.multipv_alpha, knobs.multipv_eps, knobs.multipv_tau);
-                let (soft, divergence) = target_multipv(&f.play, &lines, alpha, eps, tau);
-                match knobs.multipv_hard {
-                    true => one_hot(&f.play, best(&soft, &f.cells)),
-                    false => (soft, divergence),
-                }
-            }
-            (true, _) => one_hot(&f.pi, star),
-            (false, true) => listwise(&f.pi, &f.c, &q, knobs.eta, knobs.off_eps),
-            (false, false) => target(&f.pi, &f.c, &q, knobs.eta, knobs.prior_weight),
-        };
+        let label = verified.as_ref().map(|verified| &verified[r]);
+        let (pt, keeps) = judge(generator, knobs, f, scored, label, keep[r]);
         if knobs.play_target {
             let logs = pt.iter().map(|&p| p.ln() as f32).collect::<Vec<_>>();
             f.played = play(&logs, &f.cells, knobs.play_tau, &mut generator.rng);
             plays[f.at].1 = f.moves[f.played].0;
         }
-        generator.decided = generator.decided.strict_add(u32::from(decided));
-        if decided && uniform(&mut generator.rng) >= knobs.keep_decided {
-            continue;
-        }
-        // KL is at least 0; rounding can dip below, which min_kl 0 keeps.
-        if divergence.max(0.0) >= knobs.min_kl {
-            agree(
-                &mut generator.agree,
-                star == f.c[0],
-                f.deep.map(|d| d == star),
-            );
-            if real {
-                agree(&mut generator.real, true, f.deep.map(|d| d == star));
-            }
+        if keeps {
             kept.push((r, pt));
         }
     }
-    let count = |n: usize| u32::try_from(n).expect("roots fit in u32");
-    generator.roots = generator.roots.strict_add(count(found.len()));
-    generator.kept = generator.kept.strict_add(count(kept.len()));
-    if !kept.is_empty() {
-        let games = kept
-            .iter()
-            .map(|&(r, ..)| &generator.live[found[r].i].game)
-            .collect::<Vec<_>>();
-        let cells = kept
-            .iter()
-            .map(|&(r, ..)| found[r].cells.clone())
-            .collect::<Vec<_>>();
-        let anchor = timed(clock, &mut generator.times[3], || {
-            scores(gpu, Call::Anchor, &games, &cells)
-        })?
-        .pop()
-        .expect("one exit");
-        for ((r, pt), anchor) in kept.into_iter().zip(anchor) {
-            let f = &found[r];
-            let reference = top(&anchor, &f.cells, REFERENCE);
-            let p = policy(&reference.iter().map(|&a| anchor[a]).collect::<Vec<_>>());
-            let live = &mut generator.live[f.i];
-            let root = Root {
-                slot: u32::try_from(live.game.events.len()).expect("plies fit in u32"),
-                target: match hard {
-                    true => f
-                        .cells
-                        .iter()
-                        .zip(&pt)
-                        .map(|(&c, &p)| (c, p as f32))
-                        .filter(|&(_, p)| p > 0.0)
-                        .collect(),
-                    false => f
-                        .cells
-                        .iter()
-                        .zip(&pt)
-                        .map(|(&c, &p)| (c, p as f32))
-                        .collect(),
-                },
-                reference: reference
-                    .iter()
-                    .zip(p)
-                    .map(|(&a, p)| (f.cells[a], p as f32))
-                    .collect(),
-                played: f.cells[f.played],
-                advantage: 0.0,
-                reversal: knobs.reversal_reweight && best(&pt, &f.cells) != best(&f.pi, &f.cells),
-            };
-            live.rows.push((root, f.depth));
-        }
-    }
-
-    for (i, mv) in plays {
-        advance(generator, i, mv, openings, knobs).expect("sampled moves are legal");
+    let at = kept.iter().map(|&(r, _)| r).collect::<Vec<_>>();
+    let kept = kept
+        .into_iter()
+        .map(|(r, pt)| (&found[r], &generator.live[found[r].i].game, pt))
+        .collect::<Vec<_>>();
+    // Hard and MultiPV targets are sparse.
+    let hard = knobs.hard_target || verified.is_some();
+    let rows = rows(&kept, hard, knobs, gpu, clock, &mut generator.times[3])?;
+    for (r, root) in at.into_iter().zip(rows) {
+        generator.live[found[r].i].rows.push((root, found[r].depth));
     }
     return Ok(());
+}
+
+// π' at root `f` from its tree values `scored`, or from Stockfish's
+// `label` with the oracle (one-hot on a*, or with `multipv` from
+// `target_multipv`), and whether its row keeps: a decided root keeps when
+// its `keep` draw is below `keep_decided`, and a target within `min_kl`
+// of π_t drops. Counts the root into the generator's logs.
+fn judge(
+    generator: &mut Gen,
+    knobs: &RlKnobs,
+    f: &Found,
+    scored: &[(f64, bool)],
+    label: Option<&Label>,
+    keep: f64,
+) -> (Vec<f64>, bool) {
+    let hard = knobs.hard_target || label.is_some();
+    let multipv = knobs.multipv > 0 && label.is_some();
+    let q = scored.iter().map(|&(v, _)| v).collect::<Vec<_>>();
+    // With the oracle, Stockfish's lines as legal indices and scores, best
+    // first.
+    let (star, real, decided, lines) = match label {
+        Some((picked, decided)) => {
+            let index = |mv: Move| f.moves.iter().position(|&(m, _)| m == mv);
+            let lines = picked
+                .iter()
+                .map(|&(mv, s)| (index(mv).expect("Stockfish's moves are legal"), s))
+                .collect::<Vec<_>>();
+            let star = lines[0].0;
+            (star, star != f.c[0], *decided, lines)
+        }
+        None => {
+            let pick = choose(scored, knobs.margin);
+            let value = q.iter().copied().fold(f64::MIN, f64::max);
+            let decided = (value - 0.5).abs() > DECIDED;
+            let real = real_gap(scored, pick, knobs.margin);
+            (f.c[pick], real, decided, Vec::new())
+        }
+    };
+    // C starts with the d1 argmax and holds the d4 one; the oracle leaves Q
+    // empty.
+    if let Some(deep) = f.deep {
+        generator.gauged = generator.gauged.strict_add(1);
+        if deep != f.c[0] {
+            let at = f.c.iter().position(|&a| a == deep);
+            let gain = q
+                .get(at.expect("C holds the d4 argmax"))
+                .map_or(0.0, |v| v - q[0]);
+            generator.gap = (generator.gap.0 + gain, generator.gap.1.strict_add(1));
+        }
+    }
+    let (pt, divergence) = match (hard, knobs.q_listwise) {
+        _ if multipv => {
+            let (alpha, eps, tau) = (knobs.multipv_alpha, knobs.multipv_eps, knobs.multipv_tau);
+            let (soft, divergence) = target_multipv(&f.play, &lines, alpha, eps, tau);
+            match knobs.multipv_hard {
+                true => one_hot(&f.play, best(&soft, &f.cells)),
+                false => (soft, divergence),
+            }
+        }
+        (true, _) => one_hot(&f.pi, star),
+        (false, true) => listwise(&f.pi, &f.c, &q, knobs.eta, knobs.off_eps),
+        (false, false) => target(&f.pi, &f.c, &q, knobs.eta, knobs.prior_weight),
+    };
+    generator.roots = generator.roots.strict_add(1);
+    generator.decided = generator.decided.strict_add(u32::from(decided));
+    // KL is at least 0; rounding can dip below, which min_kl 0 keeps.
+    let keeps = (!decided || keep < knobs.keep_decided) && divergence.max(0.0) >= knobs.min_kl;
+    if keeps {
+        generator.kept = generator.kept.strict_add(1);
+        agree(
+            &mut generator.agree,
+            star == f.c[0],
+            f.deep.map(|d| d == star),
+        );
+        if real {
+            agree(&mut generator.real, true, f.deep.map(|d| d == star));
+        }
+    }
+    return (pt, keeps);
+}
+
+// The rows of kept roots, each its root, its game at the root and π': π'
+// on the legal cells (only the positive ones when `hard`) and the anchor's
+// top REFERENCE cells renormalized, from one anchor forward whose time
+// adds to `time`.
+fn rows(
+    kept: &[(&Found, &Game, Vec<f64>)],
+    hard: bool,
+    knobs: &RlKnobs,
+    gpu: &mut impl FnMut(Call, &[&Game], &[Vec<u32>]) -> io::Result<Done>,
+    clock: &impl Fn() -> u64,
+    time: &mut u64,
+) -> io::Result<Vec<Root>> {
+    if kept.is_empty() {
+        return Ok(Vec::new());
+    }
+    let games = kept.iter().map(|&(_, game, _)| game).collect::<Vec<_>>();
+    let cells = kept
+        .iter()
+        .map(|(f, ..)| f.cells.clone())
+        .collect::<Vec<_>>();
+    let anchor = timed(clock, time, || scores(gpu, Call::Anchor, &games, &cells))?
+        .pop()
+        .expect("one exit");
+    let rows = kept.iter().zip(anchor).map(|((f, game, pt), anchor)| {
+        let reference = top(&anchor, &f.cells, REFERENCE);
+        let p = policy(&reference.iter().map(|&a| anchor[a]).collect::<Vec<_>>());
+        let target = f.cells.iter().zip(pt).map(|(&c, &p)| (c, p as f32));
+        return Root {
+            slot: u32::try_from(game.events.len()).expect("plies fit in u32"),
+            target: match hard {
+                true => target.filter(|&(_, p)| p > 0.0).collect(),
+                false => target.collect(),
+            },
+            reference: reference
+                .iter()
+                .zip(p)
+                .map(|(&a, p)| (f.cells[a], p as f32))
+                .collect(),
+            played: f.cells[f.played],
+            advantage: 0.0,
+            reversal: knobs.reversal_reweight && best(pt, &f.cells) != best(&f.pi, &f.cells),
+        };
+    });
+    return Ok(rows.collect());
+}
+
+// Sends the roots' oracle jobs to the labeler as one batch (async_label)
+// and holds a row for each in its game, with an empty target and
+// reference until `apply` fills it.
+fn submit(
+    generator: &mut Gen,
+    knobs: &RlKnobs,
+    found: Vec<Found>,
+    keep: Vec<f64>,
+) -> io::Result<()> {
+    if found.is_empty() {
+        return Ok(());
+    }
+    let labels = generator.labels.as_mut().expect("async labels");
+    let waits = found
+        .into_iter()
+        .zip(keep)
+        .map(|(found, keep)| {
+            let live = &mut generator.live[found.i];
+            let row = Root {
+                slot: u32::try_from(live.game.events.len()).expect("plies fit in u32"),
+                target: Vec::new(),
+                reference: Vec::new(),
+                played: found.cells[found.played],
+                advantage: 0.0,
+                reversal: false,
+            };
+            live.rows.push((row, found.depth));
+            return Wait {
+                game: live.game.clone(),
+                id: labels.ids[found.i],
+                found,
+                keep,
+            };
+        })
+        .collect::<Vec<_>>();
+    let games = waits.iter().map(|w| &w.game).collect::<Vec<_>>();
+    let jobs = oracle_jobs(&games, knobs.oracle_nodes, knobs.multipv);
+    labels.work.send(Work::Label(jobs)).map_err(stopped)?;
+    labels.out.push_back(waits);
+    labels.sent = labels.sent.strict_add(1);
+    return Ok(());
+}
+
+// Applies the label batches back (async_label), oldest first, and waits
+// for the oldest while LEAD are out, its time on `clock` added to the
+// label time; then hands over the finished games whose batches are all
+// back.
+fn drain(
+    generator: &mut Gen,
+    knobs: &RlKnobs,
+    gpu: &mut impl FnMut(Call, &[&Game], &[Vec<u32>]) -> io::Result<Done>,
+    clock: &impl Fn() -> u64,
+) -> io::Result<()> {
+    if generator.labels.is_none() {
+        return Ok(());
+    }
+    loop {
+        let labels = generator.labels.as_ref().expect("async labels");
+        let back = match labels.out.len() >= LEAD {
+            true => timed(clock, &mut generator.times[1], || {
+                labels.results.recv().map_err(stopped)
+            }),
+            false => match labels.results.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => break,
+                back => back.map_err(stopped),
+            },
+        };
+        apply(generator, knobs, gpu, clock, back??)?;
+    }
+    release(generator);
+    return Ok(());
+}
+
+// The oldest batch out with Stockfish's `answers`: π' and the kept rows by
+// `judge`, each filling its row in its game, live or finished.
+fn apply(
+    generator: &mut Gen,
+    knobs: &RlKnobs,
+    gpu: &mut impl FnMut(Call, &[&Game], &[Vec<u32>]) -> io::Result<Done>,
+    clock: &impl Fn() -> u64,
+    answers: Vec<Answer>,
+) -> io::Result<()> {
+    let labels = generator.labels.as_mut().expect("async labels");
+    let waits = labels.out.pop_front().expect("a batch is out");
+    let games = waits.iter().map(|w| &w.game).collect::<Vec<_>>();
+    let picks = oracle(&games, answers)?;
+    let (mut kept, mut ids) = (Vec::new(), Vec::new());
+    for (w, label) in waits.iter().zip(&picks) {
+        let (pt, keeps) = judge(generator, knobs, &w.found, &[], Some(label), w.keep);
+        if keeps {
+            kept.push((&w.found, &w.game, pt));
+            ids.push(w.id);
+        }
+    }
+    let rows = rows(&kept, true, knobs, gpu, clock, &mut generator.times[3])?;
+    let labels = generator.labels.as_mut().expect("async labels");
+    for (((f, ..), id), root) in kept.iter().zip(ids).zip(rows) {
+        let slot = root.slot;
+        let row = match labels.ids[f.i] == id {
+            true => generator.live[f.i]
+                .rows
+                .iter_mut()
+                .map(|(row, _)| row)
+                .find(|row| row.slot == slot),
+            false => labels
+                .waiting
+                .iter_mut()
+                .find(|(_, waiting, _)| *waiting == id)
+                .and_then(|(.., sample)| sample.roots.iter_mut().find(|row| row.slot == slot)),
+        };
+        let row = row.expect("a kept root has its row");
+        *row = Root {
+            advantage: row.advantage,
+            ..root
+        };
+    }
+    return Ok(());
+}
+
+// Hands the finished games whose label batches are all back to the
+// learner in the order they ended, without their dropped rows: only those
+// keep an empty target, as π' has mass on some cell.
+fn release(generator: &mut Gen) {
+    let labels = generator.labels.as_mut().expect("async labels");
+    let out = u64::try_from(labels.out.len()).expect("batches fit in u64");
+    let back = labels.sent.strict_sub(out);
+    while let Some(&(sent, ..)) = labels.waiting.front()
+        && sent <= back
+    {
+        let (.., mut sample) = labels.waiting.pop_front().expect("a finished game");
+        sample.roots.retain(|root| !root.target.is_empty());
+        if !sample.roots.is_empty() {
+            generator.rows = generator.rows.strict_add(sample.roots.len());
+            generator.ready.push(sample);
+        }
+    }
+}
+
+// A labeler channel closed: the labeler stops only when the generator
+// drops its work channel, or in a panic, which the scope's join raises
+// again.
+fn stopped<E>(_: E) -> io::Error {
+    return io::Error::other("the labeler stopped");
+}
+
+// The labeler thread: answers `queue` until it closes, every call waiting
+// there before the next CHUNK jobs of the oldest label batch, and sends
+// each batch's answers to `done`. After an error, which goes to its call
+// or to `done`, every later call and batch fails with its kind without
+// Stockfish, as a process may still be searching.
+fn labeler(
+    queue: &mpsc::Receiver<Work>,
+    done: &mpsc::Sender<io::Result<Vec<Answer>>>,
+    stockfish: &mut impl FnMut(&[Job]) -> io::Result<Vec<Answer>>,
+) {
+    let mut failed = None;
+    let mut run = |jobs: &[Job]| {
+        let answers = match failed {
+            Some(kind) => Err(io::Error::from(kind)),
+            None => stockfish(jobs),
+        };
+        failed = answers.as_ref().err().map(io::Error::kind);
+        return answers;
+    };
+    let mut batches = VecDeque::<(Vec<Job>, Vec<Answer>)>::new();
+    loop {
+        // Wait only with no label work open.
+        let mut works = Vec::new();
+        if batches.is_empty() {
+            let Ok(work) = queue.recv() else {
+                return;
+            };
+            works.push(work);
+        }
+        loop {
+            match queue.try_recv() {
+                Ok(work) => works.push(work),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+        for work in works {
+            match work {
+                Work::Now(jobs, reply) => {
+                    reply.send(run(&jobs)).ok();
+                }
+                Work::Label(jobs) => batches.push_back((jobs, Vec::new())),
+            }
+        }
+        let Some((jobs, answers)) = batches.front_mut() else {
+            continue;
+        };
+        let end = answers.len().strict_add(CHUNK).min(jobs.len());
+        match run(&jobs[answers.len()..end]) {
+            Ok(more) => answers.extend(more),
+            Err(error) => {
+                batches.clear();
+                done.send(Err(error)).ok();
+                continue;
+            }
+        }
+        if answers.len() == jobs.len() {
+            let (_, answers) = batches.pop_front().expect("the oldest batch");
+            done.send(Ok(answers)).ok();
+        }
+    }
+}
+
+// `train` with every `stockfish` call on one labeler thread, scoped and
+// joined before return: dropping the work channel at the end, on an error
+// or in an unwind stops it after its current call.
+fn train_labeled(
+    knobs: &RlKnobs,
+    openings: &[Game],
+    held: &[Position],
+    rundir: &Path,
+    csv: &mut impl Write,
+    gpu: &mut impl FnMut(Call, &[&Game], &[Vec<u32>]) -> io::Result<Done>,
+    mut stockfish: impl FnMut(&[Job]) -> io::Result<Vec<Answer>> + Send,
+    clock: &impl Fn() -> u64,
+    report: &impl Fn(String),
+) -> io::Result<String> {
+    return std::thread::scope(|scope| {
+        let (work, queue) = mpsc::channel();
+        let (done, results) = mpsc::channel();
+        scope.spawn(move || labeler(&queue, &done, &mut stockfish));
+        let mut call = |jobs: &[Job]| -> io::Result<Vec<Answer>> {
+            let (reply, answer) = mpsc::channel();
+            work.send(Work::Now(jobs.to_vec(), reply))
+                .map_err(stopped)?;
+            return answer.recv().map_err(stopped)?;
+        };
+        let labels = knobs.async_label.then(|| Labels {
+            work: work.clone(),
+            results,
+            out: VecDeque::new(),
+            sent: 0,
+            waiting: VecDeque::new(),
+            ids: (0..knobs.games)
+                .map(|i| u64::try_from(i).expect("games fit in u64"))
+                .collect(),
+        });
+        return train(
+            knobs, openings, held, rundir, csv, gpu, &mut call, labels, clock, report,
+        );
+    });
 }
 
 // Updates until `max_updates` (0 is open): generate until at least `rows`
@@ -849,7 +1206,9 @@ fn step(
 // and one `csv` line per update. Games start from the openings after the
 // first `book_skip`. Every PROBE_EVERY updates the mean KL(anchor‖current)
 // of d1 over the first PROBE openings, and with `held` positions their
-// probe (probe.rs), blank otherwise. Returns the last line.
+// probe (probe.rs), blank otherwise. With async `labels` the oracle labels
+// go to the labeler, and kept rows count once their games' labels are
+// back. Returns the last line.
 fn train(
     knobs: &RlKnobs,
     openings: &[Game],
@@ -858,6 +1217,7 @@ fn train(
     csv: &mut impl Write,
     gpu: &mut impl FnMut(Call, &[&Game], &[Vec<u32>]) -> io::Result<Done>,
     stockfish: &mut impl FnMut(&[Job]) -> io::Result<Vec<Answer>>,
+    labels: Option<Labels>,
     clock: &impl Fn() -> u64,
     report: &impl Fn(String),
 ) -> io::Result<String> {
@@ -891,6 +1251,7 @@ fn train(
         agree: [0; 3],
         real: [0; 3],
         times: [0; 4],
+        labels,
     };
     let ratio = |n: f64, d: f64| if d > 0.0 { n / d } else { 0.0 };
     let start = clock();
@@ -1003,9 +1364,10 @@ fn train(
 /// the frozen version 5 `anchor` as the reference, both only read. Plays
 /// `knobs.games` games in lock step from seeded openings of the PGN `book`
 /// past its first `knobs.book_skip`, against itself and Stockfish at
-/// `stockfish`, which runs as `knobs.pool` processes for its moves and the
-/// tree's leaves, in parallel with a remote leaf worker that connects to
-/// `knobs.worker`. Creates `rundir`, which must not exist, with `rl.csv`
+/// `stockfish`, which runs as `knobs.pool` processes for its moves, the
+/// tree's leaves and the oracle's labels, in parallel with a remote leaf
+/// worker that connects to `knobs.worker`, all on one labeler thread.
+/// Creates `rundir`, which must not exist, with `rl.csv`
 /// (one line per update) and saves in `<update>/state`. With a `probe`
 /// file, scores its positions every PROBE_EVERY updates (probe.rs).
 /// Returns the last line. The caller owns and drains the client and
@@ -1021,7 +1383,7 @@ pub fn read_write_rl(
     knobs: &RlKnobs,
     clock: impl Fn() -> u64,
     memory: impl Fn(bool) -> io::Result<()>,
-    report: impl Fn(String),
+    report: impl Fn(String) + Sync,
 ) -> io::Result<String> {
     let share = 0.0..=1.0;
     let finite = 0.0..f64::INFINITY;
@@ -1048,6 +1410,7 @@ pub fn read_write_rl(
         && knobs.multipv_tau > 0.0
         && knobs.multipv_tau.is_finite()
         && knobs.replay > 0
+        && (!knobs.async_label || (knobs.oracle_nodes > 0 && !knobs.play_target))
         && !knobs.sf_nodes.is_empty()
         && !knobs.sf_nodes.contains(&0)
         && knobs
@@ -1124,20 +1487,20 @@ pub fn read_write_rl(
         if let (Some(listener), Some((_, token))) = (listener, &knobs.worker) {
             scope.spawn(move || accept_workers(&listener, token, &stopped, &connected));
         }
-        let mut remote = None;
-        let mut jobs = |jobs: &[Job]| {
+        let (mut remote, processes, report) = (None, &mut processes, &report);
+        let jobs = move |jobs: &[Job]| {
             read_spread(
                 &mut remote,
                 &remotes,
                 jobs,
                 TEMPERATURE,
                 knobs.pool,
-                |jobs, t| read_jobs(&mut processes, jobs, t),
-                &report,
+                |jobs, t| read_jobs(processes, jobs, t),
+                report,
             )
         };
-        train(
-            knobs, &openings, &held, rundir, &mut csv, &mut gpu, &mut jobs, &clock, &report,
+        train_labeled(
+            knobs, &openings, &held, rundir, &mut csv, &mut gpu, jobs, &clock, report,
         )
     });
 }
@@ -1173,6 +1536,7 @@ mod tests {
             multipv_eps: 0.05,
             multipv_tau: 25.0,
             multipv_hard: false,
+            async_label: false,
             min_kl: 0.01,
             keep_decided: 0.2,
             reversal_reweight: true,
@@ -1318,6 +1682,7 @@ mod tests {
             agree: [0; 3],
             real: [0; 3],
             times: [0; 4],
+            labels: None,
         };
         let mv = |generator: &Gen, i: usize, text| {
             game::parse_uci(&generator.live[i].game, text).unwrap()
@@ -1482,6 +1847,7 @@ mod tests {
             &mut csv,
             &mut gpu,
             &mut stockfish,
+            None,
             &clock,
             &|_| {},
         )
@@ -1594,6 +1960,7 @@ mod tests {
                 agree: [0; 3],
                 real: [0; 3],
                 times: [0; 4],
+                labels: None,
             };
             let openings = [start.clone()];
             step(
@@ -1763,6 +2130,7 @@ mod tests {
                 agree: [0; 3],
                 real: [0; 3],
                 times: [0; 4],
+                labels: None,
             };
             let openings = [start.clone()];
             step(
@@ -1876,6 +2244,7 @@ mod tests {
                 agree: [0; 3],
                 real: [0; 3],
                 times: [0; 4],
+                labels: None,
             };
             let openings = [start.clone()];
             step(
@@ -2028,6 +2397,7 @@ mod tests {
                 agree: [0; 3],
                 real: [0; 3],
                 times: [0; 4],
+                labels: None,
             };
             let openings = [start.clone()];
             step(
@@ -2130,8 +2500,60 @@ mod tests {
         assert_eq!(real, [2, 1, 1]);
     }
 
-    // Per learner update of `train`: its rows and the moves of its games.
-    fn trained(knobs: RlKnobs) -> (Vec<(usize, Vec<String>)>, String) {
+    // A trained sample: its moves, and per root its slot, target,
+    // reference, played cell, advantage and reversal.
+    type Seen = (
+        String,
+        Vec<(u32, Vec<(u32, f32)>, Vec<(u32, f32)>, u32, f32, bool)>,
+    );
+
+    // Answers from a hash of each job: depth 1 leaves, the middle legal
+    // reply, and from a hashed legal move on up to `multipv` lines (one for
+    // the oracle) 0, 15, 40 and 90 cp below a hashed line 1 within
+    // ±1000 cp, so some roots are decided.
+    fn fake_stockfish(jobs: &[Job]) -> Vec<Answer> {
+        let answers = jobs.iter().map(|job| match job {
+            Job::Leaf { fen, .. } => Answer::Leaf {
+                expected: hash(fen, 7),
+                depth: 1,
+                nodes: 20,
+            },
+            Job::Reply { moves, .. } => {
+                let legal = game::legal_moves(&replay(&moves.join(" ")));
+                Answer::Reply(legal[legal.len() / 2].to_string())
+            }
+            Job::Oracle { moves, .. } | Job::MultiPv { moves, .. } => {
+                let text = moves.join(" ");
+                let legal = game::legal_moves(&replay(&text));
+                let first = (hash(&text, 3) * legal.len() as f64) as usize;
+                let top = (2000.0 * hash(&text, 5) - 1000.0) as i32;
+                let count = match job {
+                    Job::MultiPv { multipv, .. } => usize::try_from(*multipv).unwrap(),
+                    _ => 1,
+                };
+                let lines = legal.iter().cycle().skip(first).zip([0, 15, 40, 90]);
+                let mut lines = lines
+                    .take(count.min(legal.len()))
+                    .map(|(mv, below)| (mv.to_string(), top.strict_sub(below), None))
+                    .collect::<Vec<_>>();
+                match job {
+                    Job::Oracle { .. } => {
+                        let (mv, cp, mate) = lines.remove(0);
+                        Answer::Oracle { mv, cp, mate }
+                    }
+                    _ => Answer::MultiPv { lines },
+                }
+            }
+            Job::Search { .. } => panic!("no probe"),
+        });
+        return answers.collect();
+    }
+
+    // Per learner update of `train_labeled` with `stockfish`: its samples.
+    fn trained(
+        knobs: RlKnobs,
+        stockfish: impl FnMut(&[Job]) -> io::Result<Vec<Answer>> + Send,
+    ) -> io::Result<(Vec<Vec<Seen>>, String)> {
         let openings = ["e2e4 e7e5", "d2d4 d7d5 c2c4", "g1f3"].map(replay);
         let seen = Cell::new(Vec::new());
         let mut gpu = |call: Call, games: &[&Game], cells: &[Vec<u32>]| match call {
@@ -2142,9 +2564,16 @@ mod tests {
             Call::Anchor => Ok(Done::Scores(fake_scores(games, cells, 1))),
             Call::Learn(samples, _) => {
                 let rows = samples.iter().map(|s| s.roots.len()).sum::<usize>();
+                assert!(rows >= knobs.rows);
                 let mut updates = seen.take();
-                let games = samples.iter().map(|s| uci_moves(&s.game).join(" "));
-                updates.push((rows, games.collect()));
+                let update = samples.iter().map(|s| {
+                    let roots = s.roots.iter().map(|r| {
+                        let (target, reference) = (r.target.clone(), r.reference.clone());
+                        return (r.slot, target, reference, r.played, r.advantage, r.reversal);
+                    });
+                    return (uci_moves(&s.game).join(" "), roots.collect());
+                });
+                updates.push(update.collect());
                 seen.set(updates);
                 Ok(Done::Learned(LearnReport {
                     rows,
@@ -2159,50 +2588,42 @@ mod tests {
                 }))
             }
         };
-        let mut stockfish = |jobs: &[Job]| {
-            let answers = jobs.iter().map(|job| match job {
-                Job::Leaf { fen, .. } => Answer::Leaf {
-                    expected: hash(fen, 7),
-                    depth: 1,
-                    nodes: 20,
-                },
-                Job::Reply { moves, .. } => {
-                    let legal = game::legal_moves(&replay(&moves.join(" ")));
-                    Answer::Reply(legal[legal.len() / 2].to_string())
-                }
-                _ => panic!("no oracle by default"),
-            });
-            return Ok(answers.collect());
-        };
         let mut csv = Vec::new();
         let clock = || 0;
         let (rundir, report) = (Path::new("run"), &|_| {});
-        train(
+        train_labeled(
             &knobs,
             &openings,
             &[],
             rundir,
             &mut csv,
             &mut gpu,
-            &mut stockfish,
+            stockfish,
             &clock,
             report,
-        )
-        .unwrap();
-        return (seen.take(), String::from_utf8(csv).unwrap());
+        )?;
+        return Ok((seen.take(), String::from_utf8(csv).unwrap()));
     }
 
     #[test]
     fn replay_trains_the_fresh_batch_first() {
-        let (once, _) = trained(RlKnobs {
-            max_updates: 2,
-            ..knobs()
-        });
-        let (twice, csv) = trained(RlKnobs {
-            replay: 2,
-            max_updates: 3,
-            ..knobs()
-        });
+        let (once, _) = trained(
+            RlKnobs {
+                max_updates: 2,
+                ..knobs()
+            },
+            |jobs: &[Job]| Ok(fake_stockfish(jobs)),
+        )
+        .unwrap();
+        let (twice, csv) = trained(
+            RlKnobs {
+                replay: 2,
+                max_updates: 3,
+                ..knobs()
+            },
+            |jobs: &[Job]| Ok(fake_stockfish(jobs)),
+        )
+        .unwrap();
         // Round 2 trains its fresh batch, then round 1's again, and stops
         // at max_updates.
         assert_eq!(twice, [once[0].clone(), once[1].clone(), once[0].clone()]);
@@ -2210,10 +2631,8 @@ mod tests {
         assert_eq!(lines.len(), 4, "{csv}");
         let width = HEADER.split(',').count() + probe::COLUMNS.split(',').count();
         assert!(lines.iter().all(|l| l.split(',').count() == width), "{csv}");
-        assert!(
-            lines[3].starts_with(&format!("3,0.0,{},", once[0].0)),
-            "{csv}"
-        );
+        let rows = once[0].iter().map(|(_, roots)| roots.len()).sum::<usize>();
+        assert!(lines[3].starts_with(&format!("3,0.0,{rows},")), "{csv}");
         // The replay update leaves targets_per_h blank.
         assert_eq!(lines[3].split(',').nth(4), Some(""), "{csv}");
     }
@@ -2221,12 +2640,108 @@ mod tests {
     #[test]
     fn book_skip_holds_out_the_first_openings() {
         // Of the three openings only g1f3 is past the first two.
-        let (updates, _) = trained(RlKnobs {
+        let knobs = RlKnobs {
             book_skip: 2,
             ..knobs()
-        });
-        let games = updates.iter().flat_map(|(_, games)| games);
+        };
+        let (updates, _) = trained(knobs, |jobs: &[Job]| Ok(fake_stockfish(jobs))).unwrap();
+        let games = updates.iter().flatten().map(|(moves, _)| moves);
         assert!(games.clone().all(|moves| moves.starts_with("g1f3 ")));
         assert!(games.count() > 1);
+    }
+
+    // Async labels train the samples of labels in line: the same games,
+    // rows, targets and advantages in the same order, here with decided
+    // and low-KL roots dropped. The learner can take them at other update
+    // boundaries, so the runs agree up to the shorter one's samples.
+    #[test]
+    fn async_labels_train_the_same_samples() {
+        let multipv = || RlKnobs {
+            oracle_nodes: 1000,
+            multipv: 4,
+            max_updates: 6,
+            ..knobs()
+        };
+        let (in_line, _) = trained(multipv(), |jobs: &[Job]| Ok(fake_stockfish(jobs))).unwrap();
+        // Slow labels keep batches out while games end.
+        let slow = |jobs: &[Job]| {
+            if let Some(Job::MultiPv { .. }) = jobs.first() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            return Ok(fake_stockfish(jobs));
+        };
+        let lagged = RlKnobs {
+            async_label: true,
+            ..multipv()
+        };
+        let (lagged, _) = trained(lagged, slow).unwrap();
+        let (in_line, lagged) = (in_line.concat(), lagged.concat());
+        let n = in_line.len().min(lagged.len());
+        assert!(n >= 3, "{n}");
+        assert_eq!(in_line[..n], lagged[..n]);
+    }
+
+    #[test]
+    fn a_label_error_fails_the_run() {
+        let stockfish = |jobs: &[Job]| match jobs.first() {
+            Some(Job::MultiPv { .. }) => Err(ErrorKind::BrokenPipe.into()),
+            _ => Ok(fake_stockfish(jobs)),
+        };
+        let knobs = RlKnobs {
+            oracle_nodes: 1000,
+            multipv: 4,
+            async_label: true,
+            ..knobs()
+        };
+        let error = trained(knobs, stockfish).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    }
+
+    // A call sent while the labeler runs the first chunk of a label backlog
+    // runs right after that chunk, before the rest; the backlog's answers
+    // come back whole and in order.
+    #[test]
+    fn calls_wait_for_one_label_chunk() {
+        let leaf = |n: usize| Job::Leaf {
+            fen: n.to_string(),
+            limit: Limit::Depth(1),
+        };
+        let (work, queue) = mpsc::channel();
+        let (done, results) = mpsc::channel();
+        let backlog = (0..4 * CHUNK).map(leaf).collect::<Vec<_>>();
+        work.send(Work::Label(backlog)).unwrap();
+        let (reply, answer) = mpsc::channel();
+        let mut call = Some((work.clone(), Work::Now(vec![leaf(9999)], reply)));
+        let mut ran = Vec::new();
+        let mut stockfish = |jobs: &[Job]| {
+            if let Some((work, now)) = call.take() {
+                work.send(now).unwrap();
+            }
+            ran.push(jobs.len());
+            let answers = jobs.iter().map(|job| {
+                let Job::Leaf { fen, .. } = job else {
+                    panic!("leaves only");
+                };
+                return Answer::Reply(fen.clone());
+            });
+            return Ok(answers.collect());
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(move || labeler(&queue, &done, &mut stockfish));
+            let called = answer.recv().unwrap().unwrap();
+            let [Answer::Reply(text)] = called.as_slice() else {
+                panic!("one reply");
+            };
+            assert_eq!(text, "9999");
+            let answers = results.recv().unwrap().unwrap();
+            let texts = answers.iter().map(|a| match a {
+                Answer::Reply(text) => text.clone(),
+                _ => panic!("replies only"),
+            });
+            let expected = (0..4 * CHUNK).map(|n| n.to_string());
+            assert!(texts.eq(expected));
+            drop(work);
+        });
+        assert_eq!(ran, [CHUNK, 1, CHUNK, CHUNK, CHUNK]);
     }
 }
