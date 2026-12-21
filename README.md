@@ -185,7 +185,7 @@ length, other games, metadata or legal hints. See [one decision](docs/calypso/pl
 
 ### Stream one stage
 
-Use the [engine curriculum](docs/calypso/learning.md#engine-curriculum) in order.
+Prepare the [engine curriculum](docs/calypso/learning.md#engine-curriculum) stage by stage. Training draws from the stages as weighted [pools](#xl-run).
 Keep a private, approved `list` and a separate trusted copy. Append only;
 never edit a sealed row. One LF line per batch, single spaces, no header:
 
@@ -613,6 +613,439 @@ and all finite results. Require strictly lower training loss at pass four
 than at pass zero; do not select the best pass. Record elapsed time, batch
 fill and peak host and device memory. This [training check](docs/calypso/performance.md#what-cubecl-supplies)
 measures neither playing strength nor generalization.
+
+## XL run
+
+```text
+stage reports + archives -> verified local files -> trainer -> sealed saves
+                                                            -> bucket copies
+```
+
+**Lead only, with separate approval.** On the [GPU system](AGENTS.md#development-environment),
+verify `/run/opengl-driver/lib/libcuda.so.1` after the switch. The system
+no longer runs the initial user data at boot. Check the approved build
+supports `train xl run`, then as root run `nix-env -p /nix/var/nix/profiles/calypso-train --set "$out"`.
+Use `umask 077`, no tracing or core dumps, and persistent private storage.
+Work from `/var/lib/calypso-xl` (root only). Keep `env`, `run.list` and
+`run/` (including saves) on the root EBS volume.
+
+Stage games in `/data/calypso-xl/data` on the instance-store NVMe.
+Boot can continue without `/data`, but training and prefetch require the
+mount. Keep the host up: a reboot preserves the NVMe, an instance stop
+erases it. After a stop the lead must recreate the ext4 filesystem with
+label `calypso-data`, mount it at `/data` and let prefetch restage from
+the last sealed cursor before resuming.
+
+**Trainer.** The service runs this command from `run/`. Use a separate
+private directory and list for probes. The caller verifies every file first.
+
+```text
+train xl run <run.list> <data> <multiplier> <pass_roots> <update_moves> [stop_after|decay=D] [depths=W1,...,WK] [pools=S<k>:W,...] [qkclip=<cap>] [skipnorm=<cap>] [sphere=on] [alldepths=W1,...,WK] [env=<file>]
+```
+
+Use a positive, finite rate multiplier. Set the physical pass limit to
+599–4,096 real moves and the update limit to at least that many. Actual
+counts can be smaller. Pack whole games in draw order and close each
+update before the next game would overflow; an update can span files.
+Within an update, sort each pass shortest first. One attempt
+covers all its passes. A numeric veto before the optimizer skips and counts
+those games instead of updating. The fourth veto within an hour seals a
+save and stops. Errors after mutation discard all work since the last save.
+See [XL rates and batches](docs/calypso/performance.md#xl-rates-and-batches).
+
+A fresh run starts from seed zero. Otherwise resume the largest ten-digit
+`saves/<attempt>/`, never `.staging`. Both limits must match. `stop_after`
+is an absolute positive attempt number (optimizer steps plus skipped
+updates). Exit 0 at that limit or completion, 65 for invalid input or data
+or a full disk, 1 for other errors. The command reports both the saved and
+requested multipliers on resume. Change rate only on an approved rollback.
+`depths=W1,...,WK` gives whole-number weights for 1 to K visits (K at
+most 4, WK positive). Each update draws its depth d with probability
+Wd / (W1 + ... + WK), exactly and fixed per attempt. A fresh run requires
+it; a resume without it keeps the saved weights. Each save records them;
+the start line shows the requested and saved weights and the status line
+the ones in use. At a plateau (held-out loss flat over about six hourly
+saves, or two flat Elo checks) the lead moves one step deeper at a save
+(50/20/15/15, then 35/20/20/25, 25/20/25/30, 15/15/30/40 and
+so on), keeps some one-visit weight, and holds while four visits do not
+beat one on held-out loss. This follows recurrent networks trained at random depths with recall of
+their input, which then improve with more iterations at test time
+([Schwarzschild et al. 2021](https://arxiv.org/abs/2106.04537),
+[Bansal et al. 2022](https://arxiv.org/abs/2202.05826)). Four is the
+limit: gradient draws encode four visits. Visit k starts from
+`RMS(x + g ⊙ r + v_k)`: XL learns the per-channel recall gain g (from
+Pilot's fixed 0.25) and one vector v_k per visit (from zero, as the
+[Universal Transformer](https://arxiv.org/abs/1807.03819) marks its steps)
+with AdamW at the rate of the other gains and no decay. Scoring past four
+visits reuses v_4.
+`alldepths=W1,...,WK` (same rules, not saved) instead trains every visit
+in every update, as in [Ouro](https://arxiv.org/abs/2510.25741): the tied
+middle runs K visits once, after each visit k with Wk positive the finish
+blocks and readout (the same weights) score the same moves, and the update's
+loss is (W1 L1 + ... + WK LK) / (W1 + ... + WK). Backpropagation runs
+through every exit; each exit's finish gradient joins its visit's output
+gradient, and shared weights sum their gradients over exits as over
+visits. Clip, Muon, QK-Clip, `SKIPNORM` (on the summed gradient's norm, so
+a skip drops every exit) and MuonH are unchanged. `depths=` is not drawn
+while it is set; `visits` shows K. Each extra exit keeps one more set of
+finish and readout activations.
+
+`pools=S1:9,S2:1` gives whole-number weights for difficulty pools. A pool
+is the training files of one stage; pools with weight 0 or not named are
+not read. Game n of an update comes from pool `S<k>` with probability
+W / (sum of weights), drawn exactly from the attempt number and n, so a
+resume from the same save reads the same games. Each pool reads its own
+files in list order and keeps its own cursor. When the drawn pool has no
+staged file, the run seals a save and waits with the update partly
+filled; it never skips ahead or repeats a game. Weights and stages follow the
+`depths=` rules: a fresh run or a version 2 or 3 save requires them, a
+resume without them keeps the saved weights, the start line shows the
+requested and saved weights and the status line the ones in use. The
+lead starts at `S1:9,S2:1` and, at the same kind of plateau as for
+depths, moves weight to the next harder pool at a save.
+
+**When to finish.** Use every staged training game at most once. The target is about 50% of the points over a few
+hundred games against Stockfish with `UCI_LimitStrength` enabled and
+`UCI_Elo` set to 2500. Calypso plays the highest-scored legal move without
+search. The lead uses matches on separate copies to decide when to stop.
+The main run keeps the steady rate after warmup. Sum each stage's report
+rows for the per-source totals.
+The trainer checks consumed games and plies (including skips) at each EOF;
+individual skips have no source label.
+
+Use LF-terminated lines and single spaces in `run.list`. Stages `S<k>`
+have positive decimal numbers without leading zeros, in any order: files
+of different stages may interleave. List all validation sources of a stage
+(lowercase letters and digits) before its first training file, then unique
+training basenames with four decimal digits.
+Use `S<k>/train-NNNN.uci` and `heldout/S<k>-<source>.uci` under the data
+directory. Never list tests. Append only. An optional final `end` means
+no more files and forbids further changes. Drawing a weighted pool with
+no listed file left then completes the run; the run never reweights
+itself. Leave `end` off the main run.
+
+```text
+heldout S<k> <source>
+S<k> train-NNNN.uci <games> <plies>
+end
+```
+
+The trainer polls every minute for missing data or, without `end`, more
+files. A stage needs all its nonempty validation files. At each
+save, score 1,472 validation games at four visits and again at one,
+split evenly over the available stage and source cells: the first
+`1472 / cells` games of each (all if fewer). Three consecutive rises in
+the move-weighted mean over cells scored on the same games in adjacent
+saves set `heldout-rising` in `status`. A new stage shrinks every share;
+a save with no comparable cell keeps the count. The first 8 games of each
+cell are also checked at both depths for illegal choices: `illegal_mass`
+is the mean raw probability (softmax over all 20,480 scores, no mask) on
+moves illegal in that position, and `illegal_top` the share of decisions
+whose top raw score is illegal (a tie counts as legal).
+It also gives the committed game count, moves/s over up to 100 updates,
+the depth and pool weights, the last save's optimizer step and Unix time in
+milliseconds and, after a save in this process, `gap_main_fast`: the
+move-weighted mean held-out loss at four visits minus one (negative when
+the extra visits help), then `illegal_mass_main`, `illegal_mass_fast`,
+`illegal_top_main` and `illegal_top_fast` over all checked decisions at
+four visits and at one. The save log line repeats them.
+
+Save after an hour at an update boundary, before waiting and on a
+requested stop or completion, only after progress. Each save holds
+`state` (version 5 with the depth and pool weights and one cursor per
+started pool, including the list and optimizer; a version 4 save loads
+with the learned recall at its start, gain 0.25 and visit vectors -0.0, with
+zero moments, so its first forward is the old one bit for bit; version 3 and 2 saves
+load their one cursor as one pool and every other stage's files before it
+as read, and version 2 resumes as
+`depths=1,0,0,2`), `cursor` (one line per started pool: stage, basename,
+number of committed lines), a `kept` marker for the first save of a UTC
+day, and these CSVs:
+
+```text
+loss.csv     attempt,step,stage,file,games,moves,passes,visits,loss_per_move,factor,multiplier,norm,unix_ms,feed_ms,passes_ms,update_ms,save_ms,skipped,pool_loss_per_move,norm_middle,norm_rest,qk_max,gain_rms,log_z,visit_loss,pool_v1,pool_v4
+heldout.csv  attempt,stage,source,games,moves,loss_per_move,fast_loss_per_move,score_ms,illegal_mass,illegal_top,fast_illegal_mass,fast_illegal_top
+```
+
+Losses are nats per move. Held-out rows score the same games at four
+visits and at one; `score_ms` covers both and the illegal-choice check,
+and `heldout-rising` reads four visits only. Saves before the check have
+no illegal columns. Each loss segment starts after the preceding save.
+In `loss.csv`, `stage` and `file` list each file the update read,
+space-separated in first-read order, the stage with its game count
+(`S1:50 S2:6` with `train-0003.uci train-0000.uci`).
+`pool_loss_per_move` splits the update's loss by pool, by ascending stage
+(`S1:2.1034 S2:2.3511`), from the same per-move losses; saves before it
+have no such column.
+The five columns after it are stability logs; training is the same without
+them. `norm_middle` and `norm_rest` split the pre-clip `norm` into the
+tied middle blocks and all other weights, from the same group sums;
+`norm_rest` gives the input side (embeddings, history, spatial, time and
+prepare blocks, recall gain and visit vectors), the finish blocks and the readout (final gain and
+policy) as `in:x fin:y out:z`. Rows before the split hold one number.
+`qk_max` lists the largest |Q·K|/8 of each middle block over the update's
+boards, before displacement and map bias, visit by visit (eight per visit).
+The middle attention kernels keep it as they form the scores, only on
+attempts that are multiples of 8; other rows leave it empty.
+`gain_rms` gives each middle block's attention and feed-forward norm gain
+RMS after the update, in block order. `log_z` is the mean log-sum-exp of
+the 20,480 move scores over the update's decisions at its deepest exit.
+With `alldepths=`, `loss_per_move` and `pool_loss_per_move` hold the
+weighted loss, `visit_loss` each exit's loss on the same moves
+(`v1:2.1034 v4:2.0127`), and `pool_v1` and `pool_v4` split exits one and
+four by pool like `pool_loss_per_move`; otherwise these three are empty.
+Saves before them have no such columns. A veto (`skipped=1`) leaves
+losses, gradient norm and these columns empty; a `SKIPNORM` skip leaves
+only `gain_rms` empty. Time feed, passes and
+optimizer separately; the last update row's `save_ms` covers scoring
+through state sync. Each save logs mean milliseconds per attempt for that
+segment, from game feed through the checked update, then `recall=` the
+mean/min/max of the recall gain and `visit_rms=` each visit vector's RMS. Use wall time for
+end-to-end rates. Each update row not sealed in a save at once is also
+appended to `run/loss.live`, which holds only the header after each save
+and at start; the trainer never reads it.
+
+**Decay copy (lead only).** In a new private root, copy the list and the
+latest complete `run/saves/<attempt>/` including `state`, `cursor` and both
+CSVs. Stage verified validation files and enough unseen training games
+from each weighted pool's cursor line onward, plus the first files of a
+weighted pool without a cursor line yet. Do not copy `go`, use the service directories or
+share writable files with the main run. In the copy's `run/`, use the
+same sizes and multiplier, replacing `stop_after` with `decay=2000` (the
+lead's choice, not an implicit default). For `D` positive, the next `D`
+optimizer steps use fractions `D/D` down to `1/D` of the usual rates.
+Vetoes do not count toward `D`. The copy seals its last save and exits 0;
+an explicit `end` too early is an error. If interrupted, start again from a
+clean copy of the original save, not a partially decayed save. The main run
+never reads the copy.
+
+**Elo check (lead only).** Measure each finished decay copy's last
+`state` against Stockfish on the GPU system, from a fresh directory:
+
+```text
+match <state> <visits> <elo> <pairs> [<book> [<concurrency> [<tc>]]]
+```
+
+Calypso plays at 1 to 8 visits, as `train uci <state> <visits>` does
+(without it, the deepest weighted depth of the state). Play every
+checkpoint at one and four visits against the same ladder. Each pair
+plays one opening with both colors; without a book both games start
+from the initial position. An empty `<state>` plays seed-zero weights,
+for smoke tests only. Stockfish uses one thread, 16 MB hash,
+`UCI_LimitStrength` and `UCI_Elo` at 120 s plus 1 s per move, the time
+control its `UCI_Elo` is calibrated at (anchored to CCRL 40/4, see the
+[Stockfish UCI wiki](https://official-stockfish.github.io/docs/stockfish-wiki/UCI-Protocol-and-Stockfish-Commands.html)).
+`<tc>` replaces Stockfish's time control in fastchess form (default
+`120+1`). Routine checks use `10+0.1` with 10 pairs per depth, so their
+absolute numbers are approximate and only the trend counts; the
+calibrated `120+1` check is for the final decision.
+Calypso gets 120 s per move and never needs it. If a Calypso engine dies
+(for example out of card memory), it loses that game after at most 120 s,
+fastchess restarts it (`-recover`) and the match goes on. The last line,
+`match: calypso crashes=<n> time_losses=<m>`, counts Calypso's games lost
+by a crash or stall and on time; any nonzero count biases the result
+against Calypso. `match` exits with fastchess's code. Concurrency
+defaults to 6 games. The result lines (wins, draws, losses, points and
+Elo difference with a 95% interval) go to stdout, the games to
+`match.pgn` and all engine traffic to `match.log` (about 0.5 GB per 400
+games).
+Calypso uses CUDA device 0: run matches on a card the training run does
+not use. Each move reads the move history of the game so far, then runs
+the rest of the model on the current board only, so an engine's card
+memory barely grows with the length of the game.
+
+The illegal-choice check of the [XL run](#xl-run) also works offline on
+any `state`, at 1 to 4 visits over the first `<games>` games of a UCI game
+file, in forwards of whole games up to 1,024 real moves:
+
+```text
+train xl legal <state> <games.uci> <depth> <games>
+```
+
+It prints `decisions`, `illegal_mass` and `illegal_top` to stdout.
+
+The held-out loss of any `state` at 1 to 8 visits, scored as each save
+scores its cells: the same first games of every listed cell whose stage has
+all its held-out files under `<data>/heldout/` (the save's share of 1,472
+games, or `<games>` per cell), in forwards of whole games up to the state's
+`pass_roots`. Up to four visits the numbers match the save's `heldout.csv`
+for the same list. Each visit keeps its activations until the loss, so
+above four visits a forward holds `pass_roots × 4 / visits` real moves, at
+least 599 (one longest game); a move's loss does not depend on the other
+games of its forward.
+
+```text
+train xl heldout <state> <run.list> <data> <visits> [<games>]
+```
+
+It prints `visits`, `games` and `roots`, then one line
+`S<k> <source> <games> <moves> <loss_per_move>` per cell in list order,
+then `total` and `strong` (fishtest, lc0, laion and tcec cells) in the same
+form, weighted by moves.
+
+The weight norms of XL `state` files, on the CPU, one save at a time (about
+1.5 GB of host memory each), show whether weight growth shrinks Muon's
+relative step:
+
+```text
+train xl norms <state>...
+```
+
+Per state it prints the path, optimizer step and multiplier, then one row
+per class (embeddings and feature matrix, gains, cross, readout, spatial and
+time blocks, prepare, middle and finish matrices): its values, their RMS
+and, for Muon matrices, the median over matrices of `0.2 × rate ×
+multiplier / RMS(W)`. An orthogonalized Muon update has RMS about 0.2 times
+its scheduled rate; the factor is 1 past warmup. Then the Q, K, V, O, up and
+down RMS of each tied middle block.
+
+Ladder: 20 pairs at `UCI_Elo` 1500, 2000 and 2500 with the ladder book.
+When the 2500 score is at least 40%, play 200 pairs at 2500 with the
+confirmation book. Stop the main run when those 400 games score at least
+50%; report the Elo difference and its interval.
+
+Stage the two disjoint books once from the pinned fishtest book and check
+both hashes:
+
+```bash
+curl -fLO https://github.com/official-stockfish/books/raw/37751b08db745aa02babfa74056dd1168b9da803/8moves_v3.pgn.zip
+echo '7e1e9dd118b4bb97d8a8b5b8a790c86e21f8509d59a27d2883767d94477be02e  8moves_v3.pgn.zip' | sha256sum -c
+unzip -p 8moves_v3.pgn.zip | tr -d '\r' > book.pgn
+awk -v RS= -v ORS='\n\n' 'NR % 2 { tags = $0; next } { n = NR / 2 } n % 100 == 1 && n <= 2000 { print tags; print }' book.pgn > ladder.pgn
+awk -v RS= -v ORS='\n\n' 'NR % 2 { tags = $0; next } { n = NR / 2 } n % 100 == 51 && n <= 20000 { print tags; print }' book.pgn > confirm.pgn
+sha256sum -c <<'EOF'
+46c2adb480d1146d58c2f8b2ee3324524fa546ae7b8218a80d2fc217bbd86670  ladder.pgn
+88329c5c03b982a2a8426979b30d921472ea4872f1e7da7953514a01da7dfa4d  confirm.pgn
+EOF
+```
+
+**Before a restore, rollback or production start after drills or probes,**
+stop training, both timers, `calypso-xl-upload.path` and both copy jobs
+before switching `run`, `run.list` or `env`. Keep prior run history intact. Resolve any `.bad`
+markers, then start with fresh, empty `/data/calypso-xl/data/` and its `heldout/`
+(root, mode 0700). A cached file beyond the new pair would escape the
+startup hash check. Once the new run is in place, let prefetch stage from
+its sealed cursor (or the list start) before starting training.
+
+Write `env` privately (root, mode 0600), one `NAME=value` per line:
+
+- `BUCKET`: S3 URL of the data root, no trailing slash. `PREFIX`: a fresh,
+  relative output path under that root. Use simple names (letters, digits,
+  dots, underscores and hyphens), no wildcards. Keep scratch and production
+  separate. Never put these values in Git, the Nix store or logs.
+- `MULTIPLIER`: approved rate multiplier (1 for the first measurement).
+  `PASS_ROOTS` and `UPDATE_MOVES`: approved sizes, fixed on resume.
+- `DEPTHS`: approved depth weights such as `50,20,15,15`, passed as
+  `depths=`; required for a fresh run. To change them, edit `DEPTHS`: the
+  service passes `env=` with this file, and the trainer re-reads
+  `DEPTHS=` and `POOLS=` at each save, without a restart. The save records
+  valid new weights and the run draws with them from the next attempt,
+  exactly as a resume from that save would; the save log line shows old and
+  new. An invalid or missing value keeps the old weights and logs one line,
+  but the same invalid value makes the next restart exit 65 and pause, so
+  check the save log line after editing `env`. Write values unquoted. A restart applies them too; the start line logs
+  the old and new weights.
+- `POOLS`: approved pool weights such as `S1:9,S2:1`, passed as `pools=`;
+  required for a fresh run and for the first resume from a version 2 or 3
+  save. Change them the same way as `DEPTHS`. Prefetch reads it too.
+  Without `env=` (decay copies, drills, probes) weights change only at a
+  restart.
+- `QKCLIP`: optional cap such as `400` on each tied middle block's largest
+  sampled |Q·K|/8 (`qk_max`), passed as `qkclip=` and re-read at each save
+  like `DEPTHS`. Unset is off and no save records it. An invalid value keeps
+  the current cap and logs one line, but makes the next restart exit 65 and
+  pause, as for `DEPTHS`. On every eighth attempt, after the update, a block
+  above the cap gets its Q and K weights each scaled by sqrt(cap / peak)
+  (QK-Clip, as in MuonClip of [Kimi K2](https://arxiv.org/abs/2507.20534));
+  the next sampled `qk_max` shows it.
+- `SKIPNORM`: optional cap such as `10` on an update's pre-clip `norm`,
+  passed as `skipnorm=` and re-read at each save like `QKCLIP`, with the
+  same restart warning. Unset is off and no save records it. An update
+  above the cap is skipped like a veto (no optimizer step or QK-Clip; its
+  games count as skipped, `skipped=1`) but keeps its loss, norm and
+  stability columns and logs `skipped attempt=<n> visits=<d> norm=<x>
+  in:<a> fin:<b> out:<c>`. It does not count toward the veto limit.
+- `SPHERE`: optional `on`, passed as `sphere=on` and re-read at each save
+  like `QKCLIP`, with the same restart warning. Unset is off and no save
+  records it. On, each Muon matrix goes back to its Frobenius norm from
+  before every step, and Muon has no decay (MuonH of
+  [Hyperball](https://arxiv.org/abs/2606.16899)): the weights do not change
+  at the switch, and the relative step stops shrinking as weights grow.
+  QK-Clip still scales Q and K after it. Each save then logs
+  `sphere_projected=<n> sphere_drift=<x>`: the matrix updates projected
+  since the last save and their mean |scale − 1|.
+- `ALLDEPTHS`: optional exit weights such as `1,1,1,1`, passed as
+  `alldepths=` and re-read at each save like `QKCLIP`, with the same
+  restart warning. Unset is off and no save records it; `DEPTHS` stays
+  required and is used again once it is unset.
+- `CAP_GB`: reserve on `/data` in whole GiB, at least 10. Download only with that
+  much plus 4 GiB free, over 100 GiB free and under 90% used.
+
+Check host and bucket regions, read access to the stages, read/write access
+and `s3:ListBucket` for the run prefix. Disable versioning or expire old
+versions, and expire incomplete multipart uploads. Only the upload service
+writes this prefix. It never deletes objects.
+
+Two timers run every ten minutes, even with training stopped. A new save
+also starts an upload at once: saves appear by rename, and
+`calypso-xl-upload.path` watches `run/saves`. The upload timer retries
+failed copies, uploads a save sealed while another upload ran, and
+refreshes `status` and `live/loss.csv` (a copy of `run/loss.live`, so
+per-update loss arrives within about ten minutes). Prefetch
+waits for `env` and `run.list`. Add one approved stage at a time: write
+`run.list.new` with the unchanged old text followed by the stage block,
+then `mv run.list.new run.list`. Keep a private copy for recovery.
+Use only immutable stages: `S<k>/report` arrives last,
+with `file <basename.uci.zst> <sha256> <games> <plies>` followed by any
+source counts. Prefetch checks the compressed hash, decodes and checks
+the plain copy before publishing it. It keeps the current and next training
+file of every pool weighted in `POOLS` (every listed pool without it) from
+the last sealed cursor, plus validation files in
+`/data/calypso-xl/data/heldout`.
+The trainer checks markers and the list prefix whenever a pool opens a
+file and at each save. A marker on a later training file or a held-out file, or a changed
+prefix, seals the work since the last save before exit 65; a marker on a
+file already read stops without a save.
+A `.bad` marker needs investigation. Stop training and check the stage
+with the data team. Remove the bad local file, its `.sha256` and marker,
+then let prefetch verify a fresh copy before resuming.
+
+```bash
+touch run/go && systemctl start calypso-xl                          # start
+systemctl status calypso-xl; cat run/status; calypso-xl-lag         # inspect
+rm run/go && systemctl stop calypso-xl                              # stop
+systemctl reset-failed calypso-xl && touch run/go && systemctl start calypso-xl  # resume after repair
+```
+
+Stopping loses work since the last save. Boot starts training only with
+`run/go`; completion or a pause removes it. A crash retries after 60 seconds.
+Three starts are allowed in a fixed 24-hour window, including manual starts;
+reboot resets the count. Hitting the limit or exiting 65 pauses training.
+The lead's watcher must read `<prefix>/status` at least every 30 minutes.
+Treat `paused`, missing, unreadable or 30-minute-old status as an alert.
+Check rising held-out loss and the last upload's attempt and time too.
+
+Upload keeps the newest three local states and every unuploaded state. It
+checks free space on the root volume. Below 2 × 1.1 GB plus 5 GiB free,
+`run/disk-low` stops training before the next save. An outage with hourly saves
+costs about 1.03 GB/hour: 31 GB above the reserve gives about 30 hours,
+less with extra saves or other disk use. Failed copies retry next tick.
+
+**Restore.** Read `slot-0/index` through `slot-2/index` under the prefix.
+Each gives a ten-digit attempt and SHA-256 of that slot's `state`. Choose
+the largest attempt whose downloaded state matches. Recover `csv/<attempt>/`
+(`cursor`, `loss.csv`, `heldout.csv`) through that attempt. In a new `run`,
+restore the chosen save under `saves/<attempt>/` with its matching files;
+keep prior CSV history separately. Restore the exact list, sizes and rate.
+Resume the same prefix only at its verified tip, never over newer history.
+
+**Rollback (lead only).** Keep the old run and prefix intact. In a new
+`run` copy just the chosen verified save (no `.uploaded` marker), using a
+local state or an archived `kept/<attempt>/state` for a day.
+Set a new `PREFIX` and the approved `MULTIPLIER`. For either recovery,
+start `calypso-xl-prefetch.timer`, `calypso-xl-upload.timer` and
+`calypso-xl-upload.path` with `systemctl start`, check space and
+staging, then resume as above.
 
 ## Skills
 

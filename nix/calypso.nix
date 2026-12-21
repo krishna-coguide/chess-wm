@@ -8,6 +8,10 @@
   makeWrapper,
   stdenv,
   lib,
+  writeShellApplication,
+  fastchess,
+  gawk,
+  stockfish,
 }:
 
 let
@@ -28,6 +32,41 @@ let
     package.name
     "--lib"
   ];
+  # UCI_Elo is calibrated at 120s+1s (Stockfish wiki, UCI_Elo). XL's 120 s per
+  # move never binds: it plays each move without search. An engine that dies
+  # mid-move loses that game after at most 120 s instead of stalling the
+  # match, and -recover restarts it for the next game.
+  match = writeShellApplication {
+    name = "match";
+    runtimeInputs = [
+      fastchess
+      gawk
+    ];
+    text = ''
+      if (( $# < 4 || $# > 7 )) || [[ ! $2 =~ ^[1-8]$ ]]; then
+        echo 'usage: match STATE VISITS ELO PAIRS [BOOK [CONCURRENCY [TC]]]' >&2
+        exit 64
+      fi
+      state=$1 depth=$2 elo=$3 pairs=$4 book=''${5:-} concurrency=''${6:-6} tc=''${7:-120+1}
+      openings=()
+      if [[ -n $book ]]; then
+        openings=(-openings "file=$book" format=pgn)
+      fi
+      calypso=calypso-xl-v$depth status=0
+      fastchess -engine name="$calypso" cmd="''${0%/*}/train" args="uci $state $depth" st=120 \
+        -engine name="stockfish-$elo" cmd=${lib.getExe stockfish} tc="$tc" option.Threads=1 \
+        option.Hash=16 option.UCI_LimitStrength=true option.UCI_Elo="$elo" \
+        "''${openings[@]}" -rounds "$pairs" -concurrency "$concurrency" \
+        -pgnout file=match.pgn -log file=match.log level=info engine=true \
+        -startup-ms 600000 -autosaveinterval 0 -recover || status=$?
+      # fastchess ends match.log with Timeouts and Crashed (disconnects and
+      # stalls) per player that had either.
+      awk -v name="$calypso" '$NF == name && /Player:/ { p = 1; next }
+        p && /Timeouts:/ { t = $NF } p && /Crashed:/ { c = $NF; p = 0 }
+        END { printf "match: calypso crashes=%d time_losses=%d\n", c, t }' match.log || true
+      exit "$status"
+    '';
+  };
   environment = ''
     export HOME="$TMPDIR/home" XDG_DATA_HOME="$TMPDIR/data" CARGO_HOME="$TMPDIR/cargo"
   '';
@@ -147,6 +186,7 @@ rustPlatform.buildRustPackage (
       install -Dm755 target/x86_64-unknown-linux-gnu/release/examples/train "$out/bin/train"
       test -s "$out/bin/train"
       wrapProgram "$out/bin/train" --set CUDA_PATH ${cuda_nvcc}
+      install -Dm755 ${lib.getExe match} "$out/bin/match"
       runHook postInstall
     '';
   }

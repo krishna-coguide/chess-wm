@@ -2,6 +2,11 @@ use crate::KEYS;
 use crate::expansion::{invalid, narrow, widen};
 use cubecl::prelude::*;
 
+#[cfg(feature = "cuda")]
+pub(crate) mod square;
+#[cfg(feature = "cuda")]
+pub(crate) mod transport;
+
 pub(crate) const CHANNELS: usize = 64;
 const OFFSETS: usize = 225;
 
@@ -10,8 +15,11 @@ fn slot(row: usize, first: usize, questions: usize) -> usize {
     return first + row / questions;
 }
 
-// Layout is [heads] for boards or [heads, questions, first, count,
-// (start, end) per packed slot]. Each game includes its start slot.
+// Layout is [heads] for boards or [heads, questions, first, count, asks,
+// (start, end) per packed slot, asking slot per query, (first, end) reading
+// query per packed slot]. Each game includes its start slot. With asks 0
+// query q asks from slot q and the last two parts are absent, else query q
+// asks from the slot at word asks + q.
 #[cube]
 pub(crate) fn query_slot(layout: &[u32], row: usize) -> usize {
     let mut p = row;
@@ -21,6 +29,10 @@ pub(crate) fn query_slot(layout: &[u32], row: usize) -> usize {
             usize::cast_from(layout[2]),
             usize::cast_from(layout[1]),
         );
+        let asks = usize::cast_from(layout[4]);
+        if asks > 0 {
+            p = usize::cast_from(layout[asks + p]);
+        }
     }
     return p;
 }
@@ -29,7 +41,7 @@ pub(crate) fn query_slot(layout: &[u32], row: usize) -> usize {
 pub(crate) fn key_base(layout: &[u32], p: usize) -> usize {
     let mut start = p / KEYS * KEYS;
     if layout.len() > 1 {
-        start = usize::cast_from(layout[4 + 2 * p]);
+        start = usize::cast_from(layout[5 + 2 * p]);
     }
     return start;
 }
@@ -121,31 +133,6 @@ pub(crate) fn softmax(row: &mut [f32]) -> (u32, f32, f32) {
         row.iter_mut().for_each(|x| *x /= sum);
     }
     (select(failed, 1u32, 0u32), maximum, sum)
-}
-
-#[cube]
-pub(crate) fn board_scores(row: &mut [f32], shift: &[f32], u: usize) {
-    let heads = shift.len() / OFFSETS;
-    let query = u / heads % KEYS;
-    let head = u % heads;
-    let mut key = 0usize;
-    while key < KEYS {
-        let rank = 7 + key / 8 - query / 8;
-        let file = 7 + key % 8 - query % 8;
-        row[key] = row[key] / 8.0 + shift[head * OFFSETS + rank * 15 + file];
-        key += 1;
-    }
-}
-
-#[cube(launch, no_contraction)]
-pub(crate) fn attn_board(shift: &[f32], raw: &mut [f32], bad: &mut [u32]) {
-    let u = ABSOLUTE_POS;
-    if u < bad.len() {
-        let start = u * KEYS;
-        board_scores(&mut raw[start..start + KEYS], shift, u);
-        let (status, _, _) = softmax(&mut raw[start..start + KEYS]);
-        bad[u] = status;
-    }
 }
 
 #[cube]
@@ -284,34 +271,51 @@ pub(crate) fn attn_backward(layout: &[u32], a: &[f32], z: &mut [f32], bad: &mut 
     }
 }
 
+// Partial stripes have the dS layout [stripe, query, head, key]. Adjacent
+// units read adjacent keys; successive reads skip a full set of stripes.
 #[cube]
-fn displacement(ds: &[f32], heads: usize, cell: usize, prior: f32) -> f32 {
-    let head = cell / OFFSETS;
+fn stripe_sum(values: &[f32], first: usize, stride: usize) -> f32 {
+    let mut sum = 0.0f32;
+    let mut i = first;
+    while i < values.len() {
+        sum += values[i];
+        i += stride;
+    }
+    return sum;
+}
+
+#[cube]
+fn shift_square(parts: &[f32], heads: usize, cell: usize, square: usize) -> f32 {
     let offset = cell % OFFSETS;
-    let mut sum = prior;
-    for row in 0..ds.len() / (heads * KEYS) {
-        let square = row % KEYS;
-        let rank = square / 8 + offset / 15;
-        let file = square % 8 + offset % 15;
-        if rank >= 7 && file >= 7 && rank < 15 && file < 15 {
-            let key = (rank - 7) * 8 + (file - 7);
-            sum += ds[(row * heads + head) * KEYS + key];
-        }
+    let rank = square / 8 + offset / 15;
+    let file = square % 8 + offset % 15;
+    let mut sum = 0.0f32;
+    if rank >= 7 && file >= 7 && rank < 15 && file < 15 {
+        let key = (rank - 7) * 8 + (file - 7);
+        let first = (square * heads + cell / OFFSETS) * KEYS + key;
+        sum = stripe_sum(parts, first, KEYS * heads * KEYS);
     }
     return sum;
 }
 
 #[cube(launch, no_contraction)]
-pub(crate) fn attn_displacement(ds: &[f32], grad: &mut [f32], bad: &mut [u32]) {
-    let cell = ABSOLUTE_POS;
-    if cell < bad.len() {
-        let sum = displacement(ds, grad.len() / OFFSETS, cell, grad[cell]);
+pub(crate) fn attn_shift(parts: &[f32], grad: &mut [f32], bad: &mut [u32]) {
+    let cell = CUBE_POS;
+    let square = ABSOLUTE_POS % KEYS;
+    let mut slots = Shared::<[f32]>::new_slice(KEYS);
+    slots[square] = shift_square(parts, grad.len() / OFFSETS, cell, square);
+    sync_cube();
+    if square == 0 {
+        // Only adds separate each partial from this check: NaN and infinity
+        // cannot disappear. Add earlier calls once, after all 64 squares.
+        let sum = grad[cell] + stripe_sum(slots.as_slice(), 0usize, 1usize);
         grad[cell] = sum;
         bad[cell] = select(invalid(sum), 1u32, 0u32);
     }
 }
 
-// Clip both ends of [key, game end) before converting to local question rows.
+// Clip both ends of a key's reading queries [first, end) before converting
+// to local question rows.
 #[cube]
 fn reader_boundary(p: usize, first: usize, count: usize, questions: usize) -> usize {
     let lower = select(p < first, first, p);
@@ -340,9 +344,18 @@ pub(crate) fn attn_keys(
             let questions = usize::cast_from(layout[1]);
             let base = usize::cast_from(layout[2]);
             let count = usize::cast_from(layout[3]);
-            let limit = usize::cast_from(layout[5 + 2 * key]);
-            first = reader_boundary(key, base, count, questions);
-            end = reader_boundary(limit, base, count, questions);
+            let asks = usize::cast_from(layout[4]);
+            // With asks 0 slot p's query is query p: key k's readers are
+            // [k, game end). Else the readers come from the layout's tail.
+            let mut low = key;
+            let mut high = usize::cast_from(layout[6 + 2 * key]);
+            if asks > 0 {
+                let readers = layout.len() - (asks - 5);
+                low = usize::cast_from(layout[readers + 2 * key]);
+                high = usize::cast_from(layout[readers + 2 * key + 1]);
+            }
+            first = reader_boundary(low, base, count, questions);
+            end = reader_boundary(high, base, count, questions);
         }
         if first < end {
             let pitch = coefficients.len() / (left.len() / CHANNELS);
@@ -395,35 +408,8 @@ mod tests {
         assert_eq!(start, 64);
         assert_eq!(visible(true, 65, start), 64);
 
-        let mut row = [8192.0; KEYS];
-        let mut shift = [0.0; 4 * OFFSETS];
-        board_scores(&mut row, &shift, 0);
-        let (status, maximum, sum) = softmax(&mut row);
-        assert_eq!(status, 0);
-        assert_eq!(maximum.to_bits(), 1024.0f32.to_bits());
-        assert_eq!(sum.to_bits(), 64.0f32.to_bits());
-        assert_eq!(row.map(f32::to_bits), [(1.0f32 / 64.0).to_bits(); KEYS]);
-
-        // exp(-1), at most 64 positive adds and one division. The longer
-        // sum scales a probability below 0.05, so 2e-6 absolute covers both.
+        // exp(-1), one add and one division at unit scale.
         let tolerance = 2e-6;
-        // a1 -> h8 (+7,+7) and f3 -> e5 (+2,-1).
-        for (query, target, offset) in [(0, 63, 449), (21, 36, 366)] {
-            let mut row = [0.0; KEYS];
-            shift[offset] = 1.0;
-            board_scores(&mut row, &shift, query * 4 + 1);
-            assert_eq!(softmax(&mut row).0, 0, "{query}");
-            for (key, &value) in (0..).zip(&row) {
-                // e/(63+e) at the shifted key, 1/(63+e) elsewhere.
-                let expected = if key == target {
-                    0.041_362_643
-                } else {
-                    0.015_216_466
-                };
-                assert!((value - expected).abs() <= tolerance, "{query} {key}");
-            }
-            shift[offset] = 0.0;
-        }
 
         for poison in [f32::NAN, f32::MAX] {
             let mut row = [8192.0, poison];
@@ -459,14 +445,57 @@ mod tests {
         ds[63] = 1.0;
         let uniform = [1.0 / 64.0; KEYS];
         assert_eq!(feedback(&uniform, &mut ds[0..KEYS], KEYS), 0);
+        // One board is one stripe: attn_shift's fold over squares.
+        let shift = |ds: &[f32], cell| {
+            let sums: Vec<_> = (0..KEYS)
+                .map(|square| shift_square(ds, 4, cell, square))
+                .collect();
+            stripe_sum(&sums, 0, 1)
+        };
         for (offset, expected) in [(224, 63.0f32), (112, -1.0), (0, 0.0)] {
-            let sum = displacement(&ds, 4, offset, 0.0);
+            let sum = shift(&ds, offset);
             assert_eq!(sum.to_bits(), (expected / 4096.0).to_bits(), "{offset}");
         }
         // f3 -> e5 in head one, with a previous contribution to the same cell.
         ds[(21 * 4 + 1) * KEYS + 36] = z[1];
-        let sum = displacement(&ds, 4, 366, delta);
+        let sum = delta + shift(&ds, 366);
         assert_eq!(sum.to_bits(), (2.0 * delta).to_bits());
+    }
+
+    #[test]
+    fn parallel_shifts() {
+        // The two stripes span 33 and 32 boards. In head one, f3 -> e5 and
+        // a2 -> a4 have different files; g3 -> f5 shares the first offset.
+        const BOARD: usize = KEYS * 4 * KEYS;
+        let mut ds = vec![0.0; 65 * BOARD];
+        let first = (21 * 4 + 1) * KEYS + 36;
+        ds[first] = 16_777_216.0;
+        ds[BOARD + first] = 1.0;
+        ds[64 * BOARD + first] = -16_777_216.0;
+        ds[(22 * 4 + 1) * KEYS + 37] = 2.0;
+        ds[(8 * 4 + 1) * KEYS + 24] = -4.0;
+        ds[63] = f32::INFINITY;
+        let parts: Vec<_> = (0..2 * BOARD)
+            .map(|i| stripe_sum(&ds, i, 2 * BOARD))
+            .collect();
+        // Opposite powers cancel in stripe zero before adding stripe one's 1.
+        for (cell, expected) in [(366, 3.0f32), (367, -4.0), (141, 0.0), (224, f32::INFINITY)] {
+            let sums: Vec<_> = (0..KEYS)
+                .map(|square| shift_square(&parts, 4, cell, square))
+                .collect();
+            let total = stripe_sum(&sums, 0, 1);
+            assert_eq!(total.to_bits(), expected.to_bits(), "{cell}");
+        }
+        let errors = shift().body.pop_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    fn shift() -> KernelDefinition {
+        use crate::test_support::{BUFFER, setup};
+
+        let (settings, device, target) = setup(64);
+        let shift = attn_shift::AttnShift::new(settings, device, target, BUFFER, BUFFER, BUFFER);
+        return define_kernel(&shift).unwrap();
     }
 
     #[test]
@@ -525,15 +554,8 @@ mod tests {
             &[ReadOnly, ReadOnly, ReadWrite, WriteOnly],
         );
 
-        let (settings, device, target) = setup(64);
-        let displacement = attn_displacement::AttnDisplacement::new(
-            settings, device, target, BUFFER, BUFFER, BUFFER,
-        );
-        println!("attn_displacement units=64");
-        compile(
-            define_kernel(&displacement).unwrap(),
-            &[ReadOnly, ReadWrite, WriteOnly],
-        );
+        println!("attn_shift units=64");
+        compile(shift(), &[ReadOnly, ReadWrite, WriteOnly]);
     }
 
     #[cfg(feature = "cuda")]
@@ -552,16 +574,13 @@ mod tests {
             &[ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly],
         );
 
-        let normalize = [ReadOnly, ReadWrite, WriteOnly];
-        let (settings, device, target) = setup(64);
-        let board = attn_board::AttnBoard::new(settings, device, target, BUFFER, BUFFER, BUFFER);
-        println!("attn_board units=64");
-        compile(define_kernel(&board).unwrap(), &normalize);
-
         let (settings, device, target) = setup(64);
         let history =
             attn_history::AttnHistory::new(settings, device, target, BUFFER, BUFFER, BUFFER);
         println!("attn_history units=64");
-        compile(define_kernel(&history).unwrap(), &normalize);
+        compile(
+            define_kernel(&history).unwrap(),
+            &[ReadOnly, ReadWrite, WriteOnly],
+        );
     }
 }

@@ -2,6 +2,7 @@ use cubecl::prelude::*;
 
 mod attention;
 mod expansion;
+mod grouped;
 mod position;
 mod rows;
 mod wide;
@@ -13,7 +14,12 @@ mod pilot;
 #[cfg(feature = "cuda")]
 mod policy;
 #[cfg(feature = "cuda")]
-pub use pilot::{read_score, read_write_training};
+pub use pilot::{
+    Answer, Job, Leaf, Limit, RlKnobs, RunLimit, Stockfish, TEMPERATURE, Variant, open_stockfish,
+    pentanomial_elo, read_heldout, read_jobs, read_legal, read_norms, read_probe, read_score,
+    read_write_ladder, read_write_rl, read_write_run, read_write_selfplay, read_write_training,
+    read_write_uci, serve_leaves,
+};
 
 #[cfg(test)]
 mod test_support;

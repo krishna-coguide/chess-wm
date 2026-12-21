@@ -210,13 +210,22 @@ pub fn legal_moves(game: &Game) -> MoveList {
     return movegen::legal::gen_all(&game.board);
 }
 
+/// Legal absolute moves with their mover-frame target cells, as `play`
+/// returns them, empty after an ending (docs/calypso/player.md).
+pub fn legal_cells(game: &Game) -> Vec<(Move, usize)> {
+    let side = game.board.side();
+    return legal_moves(game)
+        .iter()
+        .map(|&mv| (mv, notation(side, mv).1))
+        .collect();
+}
+
 /// Resolve a mover-frame target cell to its legal absolute move, if any
 /// (docs/calypso/player.md). Apply it with `play` against the current board.
 pub fn resolve(game: &Game, cell: usize) -> Option<Move> {
-    return legal_moves(game)
-        .iter()
-        .copied()
-        .find(|mv| notation(game.board.side(), *mv).1 == cell);
+    return legal_cells(game)
+        .into_iter()
+        .find_map(|(mv, target)| (target == cell).then_some(mv));
 }
 
 /// Highest scoring legal absolute move for `play` (docs/calypso/player.md).
@@ -224,13 +233,12 @@ pub fn resolve(game: &Game, cell: usize) -> Option<Move> {
 /// On None, check `ending`: live games require exactly `MOVE_COUNT` finite
 /// raw scores in `play` target order, even for illegal cells.
 pub fn choose(game: &Game, scores: &[f32]) -> Option<Move> {
-    let moves = legal_moves(game);
+    let moves = legal_cells(game);
     if moves.is_empty() || scores.len() != MOVE_COUNT || scores.iter().any(|s| !s.is_finite()) {
         return None;
     }
     return moves
-        .iter()
-        .map(|&mv| (mv, notation(game.board.side(), mv).1))
+        .into_iter()
         .max_by(|(_, a), (_, b)| {
             scores[*a]
                 .partial_cmp(&scores[*b])
@@ -265,13 +273,35 @@ fn axis(index: usize) -> f32 {
 /// slot `j > 0` is absolute `events[j-1]`. For T targets use slots 0 through
 /// T-1 only: retain the last event for later play, never for its own prediction.
 pub fn square_rows(game: &Game) -> Vec<SquareRow> {
-    let side = game.board.side();
+    let past = game.past.iter().rev().take(PRIOR_BOARDS);
+    let boards = std::iter::once(game.board.raw())
+        .chain(past)
+        .collect::<Vec<_>>();
+    return rows(game.board.side(), &boards);
+}
+
+/// `square_rows` of slot `slot` of a later game: the board before `events[slot]`
+/// and the three before it, from the repetition keys, which keep every piece.
+/// None past the last event.
+pub fn slot_rows(game: &Game, slot: usize) -> Option<Vec<SquareRow>> {
+    let side = if game.events.get(slot)?.black {
+        Color::Black
+    } else {
+        Color::White
+    };
+    let boards = game.past[..=slot]
+        .iter()
+        .rev()
+        .take(PRIOR_BOARDS.strict_add(1));
+    return Some(rows(side, &boards.collect::<Vec<_>>()));
+}
+
+// Current board first, then up to three earlier ones.
+fn rows(side: Color, boards: &[&RawBoard]) -> Vec<SquareRow> {
     return (0..SQUARES)
         .map(|square| {
             let absolute = frame(side, square);
             let coord = Coord::from_index(absolute).flipped_rank();
-            let past = game.past.iter().rev().take(PRIOR_BOARDS);
-            let boards = std::iter::once(game.board.raw()).chain(past);
             let mut features = [0.0; FEATURES];
             let (snapshots, tail) = features.as_chunks_mut::<SNAPSHOT>();
             for (bits, board) in snapshots.iter_mut().zip(boards) {
@@ -299,6 +329,112 @@ pub fn square_rows(game: &Game) -> Vec<SquareRow> {
         .collect();
 }
 
+/// Search score in pawns of a checkmated side to move (`material_qsearch`).
+pub const MATE: i32 = 1_000;
+// Bounds per material_qsearch call. They end every capture and evasion
+// chain, including any cycle of evasions that give check.
+const QSEARCH_NODES: u32 = 2_000;
+const QSEARCH_PLIES: u32 = 16;
+
+fn value(piece: Piece) -> i32 {
+    return match piece {
+        Piece::Pawn => 1,
+        Piece::Knight | Piece::Bishop => 3,
+        Piece::Rook => 5,
+        Piece::Queen => 9,
+        Piece::King => 0,
+    };
+}
+
+fn material(board: &Board) -> i32 {
+    let side = board.side();
+    return [
+        Piece::Pawn,
+        Piece::Knight,
+        Piece::Bishop,
+        Piece::Rook,
+        Piece::Queen,
+    ]
+    .into_iter()
+    .map(|piece| {
+        let count = |color| board.piece2(color, piece).len().cast_signed();
+        value(piece).strict_mul(count(side).strict_sub(count(side.inv())))
+    })
+    .sum();
+}
+
+// Fail-soft negamax. A node out of bounds returns stand pat; only a node
+// without legal moves is exact.
+fn qsearch(board: &Board, mut alpha: i32, beta: i32, ply: u32, nodes: &mut u32) -> i32 {
+    *nodes = nodes.strict_add(1);
+    let moves = movegen::legal::gen_all(board);
+    let check = board.is_check();
+    if moves.is_empty() {
+        return if check { MATE.strict_neg() } else { 0 };
+    }
+    let stand = material(board);
+    if ply == QSEARCH_PLIES || *nodes >= QSEARCH_NODES {
+        return stand;
+    }
+    let mut best = if check { MATE.strict_neg() } else { stand };
+    // MVV-LVA: most gained material first, then the cheapest mover.
+    let mut tries = moves
+        .iter()
+        .filter_map(|&mv| {
+            let victim = match mv.kind() {
+                MoveKind::Enpassant => 1,
+                _ => board.get(mv.dst()).piece().map_or(0, value),
+            };
+            let promotion = mv
+                .kind()
+                .promote()
+                .map_or(0, |piece| value(piece).strict_sub(1));
+            let gain = victim.strict_add(promotion);
+            let mover = mv.src_cell().piece().map_or(0, value);
+            (check || gain > 0).then_some((std::cmp::Reverse(gain), mover, mv))
+        })
+        .collect::<Vec<_>>();
+    tries.sort_unstable_by_key(|&(gain, mover, _)| (gain, mover));
+    for (_, _, mv) in tries {
+        if best >= beta {
+            break;
+        }
+        alpha = alpha.max(best);
+        let next = board.make_move(mv).expect("legal moves apply");
+        let score = qsearch(
+            &next,
+            beta.strict_neg(),
+            alpha.strict_neg(),
+            ply.strict_add(1),
+            nodes,
+        );
+        best = best.max(score.strict_neg());
+    }
+    return best;
+}
+
+/// Material quiescence score in pawns for the side to move (P1 N3 B3 R5
+/// Q9): stand pat, then captures and promotions in MVV-LVA order; in check
+/// every evasion and no stand pat.
+/// No legal move scores exactly: `-MATE` for mate, 0 for stalemate. Bounded
+/// by 2,000 nodes and 16 plies, where it stands pat. Check `ending` first.
+pub fn material_qsearch(game: &Game) -> i32 {
+    let mut nodes = 0;
+    return qsearch(&game.board, MATE.strict_neg(), MATE, 0, &mut nodes);
+}
+
+/// Expected score of a `material_qsearch` score in pawns, σ(score / 2.5).
+/// `MATE` and `-MATE` give exactly 1 and 0.
+pub fn material_expected(score: i32) -> f64 {
+    if score == MATE {
+        return 1.0;
+    }
+    if score == MATE.strict_neg() {
+        return 0.0;
+    }
+    return 1.0 / (1.0 + (-f64::from(score) / 2.5).exp());
+}
+
 #[cfg(test)]
 mod test_support;
 
@@ -307,6 +443,21 @@ mod tests {
     use super::test_support::replay;
     use super::*;
     use owlchess::WinReason;
+
+    #[test]
+    fn rows_of_earlier_slots() {
+        let mut game = initial();
+        let mut seen = Vec::new();
+        for text in "e2e4 d7d5 e4d5 d8d5 b1c3 d5a5 g1f3 g8f6 f1e2 c8g4 e1g1".split(' ') {
+            seen.push(square_rows(&game));
+            let mv = parse_uci(&game, text).unwrap();
+            play(&mut game, mv).unwrap();
+        }
+        for (slot, rows) in seen.iter().enumerate() {
+            assert_eq!(slot_rows(&game, slot).as_ref(), Some(rows), "{slot}");
+        }
+        assert_eq!(slot_rows(&game, seen.len()), None);
+    }
 
     #[test]
     fn replay_checked_prefix() {
@@ -466,8 +617,8 @@ mod tests {
         ] {
             let game = replay(line);
             assert_eq!(resolve(&game, alias), None, "{text}");
-            for &mv in &legal_moves(&game) {
-                let cell = play(&mut game.clone(), mv).unwrap();
+            for (mv, cell) in legal_cells(&game) {
+                assert_eq!(play(&mut game.clone(), mv), Some(cell), "{text} {cell}");
                 assert_eq!(resolve(&game, cell), Some(mv), "{text} {cell}");
             }
             for &(suffix, letter) in choices {
@@ -519,6 +670,35 @@ mod tests {
         let mut pairs = scores.iter().zip(before);
         assert!(pairs.all(|(a, b)| a.to_bits() == b.to_bits()));
         assert_eq!(game, initial());
+    }
+
+    #[test]
+    fn material_quiescence() {
+        for (fen, expected) in [
+            // Rxd5 takes the hanging queen.
+            ("4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1", 5),
+            // Qxd5 exd5 loses the queen for a pawn: stand pat.
+            ("4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 1", 7),
+            ("R5k1/5ppp/8/8/8/8/8/6K1 b - - 0 1", -MATE),
+            // Rxd8 takes the queen with mate.
+            ("3q2k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", MATE),
+            ("k7/8/1QK5/8/8/8/8/8 b - - 0 49710", 0),
+            // The node bound cuts these: unbounded, the queens' capture and
+            // check chain mates after 4,708 nodes at ply 18, and the eight
+            // queens in contact score 0 after 16,077 nodes.
+            ("8/5pp1/7p/p3Q2p/2Kp3k/8/1p2p1pp/7Q w - - 0 1", 9),
+            (
+                "r3k2r/1p1p1p1p/p1p1p1p1/1Q1Q1Q1Q/q1q1q1q1/P1P1P1P1/1P1P1P1P/R3K2R w KQkq - 0 1",
+                9,
+            ),
+        ] {
+            let game = from_fen(fen).unwrap();
+            assert_eq!(material_qsearch(&game), expected, "{fen}");
+        }
+        for (score, expected) in [(MATE, 1.0), (0, 0.5), (MATE.strict_neg(), 0.0)] {
+            let value = material_expected(score);
+            assert_eq!(value.to_bits(), f64::to_bits(expected), "{score}");
+        }
     }
 
     #[test]

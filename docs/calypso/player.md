@@ -131,7 +131,8 @@ weights on each visit (tied weights).
 | History `8H² + 138H` | 148,736 | 559,616 |
 | Cross read `2DH + 2H² + D + 65H` | 106,880 | 673,024 |
 | Move readout `385D` | 98,560 | 394,240 |
-| **Total before optional supervision** | **3,009,540** | **127,612,176** |
+| Recall gain and visit vectors `5D` (XL) | — | 5,120 |
+| **Total before optional supervision** | **3,009,540** | **127,617,296** |
 
 Count n distinct board blocks including the spatial one. XL main calls
 `1 + 3 + 4 × 8 + 3 = 39`. Each block spends four square matrices on Q, K,
@@ -196,8 +197,10 @@ maps from the last preparation's corresponding scores as `E₀ = tanh(SC)`.
 The hyperbolic tangent keeps entries between −1 and 1. The normalized
 output of that whole block is the fixed root r and initial square state x.
 
-Each visit starts with `RMS(x + r/4)` and ends with RMS after its final
-block, giving the next x. Here and at root, RMS means the same stabilized
+Each visit k starts with `RMS(x + g ⊙ r + v_k)` and ends with RMS after
+its final block, giving the next x. Pilot fixes g at 1/4 and v_k at zero;
+XL learns g per channel from 1/4 and one v_k per main visit from zero, and
+reuses v_4 past four visits. Here and at root, RMS means the same stabilized
 normalization **without** learned gain. The first recall preserves direction
 but still has a gradient. These states reset at each real decision.
 
@@ -295,7 +298,8 @@ board dS into each displacement by head, offset, decision and call.
 
 **Back to the start.** For each visit in reverse, undo the exit norm,
 reverse block pairs last to first, then undo the entry norm. Send its input
-gradient in full to the previous x and one quarter to r. Add every recall
+gradient in full to the previous x, times g to r, summed over rows to v_k,
+and multiplied by r and summed over rows to g. Add every recall
 and the initial x contribution before reversing root normalization. At the
 last preparation add
 `(dE₀ ⊙ (1 − E₀²)) C` to ordinary dS, using unrounded initialization.

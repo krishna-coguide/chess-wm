@@ -352,8 +352,10 @@ Use this order and round to nearest even at BF16 boundaries:
    in FP32 and rounds to BF16 X₂.
 2. Keep dX₂ in FP32. `ff_cast` rounds it once for both down gradients.
    `ff_gelu_backward` takes FP32 down dX and the **same z**, emitting BF16
-   for both up gradients. FP32 up dX feeds `ff_gain` and `ff_norm_backward`
-   using X₁ and a. `ff_add` adds untouched dX₂ to the indirect path in FP32.
+   for both up gradients. The up product's epilogue rounds up dX once to
+   BF16; `ff_norm_gain` widens it and uses X₁ and a for both the reverse
+   and the gain partials (see step 5 of ordinary attention).
+   `ff_add` adds untouched dX₂ to the indirect path in FP32.
    Sum groups and tied calls at fixed weights and gain. Don't divide by visits.
 
 One batch of board rows `BU = 2MC` bytes is 256 / 128 MiB in BF16 at full size;
@@ -371,6 +373,8 @@ cross Q D→H, K,V H→H and O H→D.
 
 - [Native](../../crates/calypso-compute/src/expansion.rs) only on [eligible boards](#native-precision).
   `ff_scan` then `ff_inputs`, `ff_gradients` or `ff_weights` read unchanged originals.
+  Where `ff_norm` only feeds a pack, `ff_norm_packed` normalizes and scans each
+  board, then rebuilds the same BF16 values and packs them without storing them.
   Each pack costs 9/16 bytes per value per orientation. Keep both weight layouts
   until update; release other packs after their product. Both G packs use
   Philox4x32-10 (up to seven 23-bit draws per value). Replay seed, step, board
@@ -388,9 +392,10 @@ cross Q D→H, K,V H→H and O H→D.
   logical BF16 reads cost `2K(RN/32 + ceil(R/16)·N)` bytes: 12 / 24 GiB per
   board FF projection per direction at full batches, four times that at replay.
   Write `4RN` bytes plus status. This isn't measured device traffic.
+  Time Q,K,V and cross K,V each [share one launch](../../crates/calypso-compute/src/grouped.rs) per direction.
 
 **Ordinary attention.** The [read kernels](../../crates/calypso-compute/src/attention.rs)
-cover board, time and cross reads, not map updates or map-biased heads.
+cover time and cross reads. Board blocks use [flash board attention](#flash-board-attention).
 Bind the shared projections above in [player order](player.md#one-decision).
 Use contiguous `[row,head,64]` views so joining heads needs no copy.
 
@@ -402,15 +407,13 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
    Use time layout starting at zero for the full K bank. Never rotate V
    or board projections.
    Round Q,K,V with `ff_cast` only after positioning.
-2. `attn_dot` forms raw QKᵀ. `attn_board` or `attn_history` divides by eight,
-   adds `[head,15,15]` displacement (key minus query, axes shifted by seven)
-   on boards only and normalizes visible scores in place
-   to FP32 A. `attn_read` with A,V gives Y. Round joined Y for O, then
+2. `attn_dot` forms raw QKᵀ. `attn_history` divides by eight and
+   normalizes visible scores in place to FP32 A. `attn_read` with A,V gives Y. Round joined Y for O, then
    `ff_skip` adds the projection to the original input (spatial for cross).
 3. Keep direct FP32 feedback and cast a copy for both O gradients. Cast O's
    input gradient to BF16 dY. Replay A from saved Q,K. `attn_dot` on dY,V
    gives Z. `attn_backward` uses FP32 A and Z for the [row correction](#one-slot-versus-many-queries),
-   replacing Z with dS. `attn_displacement` sums unscaled FP32 board dS.
+   replacing Z with dS.
 4. `attn_read` takes dS,K for dQ. `attn_keys` takes A,dY for dV and dS,Q
    for dK. Both round coefficients to BF16 for products with FP32 sums;
    set `scaled` only for dQ,dK to divide the new subtotal by eight.
@@ -418,11 +421,54 @@ Use contiguous `[row,head,64]` views so joining heads needs no copy.
    groups at fixed weights, including every later reader in the same game.
 5. Undo Q,K rotations (`inverse`), K only after all contributions. Gather
    cross tag gradients with `attn_tags` from unrotated FP32 dQ.
-   Cast dQ,dK,dV to BF16 for projection gradients. `ff_add` combines input
-   gradients per source before `ff_gain` and `ff_norm_backward` on the
-   original input and saved inverse RMS.
+   Cast dQ,dK,dV to BF16 for projection gradients. The D-wide input
+   gradients (board Q,K,V and cross Q) round once to BF16 in their product's
+   epilogue; H-wide ones (time Q,K,V, cross K,V) stay FP32. `ff_add` combines
+   input gradients per source, widened, as ((Q + K) + V) in FP32 before the
+   reverse on the original input and saved inverse RMS. With a gain gradient,
+   `ff_norm_gain` does both in one read: of 512 cubes, cube l reverses rows
+   l, l + 512, ... with `ff_norm_backward`'s row math, so dX and its BF16
+   copy are unchanged, and sums its rows' gain products in row order. It
+   loads four rows before one shared exchange of their row sums.
+   `ff_gain_total` folds the 512 lane sums in a fixed order. Without a gain
+   gradient, `ff_norm_backward` takes one row per cube.
    Add direct feedback once. Sum shared gradients in FP32 and finish cross
    history feedback before [reversing time once](player.md#where-feedback-goes).
+
+**Flash board attention.** Board blocks never store scores. In [square](../../crates/calypso-compute/src/attention/square.rs)
+one cube of 128 units owns one head of ceil(boards/16) strided boards.
+Q, K, V and dY panels land in shared memory padded to 72 BF16 per row.
+
+- `attn_square`: S = QKᵀ/8 + displacement in FP32 MMA sums, row softmax in
+  registers, then P (BF16) times V. Writes BF16 Y directly.
+- `attn_square_backward`: replays S and P, Z = dY Vᵀ, dS = P(Z − rowsum(PZ))
+  in FP32. P and dS pass to the products as BF16. Writes BF16 dQ, dK, dV
+  for the projection gradients and the cube's in-order board sum of FP32 dS
+  as one stripe of parts; `attn_shift` adds stripes, then squares.
+- `attn_square_map` and `attn_square_map_backward` serve use blocks: the
+  active bank's heads add half the map to S before softmax. Forward also
+  writes that bank of the map compact `[board,query,bank head,key]`, since
+  later routes overwrite the map in place; backward replays from the copy and
+  writes the bank's FP32 dS in the same layout for `write_backward`.
+- `attn_square_route` and `attn_square_route_backward` do the same for
+  routes. Forward also writes the bank's fresh centered scores (before the
+  bias) and probabilities, compact, for `write` and `transport`. Backward
+  adds transport's compact X to Z before the row correction, writes dS,
+  then adds the direct score feedback GC before the products and stripes.
+  `map_backward` then updates H from that dS. On attempts that log `qk_max`,
+  forward of both kernels also writes each cube's largest |Q·K|/8 before
+  the shift; other launches compile without it.
+- `attn_square_prepare` and `attn_square_prepare_backward` serve the last
+  prepare block. Forward also writes the BF16 map tanh(center(S)) for every
+  head. Backward replays S and adds center(H(1 − tanh²)) to dS after the row
+  correction, so neither FP32 scores nor tanh are saved.
+- Every flash kernel also scans the BF16 tiles it stores for the packs that
+  read them: Y forward, dQ, dK and dV backward, each plain and rotated, as
+  `ff_scan` would. The rotation's three lane stages run as XOR shuffles
+  within a plane, the last within the thread. Each cube leaves one part
+  per board and head; `ff_settle_parts` then settles each board.
+- Status is one count per cube from an FP32 probe (`x·0` is zero only for
+  finite x) over scores, sums, outputs and parts.
 
 **How much scratch?** Take b consecutive decisions at a time without
 shrinking the physical projections. For h heads and R questions per decision,
@@ -433,7 +479,7 @@ within the limits above, including starts. Bind `u32` layout
 respectively. Q covers slots `[first,first+b)`. Keep all M keys and values.
 P is the longest visible prefix in this group. Read only from game start
 through the query slot inclusive.
-Require `bRP ≤ 64M`; smaller groups cost more launches and scans of all M keys.
+Require `bRhP ≤ 2²⁵` scores (128 MiB FP32); smaller groups cost more launches and scans of all M keys.
 
 Each visible pair per head costs 64 multiply-adds per product: two products
 forward and five backward including score replay. Count `64BD` pairs per
@@ -441,7 +487,7 @@ board call, `(H/64)·Σ T(T+1)/2` for time over games of T slots, 64 times
 that for cross. At [full batches](#what-lives-at-once) with M = B, saved
 BF16 board Q,K,V,Y cost 4BU (1,024 / 512 MiB). Instead of retaining FP32 A
 per call, two temporary FP32 arrays for A and Z cost another 4BU for a full
-board group, at most 8 / 2 MiB for history. Cross dK,dV together add 8 / 2 MiB.
+board group, at most 128 MiB each for history. Cross dK,dV together add 8 / 2 MiB.
 These aren't peaks: budget casts, status, projections and other live paths too.
 
 Run `nix develop -c cargo test --locked -p calypso-compute --lib`.
@@ -475,8 +521,7 @@ training, including both directions of feedback, all map and policy kernels,
 and each optimizer shape. Match every logged entry to a nonempty PTX file in
 `share/`. Keep the original `center_scores.ptx` name. Recheck the set when a
 launch changes: the earlier sample missed a slice copy that failed LLVM
-verification in both `prepare` and `route`. The [map kernels](../../crates/calypso-compute/src/maps.rs)
-copy fresh scores one key at a time before centering the write.
+verification in both `prepare` and `route`.
 
 In the PTX for `center_scores`,
 each thread guards a complete row, sums 64 keys in order, scales by 1/64 and subtracts
@@ -492,7 +537,8 @@ matrices; only the working feature matrix and inputs pad 55 columns to 64.
 The [paired maps](player.md#revising-relationships) use fresh centered scores
 for the write and biased scores for the read. The entire raw move row shares
 one normalization. After checking writes and all folded status fields,
-the host sums per-decision FP32 losses in FP64 for reporting only. One
+the host sums per-decision FP32 losses in FP64 for reporting only. The XL
+run also sums them per difficulty pool, with no extra read. One
 checked status request can still entail multiple device copies. The ignored
 `pilot::live_tests::forward` probes both exits, map transport and extreme
 scores; it does not establish throughput, fit or learning.
@@ -500,11 +546,19 @@ scores; it does not establish throughput, fit or learning.
 **Pilot training.** The [two runs](../../README.md#pilot-training) use one
 Philox draw per update (seed zero; separate keys for initialization, exit
 and gradients). One third of draws select one visit, the rest three.
+An XL run draws its depth from 1 to 4 visits by its `depths=` weights.
 Reverse the full history and [every visit](player.md#where-feedback-goes).
 Sum the tied calls in reverse order before computing one global norm and
 clipping at 1. The [update](../../crates/calypso-compute/src/pilot/update.rs)
 batches 40 hidden matrices by six shapes for Muon (rate 0.01) and runs one
-AdamW pass (0.001) over all other weights. Neither uses weight decay.
+AdamW pass (0.001) over all other weights. Each of Muon's five
+Newton-Schulz steps forms its three products on tensor cores from BF16
+operands with FP32 sums, one launch per shape, and rounds X to BF16
+between steps, as [Muon's reference iteration](https://kellerjordan.github.io/posts/muon/) does. Neither uses weight decay.
+The shapes share one write check at the end of the update, not one each.
+Each shape writes only its own weights, so no write lands twice. The cost is
+peak memory: the Newton-Schulz scratch of every shape (six in Pilot, eight
+in XL) stays live until that check.
 Rebuild working weights and packs before checking the complete update.
 The [checkpoint](../../crates/calypso-compute/src/pilot/checkpoint.rs)
 uses a 24-byte header and 24,711,216 bytes of FP32 masters and optimizer
@@ -517,6 +571,17 @@ model storage, and 16 GiB for temporary work plus rounding up. Keep 8 GiB
 extra and stay within 90% of measured free memory. Measure actual peaks,
 including allocator and pinned host memory. Neither the estimate nor the
 synthetic `pilot::live_tests::step` proves fit, restart or learning.
+
+**XL in the same dispatcher.** The [larger layout](player.md#two-sizes)
+uses 127,617,296 weights. The last of three preparation blocks seeds
+all sixteen maps. Each visit runs four pairs in order, each using
+only its own four-head bank. Of three finishing blocks only the last is
+wide. Native projections use matrix IDs 0–77 and tied visit codes 0–3;
+Pilot retains 0–17 and 1–3. Sum XL's four main-depth gradients in FP32
+as `((fourth + third) + second) + first`. The 100 hidden matrices now
+span eight shapes because the time FF no longer matches cross attention.
+FP32 masters and optimizer state take 1,023,372,480 bytes. The same ignored
+forward and step tests include XL, not a measured training run.
 
 **What would the ignored GPU tests prove?** After the separate score check,
 the [expansion trials](../../crates/calypso-compute/src/expansion/live_tests.rs)
@@ -605,6 +670,85 @@ logical width K for values, K/64 words for scales. That's 9 bytes per
 that can skip isn't proof. Each direction needs nonzero asymmetric answers
 from the native product, not unpacking into BF16. Missing native support
 blocks the claim.
+
+### XL rates and batches
+
+```text
+[whole games] -> [passes at fixed weights] -> [one clip] -> [one update]
+```
+
+**How much does each move count?** Draw one exit per update. Divide the
+policy feedback by the real move count of the **whole update**, sum the
+pass gradients in FP32 in order, then clip the global norm at 1. Pick the
+smallest of 8,192, 16,384 and 32,768 moves per update projected to keep
+optimizer time at or below 10% of training time. If none qualifies, report
+the miss and use 32,768. Fix that limit and the measured physical pass limit
+for the [run](../../README.md#xl-run). Do not ramp either one.
+
+Use each peak below times the chosen multiplier times one
+[schedule factor](../../crates/calypso-compute/src/pilot/run.rs). Compare
+0.5, 1 and 2 on the same first-stage prefix using held-out loss; discard
+probe weights. Count real moves through the current update, including
+skips. Warm up linearly from zero to 1 over 2²¹ moves, so an
+8,192-move first update gets 1/256. Stay at 1 after warmup, without
+resetting when pool weights change. Only a separate evaluation copy cools down. For
+its `D` applied updates multiply the factor by `(D−k)/D`, where `k` starts
+at zero and counts only updates applied since the copied save. The first
+step uses the full factor; the last uses `1/D`, never zero. This separates
+steady training from a short final decay as in
+[MiniCPM Eq. 1](https://arxiv.org/pdf/2404.06395) and
+[Hägele et al. §3](https://arxiv.org/pdf/2405.18392). The warmup length and
+the proposed 2,000-step linear decay are choices for this run, not measured
+optima.
+
+For [Muon](player.md#where-feedback-goes) let `r = outputs/inputs` and
+`b` be the longer side. Transfer each corresponding Pilot rate as
+`0.01 √((r_XL/r_Pilot)(b_Pilot/b_XL))` before the `0.2√b` gain
+([width transfer, Table 1 and Appendix G](https://arxiv.org/pdf/2512.05620),
+[Moonlight Eq. 4](https://arxiv.org/pdf/2502.16982)). This gives 0.005 on
+boards, 0.01/√2 on time and cross K,V,O, and 0.005/√2 on cross Q.
+Multiply old weights by `1 − 0.01η` for scheduled rate η, before gain.
+AdamW uses no decay: keep 0.001 except for the move projection, where
+quadrupling input width gives 0.00025 by the inverse-width rule
+([Table 3](https://arxiv.org/pdf/2203.03466)). These transfers from text
+models are hypotheses for chess. Sources checked 2026-12-14.
+
+**How many moves fit in one pass?** On one RTX PRO 6000 (2026-12-14,
+`pilot::live_tests::xl_update_timing` and its 2,048 and 4,096 twins, one
+synthetic pass per update on the training path), times are means of ten
+updates after two warm-ups; fast passes use one visit, main passes four.
+The last column projects 8,192 moves per update as 8,192/roots passes plus
+one update. Memory is CubeCL's pool after the last update, not a peak.
+
+```text
+ roots  ms/update  fast pass  main pass  update  moves/s  8,192/update  in use / reserved
+ 1,024      827.6      372.4      873.1   154.8    1,237         1,479  1.33 / 67.1 GiB
+ 2,048  out of device memory in the first update (95.6 GiB card)
+ 4,096  not run: it needs more memory than 2,048
+```
+
+**What do the stability logs cost?** Timed in one process on one RTX PRO
+6000 (2026-12-15), with each of the [run's](../../README.md#xl-run) logs
+switched on and off update by update at 1,024 roots, the median of eight
+updates per case: `log_z`, the norm split and the one gain read each moved a
+pass or an update by less than 0.1%, within the noise. A separate kernel
+that re-read each middle block's BF16 Q and K for `qk_max` added 0.6% to a
+one-visit pass and 0.95% to a four-visit pass. The middle attention kernels
+now keep that peak from the scores they already form, on every eighth
+attempt only: all five logs together then measure +0.06% or less. Separate
+processes differed by up to 3.5% on the same code, so an earlier
+cross-session estimate of 3.1% per pass was mostly that difference; compare
+such costs in one process.
+
+**What does held-out scoring cost?** Five first-stage cells of 512 games
+took 119.5 s at main depth on the same card (2026-12-14), about 47 ms per
+game. The [run](../../README.md#xl-run) scores the same 1,472 games at
+four visits and at one; by the forward MACs above (about 0.9 + d visits
+per game at depth d) that costs as much as 2,048 games at four visits:
+about 96 s, under 3% of an hour for any cell count. Checking the first
+eight games of each cell for illegal choices at both depths adds an
+estimated 0.7 s per cell: eight games at the rate above plus reading back
+about 50 MB of raw scores per depth.
 
 ## Mixed execution
 
@@ -857,7 +1001,9 @@ block, plus two H×D and two H×H cross matrices, give `6n+10` = 40 / 100
 matrices including the temporal block. Total `220nD³+300H³+40H²D` =
 19.25 / 3,551.07 billion FLOPs per update. Equal shapes can batch but
 norms stay separate. Charge AdamW, state traffic, synchronization,
-workspace and weight refresh too.
+workspace and weight refresh too. On one RTX PRO 6000 (2026-12-14, `pilot::live_tests::xl_update_timing`),
+the XL update with weight refresh took 2.92 s with scalar FP32 products
+and 0.156 s with batched BF16 tensor-core products, about 23 TFLOP/s.
 
 ## How to judge a faster schedule
 

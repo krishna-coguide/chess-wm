@@ -146,7 +146,10 @@ XL takes mate in one and avoids offering it.
 10,000 real decisions/s. Count both sides: one ply is one decision. Of
 24.5 billion plies, reserve about 2% for validation and test. Training once
 on the rest takes `24.5 × 0.98 / 0.864` ≈ 27.8 days **if** the target holds.
-Read the stages in order. Stop training when XL reaches about 2500 Elo
+Treat the stages as difficulty pools: draw each game's stage at random by
+weights the lead sets, starting mostly with S1 and shifting weight to
+harder pools when progress stalls. Read each pool's files in order and
+every game at most once. Stop training when XL reaches about 2500 Elo
 against Stockfish set to `UCI_Elo 2500`, not after a fixed time. If XL needs
 more data after S4, add stages of new games. Never train on test games.
 
@@ -271,6 +274,7 @@ The raw scores should favor e1–c1 over e1–g1 in the first game and reverse
 in the second. A board-only guess cannot do that. Filtering out the illegal
 castle hides a wrong ranking. Neither castle need be best.
 Report raw illegal probability and illegal first choices separately.
+The [XL run](../../README.md#xl-run) reports both at each held-out save.
 A probe, a separate test trained to read rights from frozen internal states,
 can show information is available, not that the player used it.
 
