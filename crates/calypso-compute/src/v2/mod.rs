@@ -1,9 +1,12 @@
 //! Calypso v2 untied Markovian 64-square BF16 transformer modules.
 
 pub(crate) mod body;
+pub(crate) mod gab;
 pub(crate) mod loss;
 pub(crate) mod model;
+pub(crate) mod probe;
 pub(crate) mod train;
+pub(crate) mod uci;
 pub(crate) mod update;
 
 #[cfg(test)]
@@ -13,13 +16,8 @@ mod reference;
 
 use game::v2::PolicyMode;
 
-pub(crate) mod gab;
-pub(crate) mod probe;
-pub(crate) mod uci;
-
 /// Architectural and loss configuration for a Calypso v2 model.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct V2Config {
     pub(crate) width: usize,
     pub(crate) blocks: usize,
@@ -30,7 +28,6 @@ pub(crate) struct V2Config {
     pub(crate) policy_mode: PolicyMode,
 }
 
-#[allow(dead_code)]
 impl V2Config {
     /// Primary v2 shape: 1024 wide x 15 untied blocks, MLP 1536 (~110M weights).
     pub(crate) const fn main_1024() -> Self {

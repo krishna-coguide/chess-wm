@@ -3,6 +3,7 @@
 
 use super::V2Config;
 use super::model::{V2Checkpoint, V2Layout, V2Model};
+use super::probe::{Probe, V2Grader};
 use super::update::{Schedule, State, rates};
 use crate::pilot::dispatch::{Dispatch, Projection};
 use crate::pilot::model::Size;
@@ -14,6 +15,7 @@ use cubecl::server::{ReduceOperation, Reduction};
 use cubecl::std::tensor::TensorHandle;
 use game::v2::{PolicyMode, V2Batch};
 use game_records::lc0::{ReadConfig, ShardPool, read_shards};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -29,8 +31,26 @@ const RESCAN: Duration = Duration::from_mins(1);
 const COLUMNS: &str = "step,boards,loss,policy_ce,value_ce,lr_mult,grad_norm,boards_per_s,step_ms,update_ms,wait_ms,drift";
 
 // What each rank tells the others: summed policy and value cross-entropy in
-// nats, and 1 for a nonfinite result.
-type Report = [f64; 3];
+// nats, whether a result was nonfinite, and its wait for batches.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Report {
+    policy: f64,
+    value: f64,
+    veto: bool,
+    waited: u64,
+}
+
+impl Report {
+    // Any veto holds, and the longest wait delays everyone.
+    fn join(self, other: Self) -> Self {
+        return Self {
+            policy: self.policy + other.policy,
+            value: self.value + other.value,
+            veto: self.veto || other.veto,
+            waited: self.waited.max(other.waited),
+        };
+    }
+}
 
 // One rank's ends of its own channels to rank 0. A rank that fails or panics
 // drops them, which fails every other rank at its next exchange.
@@ -53,7 +73,7 @@ impl<G> Peers<G> {
         let mut total = report;
         for (_, receiver) in members {
             let report = receiver.recv().ok().ok_or(lost)?;
-            total.iter_mut().zip(report).for_each(|(sum, x)| *sum += x);
+            total = total.join(report);
         }
         let mut grants = grants(total).into_iter();
         let own = grants.next().ok_or(lost)?;
@@ -116,7 +136,7 @@ pub(crate) struct Rank {
 }
 
 impl Rank {
-    // The sum of every rank's report. The caller has read its GPU's status.
+    // Every rank's report joined. The caller has read its GPU's status.
     fn agree(&self, report: Report) -> io::Result<Report> {
         let grants = |total| (0..self.ranks).map(|_| (total, None)).collect();
         return Ok(self.peers.agree(report, grants)?.0);
@@ -143,7 +163,7 @@ impl Rank {
             let parts = group.parts(sum, bytes).into_iter();
             parts.map(|part| (total, Some(part))).collect()
         };
-        let (_, part) = self.peers.agree([0.0; 3], parts)?;
+        let (_, part) = self.peers.agree(Report::default(), parts)?;
         // The peers wait for this part from here on.
         part.ok_or(ErrorKind::InvalidData)?.queue(buffers);
         d.write(values);
@@ -297,23 +317,32 @@ fn run(
         }
         let gradient = gradient.ok_or(ErrorKind::InvalidInput)?;
         losses.extend(values);
-        let report = d.read_phase(&losses)?.map_or([0.0, 0.0, 1.0], |losses| {
+        let mut report = Report {
+            waited,
+            ..Report::default()
+        };
+        if let Some(losses) = d.read_phase(&losses)? {
             let (policy, value) = losses.split_at(own);
             let sum = |x: &[f32]| x.iter().map(|&x| f64::from(x)).sum::<f64>();
-            [sum(policy), sum(value), 0.0]
-        });
-        let [policy, value, mut veto] = rank.agree(report)?;
+            (report.policy, report.value) = (sum(policy), sum(value));
+        } else {
+            report.veto = true;
+        }
+        let mut report = rank.agree(report)?;
         let mut applied = None;
-        if veto == 0.0 {
+        if !report.veto {
             rank.all_reduce(d, &gradient)?;
             let total = state.norm(d, &gradient)?;
             let norm = d.read_phase(std::slice::from_ref(&total))?;
-            let refused = f64::from(u8::from(norm.is_none()));
-            [.., veto] = rank.agree([0.0, 0.0, refused])?;
+            let refused = Report {
+                veto: norm.is_none(),
+                ..Report::default()
+            };
+            report.veto = rank.agree(refused)?.veto;
             applied = norm.map(|square| (total, square[0].sqrt()));
         }
         state.boards = state.boards.strict_add(u64::from(boards));
-        let Some((total, norm)) = applied.filter(|_| veto == 0.0) else {
+        let Some((total, norm)) = applied.filter(|_| !report.veto) else {
             vetoes = vetoes.strict_add(1);
             if rank.index == 0 {
                 let (step, boards) = (state.step, state.boards);
@@ -338,7 +367,7 @@ fn run(
             let end = clock();
             let millis = |from: u64| end.saturating_sub(from) as f64 / 1000.0;
             let mean = |sum: f64| sum / f64::from(boards);
-            let (policy, value) = (mean(policy), mean(value));
+            let (policy, value) = (mean(report.policy), mean(report.value));
             log(&format!(
                 "{step},{},{:.6},{policy:.6},{value:.6},{scale:.6},{norm:.6e},{:.1},{:.3},{:.3},{:.3},{:.3e}",
                 state.boards,
@@ -346,7 +375,7 @@ fn run(
                 1000.0 * f64::from(boards) / millis(begin),
                 millis(begin),
                 millis(split),
-                waited as f64 / 1000.0,
+                report.waited as f64 / 1000.0,
                 drift.into_iter().fold(0.0, f32::max),
             ))?;
         }
@@ -407,6 +436,8 @@ pub enum V2Start {
     /// A new net and its loss.
     Fresh {
         size: V2Size,
+        /// The dynamic attention bias.
+        gab: bool,
         value_weight: f32,
         policy: PolicyMode,
     },
@@ -433,19 +464,22 @@ pub struct V2Knobs {
     pub muon: f64,
     /// Updates between saves.
     pub save_every: u32,
-    /// Positions in the shuffle pool, and how many it holds before training.
+    /// Positions the shuffle pool holds before training and from then on.
     pub pool: usize,
-    pub pool_min: usize,
     /// Keep one in so many positions of a game.
     pub stride: usize,
-    /// Remove each shard once all of it is in the pool.
+    /// Remove each shard once all of it is in the pool. Only for one run per
+    /// directory.
     pub delete_consumed: bool,
     pub seed: u32,
+    /// Scores every save.
+    pub probe: Option<V2Grader>,
 }
 
-// Reads the shards over and over and sends one board for each new one. The
-// wait in `send` holds the reader back, so no row leaves the pool, and no
-// shard is deleted, faster than the GPUs train. Only returns an error.
+// Reads the shards over and over. Beyond `pool` rows one leaves the pool for
+// each that enters, in random order. Rows repeat only while no new shard is
+// there. The wait in `send` holds the reader back, so no shard is deleted
+// faster than the GPUs train. Only returns an error.
 fn read_batches(
     data: &Path,
     knobs: &V2Knobs,
@@ -453,13 +487,14 @@ fn read_batches(
     first: u64,
     mut feed: Feed<V2Batch>,
     stopped: &mpsc::Receiver<()>,
-    report: impl Fn(&str),
+    report: &impl Fn(&str),
 ) -> io::Result<()> {
     // A resumed run draws other positions than the run it continues.
     let mut seed = u64::from(knobs.seed).wrapping_add(first);
-    let mut pool = ShardPool::new(knobs.pool, seed)?;
-    let mut due = 0usize;
+    let mut pool = ShardPool::new(seed);
+    let mut bad = HashSet::new();
     let mut repeated = 0u64;
+    let full = knobs.pool.strict_add(knobs.boards);
     loop {
         let config = ReadConfig {
             stride: knobs.stride,
@@ -467,30 +502,29 @@ fn read_batches(
             seed,
             delete_consumed: knobs.delete_consumed,
         };
-        let stats = read_shards(data, config, |records| {
-            due = due.strict_add(records.len());
+        let emit = |records| {
             pool.extend(records);
-            if pool.len() < knobs.pool_min {
-                due = 0;
-            }
-            while due >= knobs.boards {
-                due = due.strict_sub(knobs.boards);
-                feed.send(pool.sample(knobs.boards)?)?;
+            while pool.len() >= full {
+                feed.send(pool.take(knobs.boards)?)?;
             }
             Ok(())
-        })?;
+        };
+        let reject = |path: &Path, error: &io::Error| {
+            report(&format!(
+                "skipping the bad shard {}: {error}",
+                path.display()
+            ));
+        };
+        let stats = read_shards(data, config, &mut bad, emit, reject)?;
         let n = pool.len();
         if stats.retained > 0 {
             report(&format!(
                 "read the shards once: {stats:?}, {n} rows in the pool, {repeated} batches of repeated rows"
             ));
-        } else if n < knobs.pool_min {
+        } else if n < knobs.pool {
             // Read shards may be gone from the disk, so keep their rows and wait
             // for more, but not for ranks that have failed.
-            report(&format!(
-                "{n} of {} rows, waiting for shards",
-                knobs.pool_min
-            ));
+            report(&format!("{n} of {} rows, waiting for shards", knobs.pool));
             if stopped.recv_timeout(RESCAN) == Err(mpsc::RecvTimeoutError::Disconnected) {
                 return Err(ErrorKind::BrokenPipe.into());
             }
@@ -508,19 +542,32 @@ fn read_batches(
     }
 }
 
+// A CSV file of `rundir`, headed when it is new. A fresh run makes it.
+fn open_table(path: &Path, fresh: bool, columns: &str) -> io::Result<File> {
+    let mut table = if fresh {
+        File::create_new(path)?
+    } else {
+        File::options().append(true).create(true).open(path)?
+    };
+    if table.metadata()?.len() == 0 {
+        writeln!(table, "{columns}")?;
+    }
+    return Ok(table);
+}
+
 /// Trains the v2 net on the Lc0 shards in `data`, one GPU per client, until
 /// `total_boards`. `rundir` gets `train.csv` and a save named by its update,
-/// ten digits, every `save_every` updates and at the end. A fresh run needs
-/// an empty `rundir`; a resumed one appends. `clock` counts microseconds,
-/// `report` takes one line per pass over the shards. The caller owns the
-/// clients and must drop and stop them on every exit.
+/// ten digits, every `save_every` updates and at the end, and with a probe
+/// `probe.csv`. A fresh run needs an empty `rundir`; a resumed one appends.
+/// `clock` counts microseconds, `report` takes lines on the shards and the
+/// probe. The caller owns the clients and must drop and stop them on every exit.
 pub fn read_write_v2(
     clients: &[Client],
     data: &Path,
     rundir: &Path,
     knobs: &V2Knobs,
     clock: impl Fn() -> u64 + Sync,
-    report: impl Fn(&str) + Send,
+    report: impl Fn(&str) + Sync,
 ) -> io::Result<String> {
     let schedule = Schedule {
         warmup: knobs.warmup_boards,
@@ -532,7 +579,7 @@ pub fn read_write_v2(
         || knobs.passes == 0
         || knobs.boards == 0
         || knobs.save_every == 0
-        || !(1..=knobs.pool).contains(&knobs.pool_min)
+        || knobs.pool == 0
         || !knobs.muon.is_finite()
         || knobs.muon <= 0.0
         || !schedule.valid()
@@ -541,14 +588,18 @@ pub fn read_write_v2(
     }
     // Before a file is made or a shard read.
     group(clients)?;
-    let table = rundir.join("train.csv");
-    let (saved, mut table) = match &knobs.start {
+    if let Some(grader) = &knobs.probe {
+        grader.check()?;
+    }
+    let (saved, fresh) = match &knobs.start {
         V2Start::Fresh {
             size,
+            gab,
             value_weight,
             policy,
         } => {
             let config = V2Config {
+                use_gab: *gab,
                 value_weight: *value_weight,
                 policy_mode: *policy,
                 ..match size {
@@ -557,18 +608,20 @@ pub fn read_write_v2(
                     V2Size::Pilot => V2Config::pilot_512(),
                 }
             };
-            let saved = V2Checkpoint::initial(&config, knobs.seed)?;
-            (saved, File::create_new(table)?)
+            (V2Checkpoint::initial(&config, knobs.seed)?, true)
         }
         V2Start::Resume(path) => {
             let saved = V2Checkpoint::read(&mut BufReader::new(File::open(path)?))?;
-            let table = File::options().append(true).create(true).open(table)?;
-            (saved, table)
+            (saved, false)
         }
     };
-    if table.metadata()?.len() == 0 {
-        writeln!(table, "{COLUMNS}")?;
-    }
+    let table = open_table(&rundir.join("train.csv"), fresh, COLUMNS)?;
+    let columns = format!("step,boards,{}", Probe::COLUMNS);
+    let probes = knobs.probe.as_ref().map(|grader| {
+        let table = open_table(&rundir.join("probe.csv"), fresh, &columns)?;
+        Ok::<_, io::Error>((grader, table))
+    });
+    let probes = probes.transpose()?;
     let layout = V2Layout::new(&saved.config)?;
     let plan = Plan {
         passes: knobs.passes,
@@ -581,17 +634,34 @@ pub fn read_write_v2(
     std::thread::scope(|scope| {
         let (policy, first) = (saved.config.policy_mode, saved.boards);
         let (running, stopped) = mpsc::channel::<()>();
+        let report = &report;
         let loader =
             scope.spawn(move || read_batches(data, knobs, policy, first, feed, &stopped, report));
-        // A probe of the save goes in here: rank 0's GPU and weights are free.
-        let keep = |_: &mut Dispatch, _: &V2Model<Projection>, saved: V2Checkpoint| {
+        let keep = |d: &mut Dispatch, model: &V2Model<Projection>, saved: V2Checkpoint| {
             let staging = rundir.join("save.new");
             if staging.try_exists()? {
                 fs::remove_file(&staging)?;
             }
             write_file(&staging, |out| saved.write(out))?;
             fs::rename(staging, rundir.join(format!("{:010}", saved.step)))?;
-            File::open(rundir)?.sync_all()
+            File::open(rundir)?.sync_all()?;
+            let Some((grader, table)) = &probes else {
+                return Ok(());
+            };
+            let (step, boards) = (saved.step, saved.boards);
+            match grader.read(d, model) {
+                Ok(probe) => {
+                    report(&format!("probe of update {step}: {}", probe.pairs()));
+                    let mut table = table;
+                    writeln!(table, "{step},{boards},{}", probe.values())
+                }
+                // Without Stockfish the run goes on; a failed GPU ends it here.
+                Err(error) => {
+                    report(&format!("no probe of update {step}: {error}"));
+                    d.bad(1)?;
+                    d.read_totals()
+                }
+            }
         };
         let log = |row: &str| writeln!(&table, "{row}");
         let trained = train(clients, &layout, &saved, plan, queues, keep, log, clock);
@@ -619,6 +689,11 @@ mod tests {
 
     #[test]
     fn a_lost_rank_stops_every_rank() {
+        let one = Report {
+            policy: 1.0,
+            value: 0.5,
+            ..Report::default()
+        };
         for ranks in [1usize, 2, 4, 6, 8] {
             for lost in 0..ranks {
                 for panics in [false, true] {
@@ -626,13 +701,13 @@ mod tests {
                     let result = spawn(vec![(); ranks], |rank, (), peers: Peers<Report>| {
                         let share = |total| vec![total; ranks];
                         // The first round agrees; the lost rank never reports the second.
-                        let total = peers.agree([1.0, 0.5, 0.0], share)?;
-                        assert_eq!(total[0], 2.0 * total[1]);
+                        let total = peers.agree(one, share)?;
+                        assert_eq!(total.policy, 2.0 * total.value);
                         if rank == lost {
                             assert!(!panics, "rank {rank} is lost on purpose");
                             return Err(ErrorKind::OutOfMemory.into());
                         }
-                        peers.agree([0.0; 3], share)?;
+                        peers.agree(Report::default(), share)?;
                         survive.send(rank).map_err(io::Error::other)
                     });
                     drop(survive);
@@ -652,13 +727,25 @@ mod tests {
 
     #[test]
     fn grants_follow_every_report() {
-        let grants = spawn(vec![1.0, 2.0, 4.0], |rank, x, peers| {
+        let grants = spawn(vec![1u8, 4, 2], |rank, x, peers| {
+            let report = Report {
+                policy: f64::from(x),
+                value: 0.5,
+                veto: x == 2,
+                waited: u64::from(x),
+            };
             let part = |total: Report| (0..3usize).map(|r| (r, total)).collect();
-            let (part, total) = peers.agree([x, 0.0, f64::from(u8::from(rank == 2))], part)?;
+            let (part, total) = peers.agree(report, part)?;
             assert_eq!(part, rank);
             Ok(total)
         });
-        assert_eq!(grants.unwrap(), [[7.0, 0.0, 1.0]; 3]);
+        let total = Report {
+            policy: 7.0,
+            value: 1.5,
+            veto: true,
+            waited: 4,
+        };
+        assert_eq!(grants.unwrap(), [total; 3]);
     }
 
     // Rank r's k-th pass of an update is batch r * passes + k of that update.

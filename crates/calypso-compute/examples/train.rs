@@ -1,4 +1,5 @@
-use calypso_compute::{RunLimit, V2Knobs, V2Size, V2Start};
+use calypso_compute::{RunLimit, V2Grader, V2Knobs, V2Size, V2Start};
+use cubecl::client::Client;
 use cubecl::device_handle::DeviceHandle;
 use cubecl::future::block_on;
 use cubecl::{Device, MemoryScope};
@@ -31,17 +32,18 @@ fn parse<T: std::str::FromStr>(value: &str) -> Result<T, ErrorKind> {
 }
 
 // `v2 <data> <rundir> total_boards=N muon=X [gpus=N] [resume=SAVE]
-// [size=1024|768|512] [value_weight=X] [policy=visits|minus_one|played]
+// [size=1024|768|512] [gab=B] [value_weight=X] [policy=visits|minus_one|played]
 // [passes=N] [boards=N] [warmup_boards=N] [cooldown_at_boards=N]
-// [min_lr_mult=X] [save_every=N] [pool=N] [pool_min=N] [stride=N]
-// [delete_consumed=B] [seed=N]` trains on the first `gpus` CUDA devices. The
-// cosine defaults to the last 30% of the boards. A save fixes the net, so
-// `resume` takes no size, value weight or policy.
+// [min_lr_mult=X] [save_every=N] [pool=N] [stride=N] [delete_consumed=B]
+// [seed=N] [probe=FILE] [stockfish=PATH]` trains on the first `gpus` CUDA
+// devices. The cosine defaults to the last 30% of the boards. A save fixes the
+// net, so `resume` takes no size, gab, value weight or policy.
 fn run_v2(data: &Path, rundir: &Path, args: &[OsString]) -> io::Result<()> {
     let bad = ErrorKind::InvalidInput;
     let mut gpus = 1;
     let (mut total, mut muon, mut cooldown) = (None, None, None);
-    let (mut resume, mut size, mut weight, mut policy) = (None, None, None, None);
+    let (mut resume, mut size, mut gab, mut weight, mut policy) = (None, None, None, None, None);
+    let (mut probe, mut stockfish) = (None, PathBuf::from("stockfish"));
     let mut knobs = V2Knobs {
         start: V2Start::Resume(PathBuf::new()),
         passes: 1,
@@ -52,11 +54,11 @@ fn run_v2(data: &Path, rundir: &Path, args: &[OsString]) -> io::Result<()> {
         min_lr_mult: 0.01,
         muon: 0.0,
         save_every: 2000,
-        pool: 50_000_000,
-        pool_min: 5_000_000,
+        pool: 5_000_000,
         stride: 2,
         delete_consumed: false,
         seed: 0,
+        probe: None,
     };
     for arg in args {
         let (key, value) = arg.to_str().and_then(|a| a.split_once('=')).ok_or(bad)?;
@@ -66,6 +68,7 @@ fn run_v2(data: &Path, rundir: &Path, args: &[OsString]) -> io::Result<()> {
             "muon" => muon = Some(parse(value)?),
             "resume" => resume = Some(PathBuf::from(value)),
             "size" => size = Some(V2Size::from_str_value(value).ok_or(bad)?),
+            "gab" => gab = Some(parse(value)?),
             "value_weight" => weight = Some(parse(value)?),
             "policy" => {
                 policy = Some(match value {
@@ -82,9 +85,10 @@ fn run_v2(data: &Path, rundir: &Path, args: &[OsString]) -> io::Result<()> {
             "min_lr_mult" => knobs.min_lr_mult = parse(value)?,
             "save_every" => knobs.save_every = parse(value)?,
             "pool" => knobs.pool = parse(value)?,
-            "pool_min" => knobs.pool_min = parse(value)?,
             "stride" => knobs.stride = parse(value)?,
             "delete_consumed" => knobs.delete_consumed = parse(value)?,
+            "probe" => probe = Some(PathBuf::from(value)),
+            "stockfish" => stockfish = PathBuf::from(value),
             "seed" => knobs.seed = parse(value)?,
             _ => return Err(bad.into()),
         }
@@ -93,41 +97,87 @@ fn run_v2(data: &Path, rundir: &Path, args: &[OsString]) -> io::Result<()> {
     knobs.muon = muon.ok_or(bad)?;
     knobs.cooldown_at_boards =
         cooldown.unwrap_or_else(|| knobs.total_boards.strict_sub(knobs.total_boards / 10 * 3));
+    knobs.probe = probe.map(|probe| V2Grader {
+        probe,
+        stockfish,
+        pool: POOL,
+    });
+    let net = size.is_some() || gab.is_some() || weight.is_some() || policy.is_some();
     knobs.start = match resume {
-        Some(_) if size.is_some() || weight.is_some() || policy.is_some() => {
-            return Err(bad.into());
-        }
+        Some(_) if net => return Err(bad.into()),
         Some(save) => V2Start::Resume(save),
         None => V2Start::Fresh {
             size: size.unwrap_or(V2Size::Main),
+            gab: gab.unwrap_or(false),
             value_weight: weight.unwrap_or(0.5),
             policy: policy.unwrap_or(PolicyMode::Visits),
         },
     };
+    let report = on_gpus(gpus, |clients| {
+        calypso_compute::read_write_v2(clients, data, rundir, &knobs, micros, |line| {
+            eprintln!("{line}");
+        })
+    })?;
+    return writeln!(io::stdout().lock(), "{report}");
+}
+
+// Runs `work` on the first `gpus` CUDA devices, then drains and stops them.
+fn on_gpus<T>(gpus: usize, work: impl FnOnce(&[Client]) -> io::Result<T>) -> io::Result<T> {
     let devices = (0..gpus)
         .map(|i| Device::cuda(i).map_err(io::Error::other))
         .collect::<io::Result<Vec<_>>>()?;
-    // The trainer drains every stream. Drop the clients before the shutdown,
-    // also on a panic.
+    // Drop the clients before the shutdown, also on a panic.
     let result = catch_unwind(AssertUnwindSafe(|| {
         let clients = devices.iter().map(Device::client).collect::<Vec<_>>();
-        calypso_compute::read_write_v2(&clients, data, rundir, &knobs, micros, |line| {
-            eprintln!("{line}");
-        })
+        let result = work(&clients);
+        let drained = clients
+            .iter()
+            .try_for_each(|client| block_on(client.sync()).map_err(io::Error::other));
+        let result = result?;
+        drained?;
+        Ok(result)
     }));
     for device in devices {
         DeviceHandle::<Device>::shutdown(cubecl::RuntimeId::strip(device.to_id()));
     }
-    let report = result.unwrap_or_else(|payload| resume_unwind(payload))?;
+    return result.unwrap_or_else(|payload| resume_unwind(payload));
+}
+
+// `v2-probe <save> <probe> [stockfish]` grades a save on the frozen probe.
+fn run_v2_probe(state: &Path, probe: &OsString, stockfish: Option<&OsString>) -> io::Result<()> {
+    let grader = V2Grader {
+        probe: PathBuf::from(probe),
+        stockfish: stockfish.map_or_else(|| PathBuf::from("stockfish"), PathBuf::from),
+        pool: POOL,
+    };
+    let report = on_gpus(1, |clients| {
+        calypso_compute::read_v2_probe(&clients[0], state, &grader)
+    })?;
     return writeln!(io::stdout().lock(), "{report}");
 }
 
+// `v2-uci <save>` plays a save. Only UCI reaches stdout.
+fn run_v2_uci(state: &Path) -> io::Result<()> {
+    return on_gpus(1, |clients| {
+        let mut input = io::stdin().lock();
+        let mut output = io::stdout().lock();
+        calypso_compute::read_write_v2_uci(&clients[0], state, &mut input, &mut output)
+    });
+}
+
 fn run(args: &[OsString]) -> io::Result<()> {
-    if let [cmd, data, rundir, rest @ ..] = args
-        && cmd == "v2"
-    {
-        return run_v2(Path::new(data), Path::new(rundir), rest)
-            .inspect_err(|error| eprintln!("{error}"));
+    let v2 = match args {
+        [cmd, data, rundir, rest @ ..] if cmd == "v2" => {
+            Some(run_v2(Path::new(data), Path::new(rundir), rest))
+        }
+        [cmd, state, probe, stockfish @ ..] if cmd == "v2-probe" && stockfish.len() <= 1 => {
+            Some(run_v2_probe(Path::new(state), probe, stockfish.first()))
+        }
+        [cmd, state] if cmd == "v2-uci" => Some(run_v2_uci(Path::new(state))),
+        _ => None,
+    };
+    if let Some(result) = v2 {
+        return result.inspect_err(|error| eprintln!("{error}"));
     }
     // `xl norms <state>...` reads one save at a time on the CPU.
     if let [cmd, action, states @ ..] = args

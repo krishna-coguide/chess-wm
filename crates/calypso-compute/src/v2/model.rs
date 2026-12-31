@@ -3,12 +3,15 @@ use super::loss::{HIDDEN, READOUT};
 use crate::attention::CHANNELS;
 use crate::expansion::{UNITS, philox};
 use crate::pilot::dispatch::{Dispatch, Projection};
-use crate::pilot::model::uniform;
+use crate::pilot::model::{Size, uniform};
 use crate::policy;
+use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use game::v2::PolicyMode;
-use std::io::{self, BufRead, ErrorKind, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::ops::Range;
+use std::path::Path;
 
 // Displacements between two squares, per head (attention.rs).
 const OFFSETS: usize = 225;
@@ -469,6 +472,19 @@ impl V2Checkpoint {
         }
         return Ok(saved);
     }
+}
+
+/// The BF16 net of a save, on one GPU.
+pub(crate) fn read_net(
+    client: &Client,
+    state: &Path,
+) -> io::Result<(Dispatch, V2Model<Projection>)> {
+    let saved = V2Checkpoint::read(&mut BufReader::new(File::open(state)?))?;
+    let layout = V2Layout::new(&saved.config)?;
+    let mut d = Dispatch::new(client, Size::Xl)?;
+    let master = d.upload(saved.master)?;
+    let model = d.read_v2(&layout, &master)?;
+    return Ok((d, model));
 }
 
 #[cfg(test)]

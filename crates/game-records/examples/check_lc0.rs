@@ -2,9 +2,10 @@
 
 use game::v2::PolicyMode;
 use game_records::lc0::{ReadConfig, read_shards};
-use std::env;
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::ExitCode;
+use std::{env, io};
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -18,10 +19,12 @@ fn main() -> ExitCode {
         seed: 0,
         delete_consumed: false,
     };
-    match read_shards(Path::new(&dir), config, |_| Ok(())) {
+    let mut bad = HashSet::new();
+    let reject = |path: &Path, error: &io::Error| eprintln!("{}: {error}", path.display());
+    match read_shards(Path::new(&dir), config, &mut bad, |_| Ok(()), reject) {
         Ok(stats) => {
             println!("{stats:?}");
-            if stats.checked > 0 && stats.invalid == 0 {
+            if stats.checked > 0 && stats.invalid == 0 && bad.is_empty() {
                 return ExitCode::SUCCESS;
             }
         }

@@ -24,12 +24,10 @@ pub use pilot::{
 };
 #[cfg(feature = "cuda")]
 pub use v2::{
-    probe::{Probe as V2Probe, evaluate as evaluate_v2_probe},
-    uci::read_write_uci as read_write_v2_uci,
+    probe::{V2Grader, read_v2_probe},
+    train::{V2Knobs, V2Size, V2Start, read_write_v2},
+    uci::read_write_v2_uci,
 };
-
-#[cfg(feature = "cuda")]
-pub use v2::train::{V2Knobs, V2Size, V2Start, read_write_v2};
 
 #[cfg(test)]
 mod test_support;
