@@ -1,5 +1,5 @@
-use crate::expansion::{count, invalid, rounded, widen};
-use crate::rows::{TAIL, add, curve, gelu, gelu_backward, report, slope};
+use crate::expansion::{count, invalid, widen};
+use crate::rows::{add, report};
 use cubecl::prelude::barrier::{Barrier, copy_async, copy_async_checked};
 use cubecl::prelude::*;
 
@@ -23,11 +23,21 @@ fn operand(input: &[u16], row: usize, k: usize, width: usize, #[comptime] turn: 
     return 0u16;
 }
 
+// The BF16 values at k and k + 1 of one row as a word, k even. Without a
+// turn they are one aligned word, and a tail drops both.
 #[cube]
 fn pair(input: &[u16], row: usize, k: usize, width: usize, #[comptime] turn: bool) -> u32 {
-    let low = operand(input, row, k, width, turn);
-    let high = operand(input, row, k + 1, width, turn);
-    return u32::cast_from(low) | (u32::cast_from(high) << 16);
+    if comptime!(turn) {
+        let low = operand(input, row, k, width, turn);
+        let high = operand(input, row, k + 1, width, turn);
+        return u32::cast_from(low) | (u32::cast_from(high) << 16);
+    }
+    let index = physical(row, k, width, turn);
+    if index < input.len() {
+        let words = input.as_vectorized().with_vector_size::<Const<2>>();
+        return u32::reinterpret(words[index / 2]);
+    }
+    return 0u32;
 }
 
 // One plane per 16x32 tile. Lane 4h+t owns columns 2t and 2t+1 of each
@@ -94,11 +104,7 @@ pub(crate) fn tile(
         }
     }
     // Count failing lanes: at most 32 per plane.
-    let total = count(
-        select(final_check(&sums, 0usize), 1u32, 0u32),
-        32usize,
-        32usize,
-    );
+    let total = count(select(final_check(&sums), 1u32, 0u32), 32usize, 32usize);
     if lane == 0 {
         bad[CUBE_POS] = total;
     }
@@ -110,28 +116,83 @@ pub(crate) fn tile(
 // flags every plane a per-step operand and sum check would flag; only the
 // count of flagged lanes may differ.
 #[cube]
-fn final_check(sums: &Array<Vector<f32, Const<2>>>, #[comptime] first: usize) -> bool {
+fn final_check(sums: &Array<Vector<f32, Const<2>>>) -> bool {
     let mut failed = false;
     #[unroll]
     for k in 0..8usize {
         #[unroll]
         for e in 0..2usize {
-            failed = failed || invalid(sums[first + k].extract(e));
+            failed = failed || invalid(sums[k].extract(e));
         }
     }
     return failed;
 }
 
-// Every lane adds all 32 values in ascending lane order, as a serial
-// shared-slot fold would, without a cube barrier per plane.
+// How many of the plane's lanes failed.
 #[cube]
-fn fold(value: u32) -> u32 {
-    let mut total = 0u32;
+fn lanes(failed: bool) -> u32 {
+    return plane_ballot(failed).extract(0usize).count_ones();
+}
+
+// Two adjacent FP32 results as one word of BF16 halves, rounded to nearest
+// even. A pair with a non-finite half is refused and stored as zeros: a
+// non-finite FP32 value stays so in BF16, and rounding can overflow.
+#[cube]
+fn halves(values: Vector<f32, Const<2>>) -> (Vector<u16, Const<2>>, bool) {
+    let define!(Bf) = comptime!(ElemType::Float(cubecl::ir::FloatKind::BF16));
+    let bits = u32::reinterpret(Vector::<Bf, Const<2>>::cast_from(values));
+    let failed = bits & 0x7f80 == 0x7f80 || bits & 0x7f80_0000 == 0x7f80_0000;
+    let stored = Vector::<u16, Const<2>>::reinterpret(select(failed, 0u32, bits));
+    (stored, failed)
+}
+
+// The normal distribution P(t) and the GELU's slope P(t) + t P'(t) for t in
+// [-BOUND, BOUND], as 0.5 + t p(s) with s = 2 t² / BOUND² - 1. Minimax fits,
+// highest power first, pinned to 0 and 1 at the ends so the tails are exact.
+// In FP32 z P(z) is within 2.2e-6 and the slope within 1.3e-5, both far below
+// BF16 rounding near one. ff_gelu and ff_gelu_backward keep the erf and
+// exponential as the reference.
+const BOUND: f32 = 5.0;
+const NORMAL: [f32; 12] = [
+    -0.001_045_637_2,
+    0.003_173_421_6,
+    -0.004_005_816,
+    0.005_156_513_3,
+    -0.010_065_329,
+    0.016_879_52,
+    -0.023_661_219,
+    0.031_365_44,
+    -0.040_386_755,
+    0.051_524_535,
+    -0.070_298_426,
+    0.141_363_75,
+];
+const SLOPE: [f32; 12] = [
+    -0.020_557_75,
+    0.046_532_16,
+    -0.028_129_583,
+    0.021_189_488,
+    -0.068_079_114,
+    0.095_149_174,
+    -0.085_499_45,
+    0.077_080_58,
+    -0.071_519_434,
+    0.066_827_1,
+    -0.075_123_74,
+    0.142_130_57,
+];
+
+#[cube]
+fn fitted(z: f32, #[comptime] backward: bool) -> f32 {
+    let t = z.clamp(-BOUND, BOUND);
+    let s = fma(t * t, 2.0 / (BOUND * BOUND), -1.0);
+    let mut p = comptime!(if backward { SLOPE[0] } else { NORMAL[0] }).runtime();
     #[unroll]
-    for lane in 0..32u32 {
-        total += plane_shuffle(value, lane);
+    for k in 1..12usize {
+        let c = comptime!(if backward { SLOPE[k] } else { NORMAL[k] });
+        p = fma(p, s, c);
     }
-    return total;
+    return t * p + 0.5;
 }
 
 // Lane 4h+t owns columns 2t and 2t+1 on rows h and h+8. The slot
@@ -186,12 +247,7 @@ fn blocking(size: usize) -> (usize, usize) {
 }
 
 #[cube]
-fn subplane(
-    first: usize,
-    #[comptime] p: usize,
-    #[comptime] across: usize,
-    #[comptime] n: usize,
-) -> usize {
+fn subplane(first: usize, p: usize, #[comptime] across: usize, #[comptime] n: usize) -> usize {
     return first + p / across * (n / 32) + p % across;
 }
 
@@ -217,6 +273,7 @@ fn panel(
     k: usize,
     #[comptime] width: usize,
     #[comptime] extent: usize,
+    #[comptime] deep: usize,
     #[comptime] turn: bool,
 ) {
     let (y, x) = if comptime!(turn) {
@@ -224,8 +281,8 @@ fn panel(
     } else {
         (base, k)
     };
-    let stride = comptime!(if turn { extent } else { DEPTH });
-    let lines = comptime!(extent * DEPTH / 8);
+    let stride = comptime!(if turn { extent } else { deep });
+    let lines = comptime!(extent * deep / 8);
     #[unroll]
     for q in 0..comptime!(lines / UNITS) {
         let at = (ABSOLUTE_POS % UNITS + q * UNITS) * 8;
@@ -249,9 +306,8 @@ pub(crate) fn landed() {
 }
 
 const UNITS: usize = 128;
-const DEPTH: usize = 32;
 
-// Square 64 or 128 cube tiles over K32 panels with S >= 2 slots. Rows of
+// Square 64 or 128 cube tiles over K64 panels with two slots. Rows of
 // the forward and dX products may tail; dW needs whole tiles. The FP32
 // sums are the direct kernel's ascending K16 recurrence, bit for bit.
 // A split dW gives each of `splits` equal depth slices its own cubes and
@@ -283,9 +339,9 @@ pub(crate) fn ff_wide_staged(
     );
 }
 
-// What becomes of the forward or dX values runs in the epilogue with the
-// arithmetic of ff_cast, ff_skip, ff_gelu and ff_gelu_backward. Their
-// failures go to `flags`, laid out as `bad`.
+// What becomes of the forward or dX values runs in the epilogue: the cast and
+// skip with the arithmetic of ff_cast and ff_skip, the GELU and its reverse
+// with the fits above. Failures go to `flags`, laid out as `bad`.
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_wide_cast(
     left: &[u16],
@@ -423,35 +479,37 @@ pub(crate) fn staged(
     let row = plane / 2 * (16 * down);
     let col = plane % 2 * (32 * across);
     let lane = ABSOLUTE_POS % 32;
-    let a_stride = comptime!(if dw { size } else { DEPTH });
-    let b_stride = comptime!(if reverse { size } else { DEPTH });
-    let span = comptime!(2 * size * DEPTH);
+    // A panel K64 deep halves the barriers and fills whole cache lines; a width
+    // of 32 takes one K32 panel.
+    let deep = comptime!(if width.is_multiple_of(64) { 64 } else { 32 });
+    let a_stride = comptime!(if dw { size } else { deep });
+    let b_stride = comptime!(if reverse { size } else { deep });
+    let span = comptime!(2 * size * deep);
     let mut stage = Shared::<[u16]>::new_aligned_slice(stages * span, 16usize);
     let mut sums = Array::<Vector<f32, Const<2>>>::new(8 * down * across);
-    let steps = depth.div_ceil(DEPTH);
+    let steps = depth.div_ceil(deep);
     for next in 0..steps + (stages - 1) {
         if next < steps {
             let dst = next % stages * span;
-            let mid = dst + size * DEPTH;
-            let k = base + next * DEPTH;
+            let mid = dst + size * deep;
+            let k = base + next * deep;
             let a = &mut stage[dst..mid];
-            panel(left, a, top, k, width, size, dw);
+            panel(left, a, top, k, width, size, deep, dw);
             let b = &mut stage[mid..dst + span];
-            panel(right, b, left_col, k, i, size, reverse);
+            panel(right, b, left_col, k, i, size, deep, reverse);
         }
         if next >= stages - 1 {
             let src = (next + 1) % stages * span;
-            #[unroll]
-            for half in 0..comptime!(DEPTH / 16) {
+            for part in 0..deep / 16 {
                 // A dW tail may not need every K16 of the last panel.
-                if (next + 1 - stages) * DEPTH + 16 * half < depth {
+                if (next + 1 - stages) * deep + 16 * part < depth {
                     let mut lhs = Array::<u32>::new(4 * down);
                     let mut rhs = Array::<u32>::new(8 * across);
                     #[unroll]
                     for y in 0..down {
                         let origin = physical(
                             row + y * 16 + lane / 8 % 2 * 8,
-                            half * 16 + lane / 16 * 8,
+                            part * 16 + lane / 16 * 8,
                             a_stride,
                             dw,
                         );
@@ -476,10 +534,9 @@ pub(crate) fn staged(
                             let j = comptime!(2 * x + l);
                             let column = col + 16 * j + lane / 16 * 8;
                             let origin =
-                                physical(column, half * 16 + lane / 8 % 2 * 8, b_stride, reverse);
-                            let b = src
-                                + size * DEPTH
-                                + swizzle(origin + lane % 8 * b_stride, b_stride);
+                                physical(column, part * 16 + lane / 8 % 2 * 8, b_stride, reverse);
+                            let b =
+                                src + size * deep + swizzle(origin + lane % 8 * b_stride, b_stride);
                             let words = def.load_matrix::<u16, Const<2>>(
                                 &stage[b..b + 8],
                                 cmma::MatrixIdent::B,
@@ -507,78 +564,101 @@ pub(crate) fn staged(
     let planes = rows.div_ceil(16usize) * (n / 32);
     let offset = slice * rows * n;
     let limit = offset + rows * n;
-    #[unroll]
-    for p in 0..comptime!(down * across) {
+    // A loop keeps the epilogue's code small: unrolled over the planes it
+    // outgrows the instruction cache. Each turn stores the first plane's sums
+    // and moves the rest down, so the sums stay in registers.
+    for p in 0..down * across {
         let slot = subplane(first, p, across, n);
+        // Reading every pair before the first store lets the loads overlap.
+        let mut inputs = Array::<Vector<u16, Const<2>>>::new(8usize);
+        let mut inner = Array::<Vector<f32, Const<2>>>::new(8usize);
+        #[unroll]
+        for q in 0..8usize {
+            // A tail's lanes read the last pair and drop it.
+            let at = (offset + cell(slot, n, 2 * q)).min(limit - 2) / 2;
+            #[comptime]
+            match skip {
+                ComptimeOption::Some(x) => {
+                    inputs[q] = x.as_vectorized().with_vector_size::<Const<2>>()[at];
+                }
+                ComptimeOption::None => {}
+            }
+            #[comptime]
+            match &saved {
+                ComptimeOption::Some((z, _)) => {
+                    inner[q] = z.as_vectorized().with_vector_size::<Const<2>>()[at];
+                }
+                ComptimeOption::None => {}
+            }
+        }
         let mut rejected = false;
         #[unroll]
-        for piece in 0..4usize {
-            #[unroll]
-            for half in 0..2usize {
-                // Each pair is one aligned word: adjacent columns from an
-                // even column. dW tiles are whole; only F and dX rows tail.
-                let at = offset + cell(slot, n, 4 * piece + 2 * half);
-                if at < limit {
-                    let values = sums[8 * p + 2 * piece + half];
-                    #[comptime]
-                    match &mut fp32 {
-                        ComptimeOption::Some(out) => {
-                            let pairs = out.as_vectorized_mut().with_vector_size_mut::<Const<2>>();
-                            pairs[at / 2] = values;
-                        }
-                        ComptimeOption::None => {}
+        for q in 0..8usize {
+            // Each pair is one aligned word: adjacent columns from an
+            // even column. dW tiles are whole; only F and dX rows tail.
+            let at = offset + cell(slot, n, 2 * q);
+            if at < limit {
+                let values = sums[q];
+                #[comptime]
+                match &mut fp32 {
+                    ComptimeOption::Some(out) => {
+                        let pairs = out.as_vectorized_mut().with_vector_size_mut::<Const<2>>();
+                        pairs[at / 2] = values;
                     }
-                    #[comptime]
-                    match &mut bf16 {
-                        ComptimeOption::Some((out, _)) => {
-                            let mut bits = Vector::<u16, Const<2>>::empty();
+                    ComptimeOption::None => {}
+                }
+                #[comptime]
+                match &mut bf16 {
+                    ComptimeOption::Some((out, _)) => {
+                        let mut results = values;
+                        #[comptime]
+                        match skip {
+                            ComptimeOption::Some(_) => {
+                                let x = inputs[q];
+                                #[unroll]
+                                for e in 0..2usize {
+                                    results.insert(e, add(widen(x.extract(e)), values.extract(e)));
+                                }
+                            }
+                            ComptimeOption::None => {}
+                        }
+                        if comptime!(activate) {
                             #[unroll]
                             for e in 0..2usize {
                                 let v = values.extract(e);
-                                let mut stored = v;
-                                let mut refused = false;
-                                #[comptime]
-                                match skip {
-                                    ComptimeOption::Some(x) => {
-                                        stored = add(widen(x[at + e]), v);
-                                    }
-                                    ComptimeOption::None => {}
+                                results.insert(e, v * fitted(v, false));
+                            }
+                        }
+                        #[comptime]
+                        match &mut saved {
+                            ComptimeOption::Some((_, activation)) => {
+                                let mut forward = Vector::<f32, Const<2>>::empty();
+                                #[unroll]
+                                for e in 0..2usize {
+                                    let x = inner[q].extract(e);
+                                    forward.insert(e, x * fitted(x, false));
+                                    results.insert(e, values.extract(e) * fitted(x, true));
                                 }
-                                if comptime!(activate) {
-                                    let t = v.clamp(-TAIL, TAIL);
-                                    stored = gelu(v, curve(t));
-                                    refused = invalid(v);
-                                }
-                                #[comptime]
-                                match &mut saved {
-                                    ComptimeOption::Some((z, activation)) => {
-                                        let x = z[at + e];
-                                        let t = x.clamp(-TAIL, TAIL);
-                                        let curved = curve(t);
-                                        let b = slope(t);
-                                        let (forward, failed) =
-                                            rounded(gelu(x, curved), invalid(x));
-                                        activation[at + e] = select(failed, 0u16, forward);
-                                        rejected = rejected || failed;
-                                        stored = gelu_backward(x, v, curved, b);
-                                        refused = invalid(x) || invalid(v);
-                                    }
-                                    ComptimeOption::None => {}
-                                }
-                                let (value, failed) = rounded(stored, refused);
-                                bits.insert(e, select(failed, 0u16, value));
+                                let (bits, failed) = halves(forward);
+                                let pairs = activation
+                                    .as_vectorized_mut()
+                                    .with_vector_size_mut::<Const<2>>();
+                                pairs[at / 2] = bits;
                                 rejected = rejected || failed;
                             }
-                            let pairs = out.as_vectorized_mut().with_vector_size_mut::<Const<2>>();
-                            pairs[at / 2] = bits;
+                            ComptimeOption::None => {}
                         }
-                        ComptimeOption::None => {}
+                        let (bits, failed) = halves(results);
+                        let pairs = out.as_vectorized_mut().with_vector_size_mut::<Const<2>>();
+                        pairs[at / 2] = bits;
+                        rejected = rejected || failed;
                     }
+                    ComptimeOption::None => {}
                 }
             }
         }
-        let total = fold(select(final_check(&sums, comptime!(8 * p)), 1u32, 0u32));
-        let failures = fold(select(rejected, 1u32, 0u32));
+        let total = lanes(final_check(&sums));
+        let failures = lanes(rejected);
         if lane == 0 && slot < planes {
             bad[slice * planes + slot] = total;
             #[comptime]
@@ -588,6 +668,10 @@ pub(crate) fn staged(
                 }
                 ComptimeOption::None => {}
             }
+        }
+        #[unroll]
+        for q in 0..comptime!(8 * (down * across - 1)) {
+            sums[q] = sums[q + 8];
         }
     }
 }
@@ -693,6 +777,33 @@ mod tests {
     }
 
     #[test]
+    fn fits_gelu() {
+        // As `fitted` on the device: Horner with fused steps in FP32.
+        let fit = |z: f32, c: [f32; 12]| {
+            let t = z.clamp(-BOUND, BOUND);
+            let s = (t * t).mul_add(2.0 / (BOUND * BOUND), -1.0);
+            return t * c.into_iter().reduce(|p, c| p.mul_add(s, c)).unwrap() + 0.5;
+        };
+        // P(z) and P(z) + z P'(z) of the standard normal, in FP32.
+        for (z, p, slope) in [
+            (0.5, 0.691_462_5, 0.867_495_1),
+            (1.0, 0.841_344_8, 1.083_315_5),
+            (2.0, 0.977_249_9, 1.085_231_8),
+            (3.0, 0.998_650_1, 1.011_945_6),
+            (4.0, 0.999_968_35, 1.000_503_7),
+        ] {
+            assert!(((fit(z, NORMAL) - p) * z).abs() < 3e-6, "{z}");
+            assert!(((fit(-z, NORMAL) - (1.0 - p)) * z).abs() < 3e-6, "-{z}");
+            assert!((fit(z, SLOPE) - slope).abs() < 1.5e-5, "{z}");
+            assert!((fit(-z, SLOPE) - (1.0 - slope)).abs() < 1.5e-5, "-{z}");
+        }
+        for c in [NORMAL, SLOPE] {
+            let ends = [-1e30, -5.0, 0.0, 5.0, 1e30].map(|z| fit(z, c));
+            assert_eq!(ends, [0.0, 0.0, 0.5, 1.0, 1.0]);
+        }
+    }
+
+    #[test]
     fn swizzled_panels() {
         // At M=17 the last warp along N=128 owns two full planes and two
         // one-row tails of its 64x64 tile. Its second warp row is absent.
@@ -716,16 +827,18 @@ mod tests {
         }
     }
 
-    // The trainer's staged forms: 128 squares forward and dX, 64 squares dW,
-    // split into eight depth slices when the dW grid is small.
-    const STAGED: [(usize, usize, bool, bool, usize, usize, usize); 7] = [
+    // The trainer's staged forms: 128 squares, 64 for a dW they don't divide,
+    // split into depth slices when the dW grid is small.
+    const STAGED: [(usize, usize, bool, bool, usize, usize, usize); 9] = [
         (256, 256, false, false, 128, 2, 1),
         (256, 256, true, false, 128, 2, 1),
-        (256, 256, false, true, 64, 2, 1),
+        (256, 256, false, true, 128, 2, 1),
         (1024, 2048, false, false, 128, 2, 1),
         (2048, 1024, true, false, 128, 2, 1),
-        (1024, 2048, false, true, 64, 2, 1),
-        (1024, 1024, false, true, 64, 2, 8),
+        (1024, 2048, false, true, 128, 2, 8),
+        (1024, 1024, false, true, 128, 2, 16),
+        (64, 256, false, true, 64, 2, 16),
+        (512, 32, true, false, 128, 2, 1),
     ];
 
     fn staged(case: (usize, usize, bool, bool, usize, usize, usize)) -> KernelDefinition {
@@ -769,5 +882,44 @@ mod tests {
             println!("ff_wide_staged {case:?}");
             test_support::compile(staged(case), &[ReadOnly, ReadOnly, WriteOnly, WriteOnly]);
         }
+        let (i, o) = (1024usize, 1536usize);
+        let (settings, device, target) = test_support::setup(128);
+        let kernel = ff_wide_cast::FfWideCast::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, i, o, false,
+        );
+        test_support::compile(
+            define_kernel(&kernel).unwrap(),
+            &[ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly],
+        );
+        let (settings, device, target) = test_support::setup(128);
+        let kernel = ff_wide_skip::FfWideSkip::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, i, o,
+        );
+        test_support::compile(
+            define_kernel(&kernel).unwrap(),
+            &[
+                ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly,
+            ],
+        );
+        let (settings, device, target) = test_support::setup(128);
+        let kernel = ff_wide_gelu::FfWideGelu::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, i, o,
+        );
+        test_support::compile(
+            define_kernel(&kernel).unwrap(),
+            &[
+                ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly, WriteOnly,
+            ],
+        );
+        let (settings, device, target) = test_support::setup(128);
+        let kernel = ff_wide_reverse::FfWideReverse::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, i, o,
+        );
+        test_support::compile(
+            define_kernel(&kernel).unwrap(),
+            &[
+                ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly, WriteOnly,
+            ],
+        );
     }
 }

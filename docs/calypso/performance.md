@@ -348,8 +348,9 @@ Use this order and round to nearest even at BF16 boundaries:
 1. `ff_norm` takes the actual BF16 skip X₁, saves FP32 inverse RMS a and
    applies FP32 learned gain before rounding. Project C → 2C to FP32 z.
    `ff_gelu` evaluates the Gaussian formula (CubeCL approximates erf) and
-   emits BF16 activation. Project 2C → C to FP32. `ff_skip` adds X₁ once
-   in FP32 and rounds to BF16 X₂.
+   emits BF16 activation. The staged products fit it and its slope with
+   polynomials instead (`wide.rs::fitted`). Project 2C → C to FP32.
+   `ff_skip` adds X₁ once in FP32 and rounds to BF16 X₂.
 2. Keep dX₂ in FP32. `ff_cast` rounds it once for both down gradients.
    `ff_gelu_backward` takes FP32 down dX and the **same z**, emitting BF16
    for both up gradients. The up product's epilogue rounds up dX once to
