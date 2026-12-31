@@ -361,7 +361,7 @@ impl Dispatch {
     }
 
     // The group partials (logical order) and their ordered total.
-    pub(crate) fn gradient_norm(
+    pub(super) fn gradient_norm(
         &mut self,
         offsets: &TensorHandle,
         gradient: &TensorHandle,
