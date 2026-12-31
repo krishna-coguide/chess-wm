@@ -228,8 +228,8 @@ impl Dispatch {
             };
             blocks.extend(keep.then_some(saved));
             x = next;
-            // Releases this block's scratch, about 0.9 GB at 1,024 boards. The
-            // wait costs one launch latency per block.
+            // Releases this block's scratch, 0.7 GB at D = 1024 and 1,024
+            // boards. The wait costs one launch latency per block.
             self.sync_writes()?;
         }
         let (norm, inv) = self.norm(&x, &model.gain, rows)?;
