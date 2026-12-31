@@ -23,11 +23,21 @@ fn operand(input: &[u16], row: usize, k: usize, width: usize, #[comptime] turn: 
     return 0u16;
 }
 
+// The BF16 values at k and k + 1 of one row as a word, k even. Without a
+// turn they are one aligned word, and a tail drops both.
 #[cube]
 fn pair(input: &[u16], row: usize, k: usize, width: usize, #[comptime] turn: bool) -> u32 {
-    let low = operand(input, row, k, width, turn);
-    let high = operand(input, row, k + 1, width, turn);
-    return u32::cast_from(low) | (u32::cast_from(high) << 16);
+    if comptime!(turn) {
+        let low = operand(input, row, k, width, turn);
+        let high = operand(input, row, k + 1, width, turn);
+        return u32::cast_from(low) | (u32::cast_from(high) << 16);
+    }
+    let index = physical(row, k, width, turn);
+    if index < input.len() {
+        let words = input.as_vectorized().with_vector_size::<Const<2>>();
+        return u32::reinterpret(words[index / 2]);
+    }
+    return 0u32;
 }
 
 // One plane per 16x32 tile. Lane 4h+t owns columns 2t and 2t+1 of each
