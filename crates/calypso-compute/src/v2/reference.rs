@@ -9,6 +9,8 @@ const CHANNELS: usize = 64;
 const SUFFIXES: usize = 5;
 const MOVES: usize = SQUARES * SQUARES * SUFFIXES;
 const HIDDEN: usize = 128;
+const COMPRESSED: usize = 32;
+const LATENT: usize = 256;
 const OUTCOMES: usize = 3;
 
 pub(crate) struct Boards {
@@ -22,16 +24,20 @@ pub(crate) struct Boards {
 /// Groups in this order: input, squares, final gain, policy, value weight,
 /// value bias, readout weight, readout bias, then per block the attention
 /// gain, Q, K, V, O, the feed-forward gain, up, down and the displacement
-/// table. A matrix from i to o is stored [o][i].
+/// table. A net with the dynamic bias goes on with compress, reduce and
+/// expand per block and ends with the shared projection. A matrix from i to
+/// o is stored [o][i].
 pub(crate) struct Net {
     pub(crate) width: usize,
     pub(crate) mlp: usize,
+    pub(crate) blocks: usize,
     pub(crate) value_weight: f64,
     pub(crate) groups: Vec<Vec<f64>>,
 }
 
 pub(crate) const HEAD: usize = 8;
 pub(crate) const BLOCK: usize = 9;
+const GAB: usize = 3;
 
 fn count(n: usize) -> f64 {
     return f64::from(u32::try_from(n).unwrap());
@@ -92,8 +98,21 @@ pub(crate) fn cross_entropy(scores: &[f64], targets: &[f64]) -> (f64, Vec<f64>) 
     return (loss, p.iter().zip(targets).map(|(p, t)| p - t).collect());
 }
 
-// One board's rows [64, width].
-fn attention(n: &[f64], [q, k, v]: [&[f64]; 3], shift: &[f64]) -> Vec<f64> {
+// One board's score bias [head, query, key] from its rows: 32 channels per
+// square, 256 for the board, LayerNorm without weights, GELU, 256 per head.
+fn dynamic_bias(n: &[f64], [compress, reduce, expand, shared]: [&[f64]; 4]) -> Vec<f64> {
+    let flat = product(n, compress, n.len() / SQUARES);
+    let z = product(&flat, reduce, SQUARES * COMPRESSED);
+    let mean = z.iter().sum::<f64>() / count(LATENT);
+    let variance = z.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / count(LATENT);
+    let scale = 1.0 / (variance + 1e-6).sqrt();
+    let a = z.iter().map(|x| gelu((x - mean) * scale));
+    let heads = product(&a.collect::<Vec<_>>(), expand, LATENT);
+    return product(&heads, shared, LATENT);
+}
+
+// One board's rows [64, width]. An empty bias adds nothing.
+fn attention(n: &[f64], [q, k, v]: [&[f64]; 3], shift: &[f64], bias: &[f64]) -> Vec<f64> {
     let width = n.len() / SQUARES;
     let [q, k, v] = [q, k, v].map(|w| product(n, w, width));
     let mut y = vec![0.0; n.len()];
@@ -105,7 +124,8 @@ fn attention(n: &[f64], [q, k, v]: [&[f64]; 3], shift: &[f64]) -> Vec<f64> {
                     let rank = 7 + key / 8 - query / 8;
                     let file = 7 + key % 8 - query % 8;
                     let offset = shift[head * 225 + rank * 15 + file];
-                    dot(&q[span(query)], &k[span(key)]) / 8.0 + offset
+                    let bias = bias.get((head * SQUARES + query) * SQUARES + key);
+                    dot(&q[span(query)], &k[span(key)]) / 8.0 + offset + bias.unwrap_or(&0.0)
                 })
                 .collect::<Vec<_>>();
             for (key, a) in (0..).zip(softmax(&scores)) {
@@ -130,10 +150,15 @@ impl Net {
         let add = |x: &mut [f64], y: Vec<f64>| x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
         let mut x = product(planes, &self.groups[0], CHANNELS);
         add(&mut x, self.groups[1].clone());
-        for b in 0..(self.groups.len() - HEAD) / BLOCK {
+        let gab = &self.groups[HEAD + self.blocks * BLOCK..];
+        for b in 0..self.blocks {
             let read = norm(&x, self.group(b, 0));
             let qkv = [1, 2, 3].map(|i| self.group(b, i));
-            let y = attention(&read, qkv, self.group(b, 8));
+            let bias = gab.last().map(|shared| {
+                let own = |i: usize| gab[b * GAB + i].as_slice();
+                dynamic_bias(&read, [own(0), own(1), own(2), shared])
+            });
+            let y = attention(&read, qkv, self.group(b, 8), &bias.unwrap_or_default());
             add(&mut x, product(&y, self.group(b, 4), self.width));
             let z = product(&norm(&x, self.group(b, 5)), self.group(b, 6), self.width);
             let a = z.into_iter().map(gelu).collect::<Vec<_>>();
