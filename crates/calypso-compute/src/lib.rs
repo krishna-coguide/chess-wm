@@ -23,6 +23,9 @@ pub use pilot::{
     read_write_uci, serve_leaves,
 };
 
+#[cfg(feature = "cuda")]
+pub use v2::train::{V2Knobs, V2Size, V2Start, read_write_v2};
+
 #[cfg(test)]
 mod test_support;
 

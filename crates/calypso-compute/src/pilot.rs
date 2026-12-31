@@ -33,6 +33,7 @@ pub use norms::read_norms;
 pub use probe::read_probe;
 pub use remote::serve_leaves;
 pub use rl::{Leaf, RlKnobs, read_write_rl};
+pub(crate) use run::write_file;
 pub use run::{RunLimit, read_heldout, read_write_run};
 pub use selfplay::read_write_selfplay;
 use std::fs::File;

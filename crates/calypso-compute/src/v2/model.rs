@@ -343,6 +343,7 @@ fn code(mode: PolicyMode) -> u32 {
 /// Everything a run resumes from, whatever its number of GPUs. `first` is
 /// Muon's momentum and AdamW's first moment over the whole slab, `second`
 /// AdamW's second moment over `tail_range`.
+#[derive(Clone)]
 pub(crate) struct V2Checkpoint {
     pub(crate) config: V2Config,
     pub(crate) step: u32,
