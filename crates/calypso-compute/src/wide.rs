@@ -149,7 +149,7 @@ fn halves(values: Vector<f32, Const<2>>) -> (Vector<u16, Const<2>>, bool) {
 // The normal distribution P(t) and the GELU's slope P(t) + t P'(t) for t in
 // [-BOUND, BOUND], as 0.5 + t p(s) with s = 2 t² / BOUND² - 1. Minimax fits,
 // highest power first, pinned to 0 and 1 at the ends so the tails are exact.
-// In FP32 z P(z) is within 2.2e-6 and the slope within 1.3e-5, both far below
+// In FP32 z P(z) is within 2.3e-6 and the slope within 1.3e-5, both far below
 // BF16 rounding near one. ff_gelu and ff_gelu_backward keep the erf and
 // exponential as the reference.
 const BOUND: f32 = 5.0;
