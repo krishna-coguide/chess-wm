@@ -1,12 +1,13 @@
-use calypso_compute::RunLimit;
+use calypso_compute::{RunLimit, V2Knobs, V2Size, V2Start};
 use cubecl::device_handle::DeviceHandle;
 use cubecl::future::block_on;
 use cubecl::{Device, MemoryScope};
+use game::v2::PolicyMode;
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,7 +30,105 @@ fn parse<T: std::str::FromStr>(value: &str) -> Result<T, ErrorKind> {
     return value.parse().map_err(|_| ErrorKind::InvalidInput);
 }
 
+// `v2 <data> <rundir> total_boards=N muon=X [gpus=N] [resume=SAVE]
+// [size=1024|768|512] [value_weight=X] [policy=visits|minus_one|played]
+// [passes=N] [boards=N] [warmup_boards=N] [cooldown_at_boards=N]
+// [min_lr_mult=X] [save_every=N] [pool=N] [pool_min=N] [stride=N]
+// [delete_consumed=B] [seed=N]` trains on the first `gpus` CUDA devices. The
+// cosine defaults to the last 30% of the boards. A save fixes the net, so
+// `resume` takes no size, value weight or policy.
+fn run_v2(data: &Path, rundir: &Path, args: &[OsString]) -> io::Result<()> {
+    let bad = ErrorKind::InvalidInput;
+    let mut gpus = 1;
+    let (mut total, mut muon, mut cooldown) = (None, None, None);
+    let (mut resume, mut size, mut weight, mut policy) = (None, None, None, None);
+    let mut knobs = V2Knobs {
+        start: V2Start::Resume(PathBuf::new()),
+        passes: 1,
+        boards: 1024,
+        warmup_boards: 1 << 23,
+        cooldown_at_boards: 0,
+        total_boards: 0,
+        min_lr_mult: 0.01,
+        muon: 0.0,
+        save_every: 2000,
+        pool: 50_000_000,
+        pool_min: 5_000_000,
+        stride: 2,
+        delete_consumed: false,
+        seed: 0,
+    };
+    for arg in args {
+        let (key, value) = arg.to_str().and_then(|a| a.split_once('=')).ok_or(bad)?;
+        match key {
+            "gpus" => gpus = parse::<usize>(value)?,
+            "total_boards" => total = Some(parse::<u64>(value)?),
+            "muon" => muon = Some(parse(value)?),
+            "resume" => resume = Some(PathBuf::from(value)),
+            "size" => size = Some(V2Size::from_str_value(value).ok_or(bad)?),
+            "value_weight" => weight = Some(parse(value)?),
+            "policy" => {
+                policy = Some(match value {
+                    "visits" => PolicyMode::Visits,
+                    "minus_one" => PolicyMode::VisitsMinusOne,
+                    "played" => PolicyMode::PlayedOneHot,
+                    _ => return Err(bad.into()),
+                });
+            }
+            "passes" => knobs.passes = parse(value)?,
+            "boards" => knobs.boards = parse(value)?,
+            "warmup_boards" => knobs.warmup_boards = parse(value)?,
+            "cooldown_at_boards" => cooldown = Some(parse(value)?),
+            "min_lr_mult" => knobs.min_lr_mult = parse(value)?,
+            "save_every" => knobs.save_every = parse(value)?,
+            "pool" => knobs.pool = parse(value)?,
+            "pool_min" => knobs.pool_min = parse(value)?,
+            "stride" => knobs.stride = parse(value)?,
+            "delete_consumed" => knobs.delete_consumed = parse(value)?,
+            "seed" => knobs.seed = parse(value)?,
+            _ => return Err(bad.into()),
+        }
+    }
+    knobs.total_boards = total.ok_or(bad)?;
+    knobs.muon = muon.ok_or(bad)?;
+    knobs.cooldown_at_boards =
+        cooldown.unwrap_or_else(|| knobs.total_boards.strict_sub(knobs.total_boards / 10 * 3));
+    knobs.start = match resume {
+        Some(_) if size.is_some() || weight.is_some() || policy.is_some() => {
+            return Err(bad.into());
+        }
+        Some(save) => V2Start::Resume(save),
+        None => V2Start::Fresh {
+            size: size.unwrap_or(V2Size::Main),
+            value_weight: weight.unwrap_or(0.5),
+            policy: policy.unwrap_or(PolicyMode::Visits),
+        },
+    };
+    let devices = (0..gpus)
+        .map(|i| Device::cuda(i).map_err(io::Error::other))
+        .collect::<io::Result<Vec<_>>>()?;
+    // The trainer drains every stream. Drop the clients before the shutdown,
+    // also on a panic.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let clients = devices.iter().map(Device::client).collect::<Vec<_>>();
+        calypso_compute::read_write_v2(&clients, data, rundir, &knobs, micros, |line| {
+            eprintln!("{line}");
+        })
+    }));
+    for device in devices {
+        DeviceHandle::<Device>::shutdown(cubecl::RuntimeId::strip(device.to_id()));
+    }
+    let report = result.unwrap_or_else(|payload| resume_unwind(payload))?;
+    return writeln!(io::stdout().lock(), "{report}");
+}
+
 fn run(args: &[OsString]) -> io::Result<()> {
+    if let [cmd, data, rundir, rest @ ..] = args
+        && cmd == "v2"
+    {
+        return run_v2(Path::new(data), Path::new(rundir), rest)
+            .inspect_err(|error| eprintln!("{error}"));
+    }
     // `xl norms <state>...` reads one save at a time on the CPU.
     if let [cmd, action, states @ ..] = args
         && cmd == "xl"
