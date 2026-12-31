@@ -23,6 +23,11 @@ const SMALL: V2Config = V2Config {
     policy_mode: PolicyMode::Visits,
 };
 
+const BIASED: V2Config = V2Config {
+    use_gab: true,
+    ..SMALL
+};
+
 fn real(n: usize) -> f32 {
     return f32::from(u16::try_from(n).unwrap());
 }
@@ -102,7 +107,7 @@ fn losses(d: &mut Dispatch, pass: &Pass) -> (Vec<f32>, Vec<f32>) {
     return (policy, value);
 }
 
-// Every group in the order of `reference::Net`.
+// Every group in the order of `reference::Net`, the bias's last.
 fn groups(d: &Dispatch, model: &V2Model<TensorHandle>) -> Vec<Vec<f32>> {
     let readout = read(d, &model.readout);
     let mut groups = [&model.input, &model.squares, &model.gain, &model.policy]
@@ -125,13 +130,15 @@ fn groups(d: &Dispatch, model: &V2Model<TensorHandle>) -> Vec<Vec<f32>> {
         ];
         groups.extend(block.map(|x| read(d, x)));
     }
+    let bias = model.blocks.iter().flat_map(|b| &b.gab).flatten();
+    groups.extend(bias.chain(&model.gab).map(|x| read(d, x)));
     return groups;
 }
 
 // A small net away from its initial zeros and ones.
-fn weights(seed: u32) -> Vec<f32> {
+fn weights(config: &V2Config, seed: u32) -> Vec<f32> {
     let mut state = seed;
-    let mut master = V2Checkpoint::initial(&SMALL, 0).unwrap().master;
+    let mut master = V2Checkpoint::initial(config, 0).unwrap().master;
     for x in &mut master {
         *x += real(next(&mut state, 257)) / 2560.0 - 0.05;
     }
@@ -141,11 +148,21 @@ fn weights(seed: u32) -> Vec<f32> {
 #[test]
 #[ignore = "requires an SM80 GPU"]
 fn gradient_matches_reference() {
+    compare_gradient(SMALL);
+}
+
+#[test]
+#[ignore = "requires an SM80 GPU"]
+fn bias_gradient_matches_reference() {
+    compare_gradient(BIASED);
+}
+
+fn compare_gradient(config: V2Config) {
     test_support::on_cuda(|client| {
         let mut d = Dispatch::new(&client, Size::Xl).unwrap();
-        let layout = V2Layout::new(&SMALL).unwrap();
+        let layout = V2Layout::new(&config).unwrap();
         let batch = boards(2, 7);
-        let master = d.upload(weights(11)).unwrap();
+        let master = d.upload(weights(&config, 11)).unwrap();
         let model = d.read_v2(&layout, &master).unwrap();
         let pass = d.v2_pass(&layout, &model, batch.clone(), 2.0).unwrap();
         let (policy, value) = losses(&mut d, &pass);
@@ -167,9 +184,10 @@ fn gradient_matches_reference() {
             wdl: wide(&batch.wdl_targets),
         };
         let mut net = Net {
-            width: SMALL.width,
-            mlp: SMALL.mlp,
-            value_weight: f64::from(SMALL.value_weight),
+            width: config.width,
+            blocks: config.blocks,
+            mlp: config.mlp,
+            value_weight: f64::from(config.value_weight),
             groups: start.iter().map(|v| wide(v)).collect(),
         };
         let expected = net.loss(&boards);
@@ -221,11 +239,21 @@ fn gradient_matches_reference() {
 #[test]
 #[ignore = "requires an SM80 GPU"]
 fn passes_accumulate() {
-    test_support::on_cuda(|client| {
+    accumulate(SMALL);
+}
+
+#[test]
+#[ignore = "requires an SM80 GPU"]
+fn bias_passes_accumulate() {
+    accumulate(BIASED);
+}
+
+fn accumulate(mut config: V2Config) {
+    test_support::on_cuda(move |client| {
         let mut d = Dispatch::new(&client, Size::Xl).unwrap();
-        let layout = V2Layout::new(&SMALL).unwrap();
+        let layout = V2Layout::new(&config).unwrap();
         let batch = boards(8, 3);
-        let master = d.upload(weights(11)).unwrap();
+        let master = d.upload(weights(&config, 11)).unwrap();
         let model = d.read_v2(&layout, &master).unwrap();
         let whole = d.v2_pass(&layout, &model, batch.clone(), 8.0).unwrap();
         let expected = losses(&mut d, &whole);
@@ -256,7 +284,6 @@ fn passes_accumulate() {
         // FP32 sums of the same terms in another order.
         assert!(relative <= 1e-5, "{relative}");
 
-        let mut config = SMALL;
         config.value_weight = 0.0;
         let layout = V2Layout::new(&config).unwrap();
         let pass = d.v2_pass(&layout, &model, batch, 8.0).unwrap();
@@ -372,10 +399,11 @@ fn time_passes(config: &V2Config) {
         let operations = 6000.0 * f64::from(terms) * f64::from(real(BOARDS));
         let usage = client.memory_report(MemoryScope::CurrentStream).usage();
         println!(
-            "v2 {}x{} mlp {}: {BOARDS} boards, pass {:.1} ms = {:.1} TFLOP/s, {:.0} boards/s; forward with score read {:.1} ms; in use {} reserved {} bytes",
+            "v2 {}x{} mlp {} bias {}: {BOARDS} boards, pass {:.1} ms = {:.1} TFLOP/s, {:.0} boards/s; forward with score read {:.1} ms; in use {} reserved {} bytes",
             config.width,
             config.blocks,
             config.mlp,
+            config.use_gab,
             1000.0 * seconds,
             operations / seconds / 1e12,
             f64::from(real(BOARDS)) / seconds,
@@ -396,4 +424,14 @@ fn pass_timing_1024() {
 #[ignore = "requires an SM80 GPU"]
 fn pass_timing_768() {
     time_passes(&V2Config::fallback_768());
+}
+
+// The dynamic bias's cost in time and memory; the rate leaves its products out.
+#[test]
+#[ignore = "requires an SM80 GPU"]
+fn pass_timing_1024_bias() {
+    time_passes(&V2Config {
+        use_gab: true,
+        ..V2Config::main_1024()
+    });
 }

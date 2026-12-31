@@ -1,10 +1,11 @@
+use super::gab::{Gab, gab_backward, gab_forward};
 use super::model::{V2Block, V2Layout, V2Model};
-use crate::attention::square::{attn_square, attn_square_backward};
+use crate::attention::square::{attn_square_v2, attn_square_v2_backward};
 use crate::attention::{CHANNELS, attn_shift};
 use crate::expansion::{UNITS, invalid};
 use crate::pilot::dispatch::{Dispatch, Projection, Wide, arg, grid, threads};
 use crate::pilot::model::position;
-use crate::rows::report;
+use crate::rows::{ff_skip, report};
 use crate::{KEYS, policy};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
@@ -20,6 +21,7 @@ struct Saved {
     q: TensorHandle,
     k: TensorHandle,
     v: TensorHandle,
+    gab: Option<Gab>,
     joined: TensorHandle,
     middle: TensorHandle,
     feed_inv: TensorHandle,
@@ -64,13 +66,14 @@ fn stripes(boards: usize) -> usize {
 }
 
 impl Dispatch {
-    // Y = softmax(Q Kᵀ / 8 + shift) V.
+    // Y = softmax(Q Kᵀ / 8 + shift + bias) V.
     fn v2_attention(
         &mut self,
         q: &TensorHandle,
         k: &TensorHandle,
         v: &TensorHandle,
         shift: &TensorHandle,
+        bias: Option<&TensorHandle>,
         width: usize,
     ) -> io::Result<TensorHandle> {
         let n = q.shape()[0];
@@ -78,12 +81,9 @@ impl Dispatch {
         let boards = n / KEYS.strict_mul(width);
         let cubes = heads.strict_mul(stripes(boards));
         let y = self.empty::<u16>(n)?;
-        // The kernel's NVFP4 scans, which nothing here reads.
-        let parts = boards.strict_mul(heads).strict_mul(2);
-        let peaks = self.empty::<f32>(parts)?;
-        let failures = self.empty::<u32>(parts)?;
         let bad = self.bad(cubes)?;
-        attn_square::launch(
+        // Without a bias the binding repeats Q and stays unread.
+        attn_square_v2::launch(
             &self.client,
             grid(cubes)?,
             CubeDim::new_1d(threads(UNITS)),
@@ -91,16 +91,16 @@ impl Dispatch {
             arg(k),
             arg(v),
             arg(shift),
+            arg(bias.unwrap_or(q)),
             arg(&y),
-            arg(&peaks),
-            arg(&failures),
             arg(&bad),
+            bias.is_some(),
         );
         return Ok(y);
     }
 
-    // dQ, dK and dV. The displacement gradient sums whole boards by stripe,
-    // then squares.
+    // dQ, dK and dV, and the FP32 gradient on a bias. The displacement
+    // gradient sums whole boards by stripe, then squares.
     fn v2_attention_backward(
         &mut self,
         saved: &Saved,
@@ -108,7 +108,7 @@ impl Dispatch {
         shift: &TensorHandle,
         dshift: &TensorHandle,
         width: usize,
-    ) -> io::Result<[TensorHandle; 3]> {
+    ) -> io::Result<([TensorHandle; 3], Option<TensorHandle>)> {
         let n = dy.shape()[0];
         let heads = width / CHANNELS;
         let span = KEYS.strict_mul(width);
@@ -118,11 +118,13 @@ impl Dispatch {
         let dk = self.empty::<u16>(n)?;
         let dv = self.empty::<u16>(n)?;
         let sums = self.empty::<f32>(stripes(boards).strict_mul(span))?;
-        let parts = boards.strict_mul(heads).strict_mul(6);
-        let peaks = self.empty::<f32>(parts)?;
-        let failures = self.empty::<u32>(parts)?;
+        let bias = saved.gab.as_ref().map(|gab| &gab.bias);
+        let dbias = bias
+            .map(|bias| self.empty::<f32>(bias.shape()[0]))
+            .transpose()?;
         let bad = self.bad(cubes)?;
-        attn_square_backward::launch(
+        // Without a bias both bindings repeat an input and stay unused.
+        attn_square_v2_backward::launch(
             &self.client,
             grid(cubes)?,
             CubeDim::new_1d(threads(UNITS)),
@@ -130,14 +132,15 @@ impl Dispatch {
             arg(&saved.k),
             arg(&saved.v),
             arg(shift),
+            arg(bias.unwrap_or(&saved.q)),
             arg(dy),
             arg(&dq),
             arg(&dk),
             arg(&dv),
             arg(&sums),
-            arg(&peaks),
-            arg(&failures),
+            arg(dbias.as_ref().unwrap_or(shift)),
             arg(&bad),
+            bias.is_some(),
         );
         let cells = dshift.shape()[0];
         let bad = self.bad(cells)?;
@@ -150,7 +153,7 @@ impl Dispatch {
             arg(dshift),
             arg(&bad),
         );
-        return Ok([dq, dk, dv]);
+        return Ok(([dq, dk, dv], dbias));
     }
 
     // Both gradients of one product from the BF16 gradient G of its output:
@@ -176,10 +179,7 @@ impl Dispatch {
         boards: usize,
         keep: bool,
     ) -> io::Result<Forward> {
-        if model.gab.is_some() {
-            return Err(ErrorKind::Unsupported.into());
-        }
-        let width = model.gain.shape()[0];
+        let width = model.config.width;
         let rows = boards.strict_mul(KEYS);
         let n = rows.strict_mul(width);
         let units = CubeDim::new_1d(threads(UNITS));
@@ -209,7 +209,12 @@ impl Dispatch {
             for (w, out) in [(&w.q, &q), (&w.k, &k), (&w.v, &v)] {
                 self.wide(w, &norm, &w.weight, Wide::Cast(out), false, false)?;
             }
-            let joined = self.v2_attention(&q, &k, &v, &w.shift, width)?;
+            let gab = w.gab.as_ref().zip(model.gab.as_ref());
+            let gab = gab
+                .map(|(layer, shared)| gab_forward(self, model.config, &norm, layer, shared))
+                .transpose()?;
+            let bias = gab.as_ref().map(|gab| &gab.bias);
+            let joined = self.v2_attention(&q, &k, &v, &w.shift, bias, width)?;
             let middle = self.empty::<u16>(n)?;
             let skip = Wide::Skip(&x, &middle);
             self.wide(&w.o, &joined, &w.o.weight, skip, false, false)?;
@@ -221,6 +226,7 @@ impl Dispatch {
                 q,
                 k,
                 v,
+                gab,
                 joined,
                 middle,
                 feed_inv,
@@ -327,9 +333,18 @@ impl Dispatch {
         )?;
         drop((uw, scores, duw, norm, x, dnorm, spread));
         self.sync_writes()?;
-        for ((w, dw), saved) in model.blocks.iter().zip(&grad.blocks).zip(blocks).rev() {
-            (dx, g) = self.v2_block_backward(w, dw, &saved, &dx, &g)?;
-            drop(saved);
+        // The bias projection every block shares sums from the last block to
+        // the first, which writes the slab's view.
+        let mut shared = None;
+        let blocks = model.blocks.iter().zip(&grad.blocks).zip(blocks);
+        for (l, ((w, dw), saved)) in blocks.enumerate().rev() {
+            let sum = match &grad.gab {
+                Some(last) if l > 0 => Some(self.empty::<f32>(last.shape()[0])?),
+                last => last.clone(),
+            };
+            let sums = sum.as_ref().map(|sum| (sum, shared.as_ref()));
+            (dx, g) = self.v2_block_backward(w, dw, saved, &dx, &g, sums)?;
+            shared = sum;
             self.sync_writes()?;
         }
         let w = &model.input;
@@ -355,14 +370,17 @@ impl Dispatch {
     }
 
     // From the gradient on a block's output to that on its input, each in
-    // FP32 for the residual path and in BF16 for the next product.
+    // FP32 for the residual path and in BF16 for the next product. `shared` is
+    // where the shared bias projection's gradient goes and the later blocks'
+    // sum it adds.
     fn v2_block_backward(
         &mut self,
         w: &V2Block<Projection>,
         grad: &V2Block<TensorHandle>,
-        saved: &Saved,
+        saved: Saved,
         dx: &TensorHandle,
         g: &TensorHandle,
+        shared: Option<(&TensorHandle, Option<&TensorHandle>)>,
     ) -> io::Result<(TensorHandle, TensorHandle)> {
         let n = dx.shape()[0];
         let rows = saved.inv.shape()[0];
@@ -389,7 +407,8 @@ impl Dispatch {
         let dy = self.empty::<u16>(n)?;
         self.wide_backward(&saved.joined, &w.o, &g, &grad.o, &dy)?;
         let width = w.read_gain.shape()[0];
-        let [dq, dk, dv] = self.v2_attention_backward(saved, &dy, &w.shift, &grad.shift, width)?;
+        let ([dq, dk, dv], dbias) =
+            self.v2_attention_backward(&saved, &dy, &w.shift, &grad.shift, width)?;
         let (norm, _) = self.norm(&saved.x, &w.read_gain, rows)?;
         let mut parts = Vec::new();
         for (w, g, dw) in [
@@ -400,6 +419,24 @@ impl Dispatch {
             let part = self.empty::<u16>(n)?;
             self.wide_backward(&norm, w, g, dw, &part)?;
             parts.push(part);
+        }
+        // The bias reads the same rows, so its dX joins Q's before the norm.
+        if let (Some(gab), Some(dbias), Some(dw), Some((sum, later))) =
+            (saved.gab, dbias, &grad.gab, shared)
+        {
+            let extra = gab_backward(self, gab, &dbias, dw, sum, later)?;
+            let both = self.empty::<u16>(n)?;
+            let bad = self.bad(n / UNITS)?;
+            ff_skip::launch(
+                &self.client,
+                grid(n / UNITS)?,
+                CubeDim::new_1d(threads(UNITS)),
+                arg(&parts[0]),
+                arg(&extra),
+                arg(&both),
+                arg(&bad),
+            );
+            parts[0] = both;
         }
         let g = self.empty::<u16>(n)?;
         let dx = self.join_backward(

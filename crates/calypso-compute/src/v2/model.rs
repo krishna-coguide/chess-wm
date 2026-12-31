@@ -99,9 +99,9 @@ pub(crate) struct ShapeGroup {
 }
 
 /// Where each weight lies in a flat FP32 slab; master, gradient and first
-/// moment share it. Every group starts at a multiple of 128 elements, which
-/// aligns its FP32 and BF16 views. The padding between is part of `values`
-/// and stays zero.
+/// moment share it. Every group starts at a multiple of 128 elements, CUDA's 512
+/// bytes in FP32. Matrices are whole multiples of 4,096 elements, so their
+/// BF16 views align too. The padding is part of `values` and stays zero.
 pub(crate) struct V2Layout {
     pub(super) config: V2Config,
     hidden: Vec<ShapeGroup>,
@@ -226,6 +226,7 @@ pub(crate) struct V2Block<P> {
 /// Views of one slab. The working model's matrices are BF16, a gradient's
 /// FP32; vectors are always FP32.
 pub(crate) struct V2Model<P> {
+    pub(crate) config: V2Config,
     pub(crate) policy: P,
     pub(crate) input: P,
     pub(crate) value: P,
@@ -312,6 +313,7 @@ impl Dispatch {
             })
             .collect::<io::Result<Vec<_>>>()?;
         return Ok(V2Model {
+            config: *config,
             policy: matrix(policy)?,
             input: matrix(input)?,
             value: matrix(value)?,
@@ -514,6 +516,9 @@ mod tests {
                 assert_eq!(start, end.next_multiple_of(128), "{config:?} {start}");
                 let matrix = place != Place::Vector;
                 assert_eq!(start < layout.matrices, matrix, "{config:?} {start}");
+                // CUDA aligns views to 512 bytes; matrices are viewed in BF16.
+                let elements = if matrix { 256 } else { 128 };
+                assert!(start.is_multiple_of(elements), "{config:?} {start}");
                 end = next;
             }
             assert_eq!(end.next_multiple_of(128), layout.values, "{config:?}");
