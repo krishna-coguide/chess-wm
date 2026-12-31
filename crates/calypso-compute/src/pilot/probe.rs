@@ -18,16 +18,26 @@ pub(super) const COLUMNS: &str = "probe_top1_d1,probe_top1_d4,probe_ce_d1,probe_
 // Nodes of the exact search of an argmax off a position's stored moves.
 const SEARCH_NODES: u64 = 20_000;
 // A loss of at least this many centipawns is a blunder.
-const BLUNDER: f64 = 100.0;
+pub(crate) const BLUNDER: f64 = 100.0;
 
 // One probe position: the game from the start, its legal moves and cells,
 // and the stored (legal index, score_cp) pairs, best first, in centipawns
 // for the side to move.
-pub(super) struct Position {
-    game: Game,
-    legal: Vec<(Move, usize)>,
+pub(crate) struct Position {
+    pub(crate) game: Game,
+    pub(crate) legal: Vec<(Move, usize)>,
     cells: Vec<u32>,
-    stored: Vec<(usize, f64)>,
+    pub(crate) stored: Vec<(usize, f64)>,
+}
+
+impl Position {
+    pub(crate) fn search(&self, pick: usize) -> Job {
+        return Job::Search {
+            moves: uci_moves(&self.game),
+            nodes: SEARCH_NODES,
+            mv: self.legal[pick].0.to_string(),
+        };
+    }
 }
 
 // One exit's means over the probe.
@@ -43,7 +53,7 @@ pub(super) struct Probe {
 // start, a tab and best-first pairs of a legal move and its score_cp
 // (stockfish.rs::score_cp, centipawns for the side to move); `#` lines and
 // blank lines are skipped. Err is the first bad line, from 1.
-fn read_positions(text: &str) -> Result<Vec<Position>, usize> {
+pub(crate) fn read_positions(text: &str) -> Result<Vec<Position>, usize> {
     let read = |line: &str| {
         let (moves, pairs) = line.split_once('\t')?;
         let mut game = game::initial();
@@ -130,11 +140,7 @@ pub(super) fn evaluate(
     missing.dedup();
     let jobs = missing
         .iter()
-        .map(|&(i, a)| Job::Search {
-            moves: uci_moves(&positions[i].game),
-            nodes: SEARCH_NODES,
-            mv: positions[i].legal[a].0.to_string(),
-        })
+        .map(|&(i, a)| positions[i].search(a))
         .collect::<Vec<_>>();
     for (&key, answer) in missing.iter().zip(stockfish(&jobs)?) {
         let Answer::Search { cp, mate } = answer else {

@@ -192,7 +192,7 @@ fn read_score(line: &str) -> Option<(i32, Option<i32>)> {
 /// moves for it is 2000 − 10·min(n, 50), a mate in n against it
 /// −2000 + 10·min(n, 50) (0 is mated now), else the centipawns clamped to
 /// ±1500. Mates past 50 moves count as 50 (±1500, level with the clamp).
-pub(super) fn score_cp(cp: i32, mate: Option<i32>) -> f64 {
+pub(crate) fn score_cp(cp: i32, mate: Option<i32>) -> f64 {
     let moves = |n: i32| f64::from(n.unsigned_abs().min(50));
     return match mate {
         Some(n) if n > 0 => 2000.0 - 10.0 * moves(n),

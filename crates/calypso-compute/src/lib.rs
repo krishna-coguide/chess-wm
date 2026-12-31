@@ -22,6 +22,11 @@ pub use pilot::{
     read_write_ladder, read_write_rl, read_write_run, read_write_selfplay, read_write_training,
     read_write_uci, serve_leaves,
 };
+#[cfg(feature = "cuda")]
+pub use v2::{
+    probe::{Probe as V2Probe, evaluate as evaluate_v2_probe},
+    uci::read_write_uci as read_write_v2_uci,
+};
 
 #[cfg(test)]
 mod test_support;

@@ -216,6 +216,14 @@ fn shift_rows(a: &mut Array<f32>, slots: &[f32]) -> f32 {
     return probe;
 }
 
+#[cube]
+fn dense_rows(a: &mut Array<f32>, bias: &[u16], target: usize) {
+    #[unroll]
+    for i in 0..32usize {
+        a[i] += widen(bias[target + rest(KEYS, i)]);
+    }
+}
+
 // Map heads add half their map entry, as maps::biased.
 #[cube]
 fn bias_rows(a: &mut Array<f32>, map: &[u16], base: usize, width: usize) {
@@ -266,11 +274,9 @@ fn products(
     dv: &mut [u16],
     base: usize,
     width: usize,
-    peaks: &mut [f32],
-    failures: &mut [u32],
+    scans: &mut ComptimeOption<(&mut [f32], &mut [u32])>,
     part: usize,
 ) -> f32 {
-    let stride = peaks.len() / 6;
     // All planes finished reading V. P replaces it.
     sync_cube();
     publish_rows(a, &mut stage[3 * PADDED..4 * PADDED]);
@@ -281,7 +287,7 @@ fn products(
         result[i] /= 8.0;
     }
     let mut probe = store_bf16(&result, dq, base, width);
-    scan_held(&result, peaks, failures, part, 0, stride);
+    scan(&result, scans, part, 0usize, 6usize);
     // All planes finished reading K. dS replaces it.
     sync_cube();
     publish_rows(z, &mut stage[PADDED..2 * PADDED]);
@@ -294,7 +300,7 @@ fn products(
         true,
     );
     probe += store_bf16(&result, dv, base, width);
-    scan_held(&result, peaks, failures, part, 4, stride);
+    scan(&result, scans, part, 4usize, 6usize);
     tile(
         &stage[PADDED..2 * PADDED],
         &stage[0..PADDED],
@@ -307,7 +313,7 @@ fn products(
         result[i] /= 8.0;
     }
     probe += store_bf16(&result, dk, base, width);
-    scan_held(&result, peaks, failures, part, 2, stride);
+    scan(&result, scans, part, 2usize, 6usize);
     // Every plane has read all panels before the next board lands.
     sync_cube();
     return probe;
@@ -354,10 +360,10 @@ fn store_centered(a: &Array<f32>, out: &mut [f32], target: usize) -> f32 {
 }
 
 #[cube]
-fn store_f32(values: &Array<f32>, out: &mut [f32], target: usize) {
+fn store_f32(values: &Array<f32>, out: &mut [f32], target: usize, #[comptime] width: usize) {
     #[unroll]
     for i in 0..32usize {
-        out[target + rest(WIDTH, i)] = values[i];
+        out[target + rest(width, i)] = values[i];
     }
 }
 
@@ -410,6 +416,32 @@ fn through_map(t: &mut Array<f32>, h: &[f32], base: usize, width: usize) {
         for j in 0..16usize {
             t[row * 16 + j] -= mean;
         }
+    }
+}
+
+#[cube]
+fn scan(
+    result: &Array<f32>,
+    scans: &mut ComptimeOption<(&mut [f32], &mut [u32])>,
+    part: usize,
+    #[comptime] start: usize,
+    #[comptime] fields: usize,
+) {
+    #[comptime]
+    match scans {
+        ComptimeOption::Some((peaks, failures)) => {
+            let len = peaks.len();
+            let stride = len / fields;
+            scan_held(
+                result,
+                &mut peaks[0..len],
+                &mut failures[0..len],
+                part,
+                start,
+                stride,
+            );
+        }
+        ComptimeOption::None => {}
     }
 }
 
@@ -571,6 +603,56 @@ pub(crate) fn attn_square(
     failures: &mut [u32],
     bad: &mut [u32],
 ) {
+    square(
+        q,
+        k,
+        v,
+        shift,
+        q,
+        y,
+        ComptimeOption::new_Some((peaks, failures)),
+        bad,
+        false,
+    );
+}
+
+// No packing scans. Bias and its unscaled score gradient use [board, head, query, key].
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_square_v2(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    shift: &[f32],
+    bias: &[u16],
+    y: &mut [u16],
+    bad: &mut [u32],
+    #[comptime] biased: bool,
+) {
+    square(
+        q,
+        k,
+        v,
+        shift,
+        bias,
+        y,
+        ComptimeOption::new_None(),
+        bad,
+        biased,
+    );
+}
+
+#[cube]
+fn square(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    shift: &[f32],
+    bias: &[u16],
+    y: &mut [u16],
+    mut scans: ComptimeOption<(&mut [f32], &mut [u32])>,
+    bad: &mut [u32],
+    #[comptime] biased: bool,
+) {
     let heads = shift.len() / OFFSETS;
     let width = heads * CHANNELS;
     let head = CUBE_POS % heads;
@@ -586,6 +668,11 @@ pub(crate) fn attn_square(
         let mut a = Array::<f32>::new(32usize);
         scores(q, k, v, first, width, stage.as_mut_slice(), &mut a);
         probe += shift_rows(&mut a, slots.as_slice());
+        let part = board * heads + head;
+        let target = row_base(part * KEYS * KEYS, KEYS);
+        if comptime!(biased) {
+            dense_rows(&mut a, bias, target);
+        }
         probe += softmax_rows(&mut a);
         probe += read(
             &a,
@@ -593,9 +680,8 @@ pub(crate) fn attn_square(
             y,
             row_base(first, width),
             width,
-            peaks,
-            failures,
-            board * heads + head,
+            &mut scans,
+            part,
         );
         board += stripes;
     }
@@ -633,6 +719,7 @@ pub(crate) fn attn_square_map(
     let mut probe = 0.0f32;
     let mut top = 0.0f32;
     let mut board = CUBE_POS / heads;
+    let mut scans = ComptimeOption::new_Some((peaks, failures));
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
         let base = row_base(first, width);
@@ -649,7 +736,7 @@ pub(crate) fn attn_square_map(
         }
         probe += softmax_rows(&mut a);
         let part = board * heads + head;
-        probe += read(&a, stage.as_slice(), y, base, width, peaks, failures, part);
+        probe += read(&a, stage.as_slice(), y, base, width, &mut scans, part);
         board += stripes;
     }
     if comptime!(peak) {
@@ -691,6 +778,7 @@ pub(crate) fn attn_square_route(
     let mut probe = 0.0f32;
     let mut top = 0.0f32;
     let mut board = CUBE_POS / heads;
+    let mut scans = ComptimeOption::new_Some((peaks, failures));
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
         let base = row_base(first, width);
@@ -708,10 +796,10 @@ pub(crate) fn attn_square_route(
         }
         probe += softmax_rows(&mut a);
         if biased {
-            store_f32(&a, a_bank, target);
+            store_f32(&a, a_bank, target, WIDTH);
         }
         let part = board * heads + head;
-        probe += read(&a, stage.as_slice(), y, base, width, peaks, failures, part);
+        probe += read(&a, stage.as_slice(), y, base, width, &mut scans, part);
         board += stripes;
     }
     if comptime!(peak) {
@@ -744,6 +832,7 @@ pub(crate) fn attn_square_prepare(
     table(shift, head, slots.as_mut_slice());
     let mut probe = 0.0f32;
     let mut board = CUBE_POS / heads;
+    let mut scans = ComptimeOption::new_Some((peaks, failures));
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
         let base = row_base(first, width);
@@ -755,7 +844,7 @@ pub(crate) fn attn_square_prepare(
         probe += store_bf16(&t, map, base, width);
         probe += softmax_rows(&mut a);
         let part = board * heads + head;
-        probe += read(&a, stage.as_slice(), y, base, width, peaks, failures, part);
+        probe += read(&a, stage.as_slice(), y, base, width, &mut scans, part);
         board += stripes;
     }
     report(invalid(probe), bad, UNITS);
@@ -812,16 +901,14 @@ fn read(
     y: &mut [u16],
     base: usize,
     width: usize,
-    peaks: &mut [f32],
-    failures: &mut [u32],
+    scans: &mut ComptimeOption<(&mut [f32], &mut [u32])>,
     part: usize,
 ) -> f32 {
     landed();
     let mut result = Array::<f32>::new(32usize);
     tile_held(a, &stage[2 * PADDED..3 * PADDED], &mut result);
     let probe = store_bf16(&result, y, base, width);
-    let stride = peaks.len() / 2;
-    scan_held(&result, peaks, failures, part, 0, stride);
+    scan(&result, scans, part, 0usize, 2usize);
     // Every plane has read Q, K and V before the next board lands.
     sync_cube();
     return probe;
@@ -842,6 +929,76 @@ pub(crate) fn attn_square_backward(
     peaks: &mut [f32],
     failures: &mut [u32],
     bad: &mut [u32],
+) {
+    square_backward(
+        q,
+        k,
+        v,
+        shift,
+        q,
+        dy,
+        dq,
+        dk,
+        dv,
+        parts,
+        ComptimeOption::new_Some((peaks, failures)),
+        bad,
+        ComptimeOption::new_None(),
+        false,
+    );
+}
+
+// No packing scans. Bias and its unscaled score gradient use [board, head, query, key].
+#[cube(launch, no_contraction)]
+pub(crate) fn attn_square_v2_backward(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    shift: &[f32],
+    bias: &[u16],
+    dy: &[u16],
+    dq: &mut [u16],
+    dk: &mut [u16],
+    dv: &mut [u16],
+    parts: &mut [f32],
+    d_bias: &mut [f32],
+    bad: &mut [u32],
+    #[comptime] biased: bool,
+) {
+    square_backward(
+        q,
+        k,
+        v,
+        shift,
+        bias,
+        dy,
+        dq,
+        dk,
+        dv,
+        parts,
+        ComptimeOption::new_None(),
+        bad,
+        ComptimeOption::new_Some(d_bias),
+        biased,
+    );
+}
+
+#[cube]
+fn square_backward(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    shift: &[f32],
+    bias: &[u16],
+    dy: &[u16],
+    dq: &mut [u16],
+    dk: &mut [u16],
+    dv: &mut [u16],
+    parts: &mut [f32],
+    mut scans: ComptimeOption<(&mut [f32], &mut [u32])>,
+    bad: &mut [u32],
+    mut d_bias: ComptimeOption<&mut [f32]>,
+    #[comptime] biased: bool,
 ) {
     let heads = shift.len() / OFFSETS;
     let width = heads * CHANNELS;
@@ -871,6 +1028,11 @@ pub(crate) fn attn_square_backward(
             false,
         );
         probe += shift_rows(&mut a, slots.as_slice());
+        let part = board * heads + head;
+        let target = row_base(part * KEYS * KEYS, KEYS);
+        if comptime!(biased) {
+            dense_rows(&mut a, bias, target);
+        }
         probe += softmax_rows(&mut a);
         let mut z = Array::<f32>::new(32usize);
         tile(
@@ -881,6 +1043,16 @@ pub(crate) fn attn_square_backward(
             false,
         );
         correct(&a, &mut z);
+        if comptime!(biased) {
+            #[comptime]
+            match &mut d_bias {
+                ComptimeOption::Some(out) => {
+                    let len = out.len();
+                    store_f32(&z, &mut out[0..len], target, KEYS);
+                }
+                ComptimeOption::None => {}
+            }
+        }
         #[unroll]
         for i in 0..32usize {
             total[i] += z[i];
@@ -894,9 +1066,8 @@ pub(crate) fn attn_square_backward(
             dv,
             row_base(first, width),
             width,
-            peaks,
-            failures,
-            board * heads + head,
+            &mut scans,
+            part,
         );
         board += stripes;
     }
@@ -939,6 +1110,7 @@ pub(crate) fn attn_square_prepare_backward(
         total[i] = 0.0;
     }
     let mut board = stripe;
+    let mut scans = ComptimeOption::new_Some((peaks, failures));
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
         load_reverse(q, k, dy, v, first, width, stage.as_mut_slice());
@@ -981,8 +1153,7 @@ pub(crate) fn attn_square_prepare_backward(
             dv,
             base,
             width,
-            peaks,
-            failures,
+            &mut scans,
             part,
         );
         board += stripes;
@@ -1029,6 +1200,7 @@ pub(crate) fn attn_square_map_backward(
         total[i] = 0.0;
     }
     let mut board = stripe;
+    let mut scans = ComptimeOption::new_Some((peaks, failures));
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
         let target = row_base(board * KEYS * WIDTH + head * CHANNELS % WIDTH, WIDTH);
@@ -1056,7 +1228,7 @@ pub(crate) fn attn_square_map_backward(
         );
         correct(&a, &mut z);
         if biased {
-            store_f32(&z, ds, target);
+            store_f32(&z, ds, target, WIDTH);
         }
         #[unroll]
         for i in 0..32usize {
@@ -1071,8 +1243,7 @@ pub(crate) fn attn_square_map_backward(
             dv,
             row_base(first, width),
             width,
-            peaks,
-            failures,
+            &mut scans,
             board * heads + head,
         );
         board += stripes;
@@ -1122,6 +1293,7 @@ pub(crate) fn attn_square_route_backward(
         total[i] = 0.0;
     }
     let mut board = stripe;
+    let mut scans = ComptimeOption::new_Some((peaks, failures));
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
         let target = row_base(board * KEYS * WIDTH + head * CHANNELS % WIDTH, WIDTH);
@@ -1152,7 +1324,7 @@ pub(crate) fn attn_square_route_backward(
         }
         correct(&a, &mut z);
         if biased {
-            store_f32(&z, ds, target);
+            store_f32(&z, ds, target, WIDTH);
             add_f32(&mut z, gc, target);
         }
         #[unroll]
@@ -1168,8 +1340,7 @@ pub(crate) fn attn_square_route_backward(
             dv,
             row_base(first, width),
             width,
-            peaks,
-            failures,
+            &mut scans,
             board * heads + head,
         );
         board += stripes;
@@ -1250,6 +1421,38 @@ mod tests {
             define_kernel(&prepare).unwrap(),
             define_kernel(&prepare_backward).unwrap(),
         ];
+    }
+
+    #[test]
+    fn lowers_v2_attention() {
+        use BufferIOAttr::{Dead, ReadOnly, WriteOnly};
+        for biased in [false, true] {
+            let (settings, device, target) = test_support::setup(128);
+            let forward = attn_square_v2::AttnSquareV2::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                biased,
+            );
+            let (settings, device, target) = test_support::setup(128);
+            let backward = attn_square_v2_backward::AttnSquareV2Backward::new(
+                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER,
+                BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, biased,
+            );
+            let bias = if biased { ReadOnly } else { Dead };
+            let ds = if biased { WriteOnly } else { Dead };
+            test_support::compile(
+                define_kernel(&forward).unwrap(),
+                &[
+                    ReadOnly, ReadOnly, ReadOnly, ReadOnly, bias, WriteOnly, WriteOnly,
+                ],
+            );
+            test_support::compile(
+                define_kernel(&backward).unwrap(),
+                &[
+                    ReadOnly, ReadOnly, ReadOnly, ReadOnly, bias, ReadOnly, WriteOnly, WriteOnly,
+                    WriteOnly, WriteOnly, ds, WriteOnly,
+                ],
+            );
+        }
     }
 
     #[test]
@@ -1378,5 +1581,102 @@ mod tests {
             println!("{name}");
             test_support::compile(kernel, &access);
         }
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::test_support::{self, Trial, arg, grid};
+
+    #[test]
+    #[ignore = "requires an A100 GPU"]
+    fn all_heads_and_boards_receive_unit_bias_and_gradient() {
+        const HEADS: usize = 8;
+        const D: usize = HEADS * CHANNELS;
+        const N: usize = 2 * KEYS * D;
+        test_support::on_cuda(|client| {
+            let mut trial = Trial::new(client.clone());
+            let [mut q, mut k, mut v, mut dy, mut bias] = [(); 5].map(|()| vec![0u16; N]);
+            for part in 0..2 * HEADS {
+                // A different active query on each board and head. At h8,
+                // Q.K / 8 = 1; -1 cancels it exactly, so P = 1/64.
+                let first = part / HEADS * KEYS * D + part % HEADS * CHANNELS;
+                q[first + part * D] = 0x4100;
+                dy[first + part * D] = 0x3f80;
+                k[first + 63 * D] = 0x3f80;
+                v[first + 63 * D] = 0x3f80;
+                bias[(part * KEYS + part) * KEYS + 63] = 0xbf80;
+            }
+            let [q, k, v, dy, bias] = [q, k, v, dy, bias].map(|x| trial.upload(x));
+            let shift = trial.upload(vec![0.0f32; HEADS * OFFSETS]);
+            let [y, dq, dk, dv] = [(); 4].map(|()| trial.upload(vec![0x7fc0u16; N]));
+            let ds = trial.upload(vec![f32::NAN; N]);
+            let parts = trial.upload(vec![f32::NAN; KEYS * D]);
+            let [by, bd] = [(); 2].map(|()| trial.status(HEADS, 1, 1));
+            trial.wait();
+            let units = CubeDim::new_1d(128);
+            attn_square_v2::launch(
+                &client,
+                grid(HEADS),
+                units,
+                arg(&q),
+                arg(&k),
+                arg(&v),
+                arg(&shift),
+                arg(&bias),
+                arg(&y),
+                arg(&by),
+                true,
+            );
+            attn_square_v2_backward::launch(
+                &client,
+                grid(HEADS),
+                units,
+                arg(&q),
+                arg(&k),
+                arg(&v),
+                arg(&shift),
+                arg(&bias),
+                arg(&dy),
+                arg(&dq),
+                arg(&dk),
+                arg(&dv),
+                arg(&parts),
+                arg(&ds),
+                arg(&bd),
+                true,
+            );
+            trial.check_status(false);
+            for (i, &bits) in trial.read::<u16>(&y).iter().enumerate() {
+                assert_eq!(
+                    bits,
+                    if i.is_multiple_of(CHANNELS) {
+                        0x3c80
+                    } else {
+                        0
+                    },
+                    "Y[{i}]"
+                );
+            }
+            // dY.V gives 1 at h8 only. All corrections and stripe sums are
+            // exact dyadics. The displacement gradient still interleaves heads.
+            let mut sums = vec![0.0; KEYS * D];
+            for (i, &value) in trial.read::<f32>(&ds).iter().enumerate() {
+                let part = i / (KEYS * KEYS);
+                let row = i / KEYS % KEYS;
+                let key = i % KEYS;
+                let expected = if part != row {
+                    0.0
+                } else if key == 63 {
+                    63.0 / 4096.0
+                } else {
+                    -1.0 / 4096.0
+                };
+                assert_eq!(value, expected, "dBias[{i}]");
+                sums[row * D + part % HEADS * CHANNELS + key] += expected;
+            }
+            assert_eq!(trial.read::<f32>(&parts), sums);
+        });
     }
 }
