@@ -243,7 +243,7 @@ fn pad(x: &[f32], out: &mut [u16], bad: &mut [u32]) {
 }
 
 #[cube(launch, no_contraction)]
-fn position(projected: &[f32], squares: &[f32], out: &mut [u16], bad: &mut [u32]) {
+pub(crate) fn position(projected: &[f32], squares: &[f32], out: &mut [u16], bad: &mut [u32]) {
     let i = ABSOLUTE_POS;
     store(projected[i] + squares[i % squares.len()], false, out, bad);
 }

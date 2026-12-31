@@ -1,5 +1,14 @@
 //! Calypso v2 untied Markovian 64-square BF16 transformer modules.
 
+pub(crate) mod body;
+pub(crate) mod loss;
+pub(crate) mod model;
+
+#[cfg(test)]
+mod live_tests;
+#[cfg(test)]
+mod reference;
+
 use game::v2::PolicyMode;
 
 /// Architectural and loss configuration for a Calypso v2 model.
