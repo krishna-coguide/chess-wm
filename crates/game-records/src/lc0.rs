@@ -3,8 +3,9 @@
 
 use game::v2::{self, Board, PolicyMode, RawBoard, RepeatMark, V2Batch};
 use game::{Game, Move};
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek};
 use std::path::Path;
 use std::process::{ChildStdout, Command, Stdio};
 
@@ -394,10 +395,169 @@ fn read_pipe(
     return Ok(());
 }
 
-/// Read one sorted snapshot of published `.tar` shards. Emit chunks of up to
+// LGS1 stores played moves rather than boards. Each column is a zstd
+// frame. Within a block policy exceptions are indexed by position, not game.
+fn read_block(
+    games: u32,
+    positions: u32,
+    mut columns: HashMap<String, Vec<u8>>,
+    replay: &mut Replay,
+    emit: &mut impl FnMut(Vec<PackedRecord>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut column = |name: &str| {
+        columns
+            .remove(name)
+            .map(io::Cursor::new)
+            .ok_or(ErrorKind::InvalidData)
+    };
+    let mut lengths = column("n_pos")?;
+    let mut white = column("start_w")?;
+    let mut black = column("start_b")?;
+    let mut played = column("played_idx")?;
+    let mut visits = column("visits")?;
+    let mut q = column("root_q")?;
+    let mut d = column("root_d")?;
+    let mut legal = column("n_legal")?;
+    let mut indices = column("pol_idx")?;
+    let mut exceptions = column("pol_exc")?;
+    let mut at = 0u32;
+    for _ in 0..games {
+        let plies = u16::from_le_bytes(bytes(&mut lengths)?);
+        let w = u16::from_le_bytes(bytes(&mut white)?);
+        let b = u16::from_le_bytes(bytes(&mut black)?);
+        if plies == 0 || w >= 960 || b >= 960 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        replay.start(w == 518 && b == 518)?;
+        for _ in 0..plies {
+            let [n] = bytes(&mut legal)?;
+            if u32::from_le_bytes(bytes(&mut exceptions)?) != at
+                || u16::from_le_bytes(bytes(&mut exceptions)?) != u16::from(n)
+            {
+                return Err(io::Error::other("misaligned LGS policy"));
+            }
+            let mut probabilities = [-1.0f32; POLICY];
+            for _ in 0..n {
+                let index = usize::from(u16::from_le_bytes(bytes(&mut indices)?));
+                let slot = probabilities.get_mut(index).ok_or(ErrorKind::InvalidData)?;
+                let value = f32::from_le_bytes(bytes(&mut exceptions)?);
+                if slot.to_bits() != (-1.0f32).to_bits() || (value.is_finite() && value < 0.0) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                *slot = value;
+            }
+            replay.advance(
+                &Targets {
+                    probabilities,
+                    played: usize::from(u16::from_le_bytes(bytes(&mut played)?)),
+                    visits: u32::from_le_bytes(bytes(&mut visits)?),
+                    q: f32::from_le_bytes(bytes(&mut q)?),
+                    d: f32::from_le_bytes(bytes(&mut d)?),
+                },
+                emit,
+            )?;
+            at = at.strict_add(1);
+        }
+    }
+    for mut column in [
+        lengths, white, black, played, visits, q, d, legal, indices, exceptions,
+    ] {
+        if !column.fill_buf()?.is_empty() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
+    if at != positions {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    return Ok(());
+}
+
+// Bound untrusted block allocations before starting the decompressor.
+const BLOCK_BYTES: usize = 67_108_864;
+const COLUMNS: u32 = 256;
+
+fn read_lgs(
+    mut input: File,
+    replay: &mut Replay,
+    emit: &mut impl FnMut(Vec<PackedRecord>) -> io::Result<()>,
+) -> io::Result<()> {
+    let size = input.metadata()?.len();
+    if bytes::<4>(&mut input)? != *b"LGS1" {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let json = u32::from_le_bytes(bytes(&mut input)?);
+    input.seek_relative(i64::from(json))?;
+    loop {
+        if bytes::<4>(&mut input)? != *b"LGSB" {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let games = u32::from_le_bytes(bytes(&mut input)?);
+        let positions = u32::from_le_bytes(bytes(&mut input)?);
+        let count = u32::from_le_bytes(bytes(&mut input)?);
+        if games == 0 || count > COLUMNS {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let mut budget = BLOCK_BYTES;
+        let mut stored = 0u64;
+        let headers = (0..count)
+            .map(|_| {
+                let header = bytes::<40>(&mut input)?;
+                let name = str::from_utf8(&header[..16])
+                    .map_err(io::Error::other)?
+                    .trim_end_matches('\0')
+                    .to_owned();
+                let raw = usize::try_from(u64::from_le_bytes(bytes(&mut &header[20..])?))
+                    .map_err(io::Error::other)?;
+                let compressed = u64::from_le_bytes(bytes(&mut &header[28..])?);
+                budget = budget.checked_sub(raw).ok_or(ErrorKind::InvalidData)?;
+                stored = stored
+                    .checked_add(compressed)
+                    .ok_or(ErrorKind::InvalidData)?;
+                return Ok((name, raw));
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let end = input
+            .stream_position()?
+            .checked_add(stored)
+            .ok_or(ErrorKind::InvalidData)?;
+        if end > size {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        // head reads exactly this block on a shared file offset. zstd decodes
+        // the concatenated column frames without a process per column.
+        let mut head = Command::new("head");
+        head.arg("-c")
+            .arg(stored.to_string())
+            .stdin(input.try_clone()?);
+        let mut columns = HashMap::new();
+        read_pipe(head, "zstd", |out| {
+            for (name, len) in headers {
+                let mut data = vec![0; len];
+                out.read_exact(&mut data)?;
+                if columns.insert(name, data).is_some() {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+            }
+            if !out.fill_buf()?.is_empty() {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            return Ok(());
+        })?;
+        if input.stream_position()? != end {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        read_block(games, positions, columns, replay, emit)?;
+        if end == size {
+            return Ok(());
+        }
+    }
+}
+
+/// Read one sorted snapshot of published `.tar` and `.lgs` shards. Emit chunks of up to
 /// 4,096 retained positions. Return a delivery error to stop; discard the pass
 /// on failure (chunks can precede a trailing checksum or producer failure).
-/// Requires GNU tar and gzip on PATH. Publish by rename; one consumer only.
+/// Requires GNU tar + gzip (raw) or head + zstd (LGS) on PATH.
+/// Publish by rename; one consumer only.
 pub fn read_shards(
     dir: &Path,
     config: ReadConfig,
@@ -409,27 +569,31 @@ pub fn read_shards(
     let mut paths = fs::read_dir(dir)?
         .map(|entry| {
             let entry = entry?;
-            let path = entry.path();
-            return Ok((entry.file_type()?.is_file()
-                && path.extension().is_some_and(|ext| ext == "tar"))
-            .then_some(path));
+            return Ok(entry.file_type()?.is_file().then(|| entry.path()));
         })
         .filter_map(Result::transpose)
         .collect::<io::Result<Vec<_>>>()?;
     paths.sort_unstable();
     let mut replay = Replay::new(config);
-    for path in paths {
-        let mut tar = Command::new("tar");
-        tar.args(["-xOf", "-", "--wildcards", "*.gz"])
-            .stdin(File::open(&path)?);
-        read_pipe(tar, "gzip", |input| read_raw(input, &mut replay, &mut emit))?;
+    paths.into_iter().try_for_each(|path| -> io::Result<()> {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("lgs") => read_lgs(File::open(&path)?, &mut replay, &mut emit)?,
+            Some("tar") => {
+                let mut tar = Command::new("tar");
+                tar.args(["-xOf", "-", "--wildcards", "*.gz"])
+                    .stdin(File::open(&path)?);
+                read_pipe(tar, "gzip", |input| read_raw(input, &mut replay, &mut emit))?;
+            }
+            _ => return Ok(()),
+        }
         if !replay.chunk.is_empty() {
             emit(std::mem::take(&mut replay.chunk))?;
         }
         if config.delete_consumed {
             fs::remove_file(path)?;
         }
-    }
+        return Ok(());
+    })?;
     return Ok(replay.stats);
 }
 
@@ -517,6 +681,41 @@ mod tests {
         assert!(read_raw(&mut &row[..], &mut replay, &mut |_| Ok(())).is_err());
         assert_eq!(wdl(f32::INFINITY, 0.0), None);
         assert_eq!(wdl(1.0, 1.0), Some([1.0 / 3.0, 2.0 / 3.0, 0.0]));
+    }
+
+    #[test]
+    fn lgs_policy_alignment() {
+        // A skipped Chess960 start still consumes its policy before the standard game.
+        let row = initial_row();
+        let mut indices = Vec::new();
+        let mut exceptions = vec![0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 20, 0];
+        let (words, _) = row[8..7440].as_chunks::<4>();
+        for (i, &word) in words.iter().enumerate() {
+            if f32::from_le_bytes(word) >= 0.0 {
+                indices.extend(u16::try_from(i).unwrap().to_le_bytes());
+                exceptions.extend(word);
+            }
+        }
+        let columns = HashMap::from([
+            ("n_pos".to_owned(), vec![1, 0, 1, 0]),
+            ("start_w".to_owned(), vec![6, 2, 6, 2]),
+            ("start_b".to_owned(), vec![0, 0, 6, 2]),
+            ("played_idx".to_owned(), row[8344..8346].repeat(2)),
+            ("visits".to_owned(), row[8340..8344].repeat(2)),
+            ("root_q".to_owned(), row[8280..8284].repeat(2)),
+            ("root_d".to_owned(), row[8288..8292].repeat(2)),
+            ("n_legal".to_owned(), vec![0, 20]),
+            ("pol_idx".to_owned(), indices),
+            ("pol_exc".to_owned(), exceptions),
+        ]);
+        let mut run = replay(PolicyMode::Visits);
+        let mut bad = columns.clone();
+        bad.get_mut("pol_exc").unwrap()[6] = 0;
+        assert!(read_block(2, 2, bad, &mut run, &mut |_| Ok(())).is_err());
+        let mut run = replay(PolicyMode::Visits);
+        read_block(2, 2, columns, &mut run, &mut |_| Ok(())).unwrap();
+        assert_eq!((run.stats.variants, run.stats.checked), (1, 1));
+        assert_eq!(run.chunk[0].wdl, [0.625, 0.25, 0.125]);
     }
 
     #[test]
