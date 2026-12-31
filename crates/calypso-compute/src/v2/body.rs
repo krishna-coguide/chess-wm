@@ -99,7 +99,7 @@ impl Dispatch {
         return Ok(y);
     }
 
-    // dQ, dK and dV, and the FP32 gradient on a bias. The displacement
+    // dQ, dK and dV, and the BF16 gradient on a bias. The displacement
     // gradient sums whole boards by stripe, then squares.
     fn v2_attention_backward(
         &mut self,
@@ -120,7 +120,7 @@ impl Dispatch {
         let sums = self.empty::<f32>(stripes(boards).strict_mul(span))?;
         let bias = saved.gab.as_ref().map(|gab| &gab.bias);
         let dbias = bias
-            .map(|bias| self.empty::<f32>(bias.shape()[0]))
+            .map(|bias| self.empty::<u16>(bias.shape()[0]))
             .transpose()?;
         let bad = self.bad(cubes)?;
         // Without a bias both bindings repeat an input and stay unused.
@@ -138,7 +138,7 @@ impl Dispatch {
             arg(&dk),
             arg(&dv),
             arg(&sums),
-            arg(dbias.as_ref().unwrap_or(shift)),
+            arg(dbias.as_ref().unwrap_or(&saved.q)),
             arg(&bad),
             bias.is_some(),
         );

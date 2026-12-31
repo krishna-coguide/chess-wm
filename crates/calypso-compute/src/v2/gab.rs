@@ -256,14 +256,13 @@ pub(crate) fn gab_backward(
 ) -> io::Result<TensorHandle> {
     let [compression, reduce, expand] = gradients;
     let width = saved.width;
-    let g = d.cast(d_bias)?;
     let local = if previous.is_some() {
         d.empty::<f32>(CELLS.strict_mul(HIDDEN))?
     } else {
         d_shared.clone()
     };
     let dh = d.empty::<u16>(saved.heads.shape()[0])?;
-    d.wide_backward(&saved.heads, &saved.shared, &g, &local, &dh)?;
+    d.wide_backward(&saved.heads, &saved.shared, d_bias, &local, &dh)?;
     if let Some(previous) = previous {
         d.write(d_shared);
         d.add(previous, &local, d_shared)?;
@@ -374,9 +373,9 @@ mod live_tests {
             expand[0] = narrow(1.0);
             expand[HIDDEN * HIDDEN] = narrow(2.0);
             let layer = [compress, reduce, expand].map(|w| d.upload(w).unwrap());
-            let mut g = vec![0.0f32; 2 * CELLS];
-            g[0] = 1.0;
-            g[CELLS] = 1.0;
+            let mut g = vec![0u16; 2 * CELLS];
+            g[0] = narrow(1.0);
+            g[CELLS] = narrow(1.0);
             let g = d.upload(g).unwrap();
             let forward = |d: &mut Dispatch, x0, w0| {
                 let mut x = vec![0u16; KEYS * 128];

@@ -961,7 +961,7 @@ pub(crate) fn attn_square_v2_backward(
     dk: &mut [u16],
     dv: &mut [u16],
     parts: &mut [f32],
-    d_bias: &mut [f32],
+    d_bias: &mut [u16],
     bad: &mut [u32],
     #[comptime] biased: bool,
 ) {
@@ -997,7 +997,7 @@ fn square_backward(
     parts: &mut [f32],
     mut scans: ComptimeOption<(&mut [f32], &mut [u32])>,
     bad: &mut [u32],
-    mut d_bias: ComptimeOption<&mut [f32]>,
+    mut d_bias: ComptimeOption<&mut [u16]>,
     #[comptime] biased: bool,
 ) {
     let heads = shift.len() / OFFSETS;
@@ -1048,7 +1048,7 @@ fn square_backward(
             match &mut d_bias {
                 ComptimeOption::Some(out) => {
                     let len = out.len();
-                    store_f32(&z, &mut out[0..len], target, KEYS);
+                    probe += store_bf16(&z, &mut out[0..len], target, KEYS);
                 }
                 ComptimeOption::None => {}
             }
@@ -1611,7 +1611,7 @@ mod live_tests {
             let [q, k, v, dy, bias] = [q, k, v, dy, bias].map(|x| trial.upload(x));
             let shift = trial.upload(vec![0.0f32; HEADS * OFFSETS]);
             let [y, dq, dk, dv] = [(); 4].map(|()| trial.upload(vec![0x7fc0u16; N]));
-            let ds = trial.upload(vec![f32::NAN; N]);
+            let ds = trial.upload(vec![0x7fc0u16; N]);
             let parts = trial.upload(vec![f32::NAN; KEYS * D]);
             let [by, bd] = [(); 2].map(|()| trial.status(HEADS, 1, 1));
             trial.wait();
@@ -1662,7 +1662,8 @@ mod live_tests {
             // dY.V gives 1 at h8 only. All corrections and stripe sums are
             // exact dyadics. The displacement gradient still interleaves heads.
             let mut sums = vec![0.0; KEYS * D];
-            for (i, &value) in trial.read::<f32>(&ds).iter().enumerate() {
+            for (i, &bits) in trial.read::<u16>(&ds).iter().enumerate() {
+                let value = f32::from_bits(u32::from(bits) << 16);
                 let part = i / (KEYS * KEYS);
                 let row = i / KEYS % KEYS;
                 let key = i % KEYS;
