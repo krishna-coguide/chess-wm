@@ -13,8 +13,8 @@ use game::MOVE_COUNT;
 use game::v2::{BOARD_BF16_LEN, V2Batch};
 use std::io::{self, ErrorKind};
 
-// What one block keeps for its reverse. The normalized rows and the BF16
-// activation are rebuilt; Z stays in FP32.
+// What one block keeps for its reverse. The BF16 activation is rebuilt, as
+// are the normalized rows, except those the bias kept. Z stays in FP32.
 struct Saved {
     x: TensorHandle,
     inv: TensorHandle,
@@ -409,7 +409,10 @@ impl Dispatch {
         let width = w.read_gain.shape()[0];
         let ([dq, dk, dv], dbias) =
             self.v2_attention_backward(&saved, &dy, &w.shift, &grad.shift, width)?;
-        let (norm, _) = self.norm(&saved.x, &w.read_gain, rows)?;
+        let norm = match &saved.gab {
+            Some(gab) => gab.x.clone(),
+            None => self.norm(&saved.x, &w.read_gain, rows)?.0,
+        };
         let mut parts = Vec::new();
         for (w, g, dw) in [
             (&w.q, &dq, &grad.q),

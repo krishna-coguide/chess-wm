@@ -164,7 +164,8 @@ fn compression_gradient(
 pub(crate) struct Gab {
     pub(crate) bias: TensorHandle,
     width: usize,
-    x: TensorHandle,
+    // The normalized rows it read.
+    pub(super) x: TensorHandle,
     compression: TensorHandle,
     reduce: Projection,
     expand: Projection,
