@@ -2,6 +2,7 @@
 
 use game::v2::PolicyMode;
 
+pub(crate) mod gab;
 pub(crate) mod probe;
 pub(crate) mod uci;
 
