@@ -1,6 +1,7 @@
 //! Select and replay private whole-game records (docs/calypso/learning.md, What a game teaches).
 
 mod archive;
+pub mod lc0;
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
