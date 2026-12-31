@@ -192,7 +192,7 @@ pub(crate) struct Model<P> {
 
 // Midpoints of 2^23 equal intervals on [-1,1]. A lookup vector has no fan-in.
 #[cube]
-fn uniform(word: u32, fan: f32) -> f32 {
+pub(crate) fn uniform(word: u32, fan: f32) -> f32 {
     let u = f32::from_bits(0x3f80_0000 | (word >> 9));
     let radius = if fan > 0.0 {
         (3.0f32 / fan).sqrt()

@@ -327,7 +327,7 @@ impl Dispatch {
 
     // Read all folded evidence together with the FP32 results for this phase.
     // Even a veto must consume the entire batch and check every record's shape.
-    pub(super) fn read_phase(&mut self, values: &[TensorHandle]) -> io::Result<Option<Vec<f32>>> {
+    pub(crate) fn read_phase(&mut self, values: &[TensorHandle]) -> io::Result<Option<Vec<f32>>> {
         let result = self.read_checked(values);
         self.totals.clear();
         return result;
@@ -477,7 +477,7 @@ impl<'a> Wide<'a> {
 pub(crate) struct Projection {
     i: usize,
     pub(super) o: usize,
-    pub(super) weight: TensorHandle,
+    pub(crate) weight: TensorHandle,
     native: Option<(u32, TensorHandle, [Pack; 2])>,
 }
 
@@ -631,22 +631,12 @@ impl Dispatch {
         o: usize,
         native: Option<u32>,
     ) -> io::Result<Projection> {
-        let (d, h, ..) = self.size.shape();
+        let (d, ..) = self.size.shape();
         let ff = d.strict_mul(2);
-        let time_ff = h.strict_mul(2);
-        let board = [(d, d), (d, ff), (ff, d)].contains(&(i, o));
-        if !board
-            && (native.is_some()
-                || ![
-                    (64, d),
-                    (h, h),
-                    (h, d),
-                    (d, h),
-                    (h, time_ff),
-                    (time_ff, h),
-                    (d, crate::policy::WIDTH),
-                ]
-                .contains(&(i, o)))
+        // The staged products take 64-square dW tiles and 128-column Y tiles.
+        if !i.is_multiple_of(64)
+            || !o.is_multiple_of(128)
+            || (native.is_some() && ![(d, d), (d, ff), (ff, d)].contains(&(i, o)))
         {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -1362,8 +1352,7 @@ impl Dispatch {
         rows: usize,
     ) -> io::Result<(TensorHandle, TensorHandle)> {
         let width = gain.shape()[0];
-        let (d, h, ..) = self.size.shape();
-        if ![d, h].contains(&width) || rows == 0 || rows > 64 * BATCH_ROOTS {
+        if !width.is_multiple_of(UNITS) || rows == 0 || rows > 64 * BATCH_ROOTS {
             return Err(ErrorKind::InvalidInput.into());
         }
         let n = rows.strict_mul(width);
@@ -1613,10 +1602,7 @@ impl Dispatch {
         down: &Projection,
         rows: usize,
     ) -> io::Result<(TensorHandle, TensorHandle, TensorHandle)> {
-        if up.o != up.i.strict_mul(2)
-            || (down.i, down.o) != (up.o, up.i)
-            || up.native.is_some() != down.native.is_some()
-        {
+        if (down.i, down.o) != (up.o, up.i) || up.native.is_some() != down.native.is_some() {
             return Err(ErrorKind::InvalidInput.into());
         }
         let (normalized, inv, prior) = self.norm_for(x, gain, rows, up, false)?;

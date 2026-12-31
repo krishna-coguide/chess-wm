@@ -1,9 +1,9 @@
 mod block;
 mod checkpoint;
-mod dispatch;
+pub(crate) mod dispatch;
 mod ladder;
 mod learn;
-mod model;
+pub(crate) mod model;
 mod norms;
 pub(crate) mod probe;
 mod remote;
