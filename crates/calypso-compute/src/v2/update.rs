@@ -1,16 +1,21 @@
-//! One optimizer step split over the GPUs: Muon on each rank's own matrices,
-//! AdamW for the tail on rank 0, then one sum that gives every rank the whole.
+//! One optimizer step split over the GPUs. Each rank gets the summed gradient
+//! of its own share only, updates that, and then all exchange their shares.
 
 use super::model::{V2Checkpoint, V2Layout};
-use super::train::Rank;
+use super::train::{Rank, Report};
 use crate::expansion::UNITS;
-use crate::pilot::dispatch::{Dispatch, arg, grid, threads, zero};
+use crate::pilot::dispatch::{Dispatch, arg, grid, threads};
 use crate::policy;
+use cubecl::client::Exchange;
 use cubecl::prelude::*;
+use cubecl::server::{ReduceOperation, Reduction};
 use cubecl::std::tensor::TensorHandle;
 use std::f64::consts::PI;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::ops::Range;
+
+// The tail is owned, and its squares are summed, in blocks of this many values.
+const BLOCK: usize = 1 << 16;
 
 // Rank `rank`'s matrices of a group: contiguous, and empty on some ranks
 // when there are fewer matrices than ranks.
@@ -19,37 +24,111 @@ fn share(count: usize, rank: usize, ranks: usize) -> Range<usize> {
     return edge(rank)..edge(rank.strict_add(1));
 }
 
-// [start, length] of every hidden matrix, then of the tail.
-fn spans(layout: &V2Layout) -> io::Result<Vec<u32>> {
-    let tail = layout.tail_range();
-    let matrices = layout.hidden_groups().iter().flat_map(|group| {
-        let n = group.i.strict_mul(group.o);
-        (0..group.count).flat_map(move |m| [group.start.strict_add(m.strict_mul(n)), n])
-    });
-    return matrices
-        .chain([tail.start, tail.len()])
+// Who updates what. A collective takes equal chunks, so the largest share sets
+// the traffic of all.
+struct Shares {
+    // Every hidden matrix, then the tail in blocks. They don't depend on the
+    // number of ranks, so neither do their FP32 squares.
+    pieces: Vec<Range<usize>>,
+    owners: Vec<usize>,
+    // Of each rank in slab order, neighbours joined, as they lie in its chunk.
+    ranges: Vec<Vec<Range<usize>>>,
+    // Each rank's part of the tail, empty on some.
+    tails: Vec<Range<usize>>,
+}
+
+impl Shares {
+    fn new(layout: &V2Layout, ranks: usize) -> Self {
+        let mut pieces = Vec::new();
+        let mut owners = Vec::new();
+        let mut loads = vec![0usize; ranks];
+        for group in layout.hidden_groups() {
+            let n = group.i.strict_mul(group.o);
+            for (rank, load) in loads.iter_mut().enumerate() {
+                for m in share(group.count, rank, ranks) {
+                    let start = group.start.strict_add(m.strict_mul(n));
+                    pieces.push(start..start.strict_add(n));
+                    owners.push(rank);
+                    *load = load.strict_add(n);
+                }
+            }
+        }
+        // Whole matrices leave the ranks uneven, and the tail levels them: a
+        // rank takes blocks while it is below the mean.
+        let mean = layout.values.div_ceil(ranks);
+        let tail = layout.tail_range();
+        let mut tails = vec![tail.start..tail.start; ranks];
+        let mut rank = 0;
+        for start in tail.clone().step_by(BLOCK) {
+            while loads[rank] >= mean {
+                rank = rank.strict_add(1);
+            }
+            let end = start.strict_add(BLOCK).min(tail.end);
+            if tails[rank].is_empty() {
+                tails[rank].start = start;
+            }
+            tails[rank].end = end;
+            loads[rank] = loads[rank].strict_add(end.strict_sub(start));
+            pieces.push(start..end);
+            owners.push(rank);
+        }
+        let ranges = (0..ranks).map(|rank| {
+            let own = pieces.iter().zip(&owners).filter(|(_, o)| **o == rank);
+            let mut ranges = Vec::<Range<usize>>::new();
+            for (piece, _) in own {
+                match ranges.last_mut() {
+                    Some(last) if last.end == piece.start => last.end = piece.end,
+                    _ => ranges.push(piece.clone()),
+                }
+            }
+            ranges
+        });
+        return Self {
+            ranges: ranges.collect(),
+            pieces,
+            owners,
+            tails,
+        };
+    }
+
+    // Where element `at` of the slab lies in the chunk of the rank that owns it.
+    fn position(&self, rank: usize, at: usize) -> io::Result<usize> {
+        let mut start = 0usize;
+        for range in &self.ranges[rank] {
+            if range.contains(&at) {
+                return Ok(start.strict_add(at.strict_sub(range.start)));
+            }
+            start = start.strict_add(range.len());
+        }
+        return Err(ErrorKind::InvalidInput.into());
+    }
+
+    // The indices of a rank's pieces.
+    fn owned(&self, rank: usize) -> Vec<usize> {
+        let owners = (0..).zip(&self.owners);
+        return owners
+            .filter_map(|(i, &owner)| (owner == rank).then_some(i))
+            .collect();
+    }
+}
+
+fn chunk(ranges: &[Vec<Range<usize>>]) -> usize {
+    let sizes = ranges.iter().map(|own| own.iter().map(Range::len).sum());
+    return sizes.max().unwrap_or(0);
+}
+
+// [start, length] pairs as the kernels read them.
+fn words(spans: impl Iterator<Item = [usize; 2]>) -> io::Result<Vec<u32>> {
+    return spans
+        .flatten()
         .map(|x| u32::try_from(x).map_err(io::Error::other))
         .collect();
 }
 
-// The ranges of the slab that other ranks update. Rank 0 owns the tail.
-fn others(layout: &V2Layout, rank: usize, ranks: usize) -> Vec<Range<usize>> {
-    let hidden = layout.hidden_groups().iter().map(|group| {
-        let n = group.i.strict_mul(group.o);
-        let own = share(group.count, rank, ranks);
-        let at = |m: usize| group.start.strict_add(m.strict_mul(n));
-        at(own.start)..at(own.end)
-    });
-    let tail = (rank == 0).then(|| layout.tail_range());
-    let mut others = Vec::new();
-    let mut at = 0;
-    for own in hidden.chain(tail).filter(|own| !own.is_empty()) {
-        others.push(at..own.start);
-        at = own.end;
-    }
-    others.push(at..layout.values);
-    others.retain(|range| !range.is_empty());
-    return others;
+// How many values of a rank's part of the tail belong to the policy matrix,
+// which opens the whole tail and ends at `end`.
+fn policy_part(end: usize, tail: &Range<usize>) -> usize {
+    return end.saturating_sub(tail.start).min(tail.len());
 }
 
 // Rates of the hidden matrices, the policy matrix and all other values. The
@@ -92,7 +171,10 @@ impl Schedule {
 // One rank's copy on its GPU. The master is whole on every rank; a moment is
 // current only on the rank that owns it, until `gather`.
 pub(crate) struct State {
+    shares: Shares,
+    // This rank's pieces in its gradient chunk, and its matrices in the slab.
     spans: TensorHandle,
+    matrices: Option<TensorHandle>,
     pub(crate) master: TensorHandle,
     first: TensorHandle,
     second: TensorHandle,
@@ -104,10 +186,26 @@ impl State {
     pub(crate) fn new(
         d: &mut Dispatch,
         layout: &V2Layout,
+        rank: &Rank,
         saved: V2Checkpoint,
     ) -> io::Result<Self> {
+        let shares = Shares::new(layout, rank.ranks);
+        let own = shares.owned(rank.index).into_iter();
+        let own = own.map(|i| shares.pieces[i].clone()).collect::<Vec<_>>();
+        let spans = own.iter().map(|piece| {
+            let start = shares.position(rank.index, piece.start)?;
+            Ok([start, piece.len()])
+        });
+        let spans = spans.collect::<io::Result<Vec<_>>>()?;
+        let tail = layout.tail_range().start;
+        let matrices = own.iter().filter(|piece| piece.start < tail);
+        let matrices = words(matrices.map(|piece| [piece.start, piece.len()]))?;
         return Ok(Self {
-            spans: d.upload(spans(layout)?)?,
+            spans: d.upload(words(spans.into_iter())?)?,
+            matrices: (!matrices.is_empty())
+                .then(|| d.upload(matrices))
+                .transpose()?,
+            shares,
             master: d.upload(saved.master)?,
             first: d.upload(saved.first)?,
             second: d.upload(saved.second)?,
@@ -116,31 +214,70 @@ impl State {
         });
     }
 
-    // The ordered squared norm of the whole gradient.
-    pub(crate) fn norm(
+    // This rank's chunk of the gradient summed over the ranks.
+    pub(crate) fn scatter(
         &self,
         d: &mut Dispatch,
-        gradient: &TensorHandle,
+        rank: &Rank,
+        gradient: TensorHandle,
     ) -> io::Result<TensorHandle> {
-        return Ok(d.gradient_norm(&self.spans, gradient)?.1);
+        // One rank owns every range in slab order: its chunk is the slab.
+        if rank.ranks == 1 {
+            return Ok(gradient);
+        }
+        let n = chunk(&self.shares.ranges);
+        let packed = d.empty::<f32>(n.strict_mul(rank.ranks))?;
+        for (at, ranges) in (0..).step_by(n).zip(&self.shares.ranges) {
+            pack(d, &gradient, ranges, &packed, at)?;
+        }
+        let own = d.empty::<f32>(n)?;
+        let sum = Exchange::ReduceScatter(Reduction {
+            dtype: f32::cube_type(),
+            op: ReduceOperation::Sum,
+        });
+        rank.exchange(d, sum, &packed, &own, Report::default())?;
+        return Ok(own);
     }
 
-    // Applies step `step`, the same on every rank, and returns the drift of
-    // each hidden matrix. A failure leaves the state unusable.
+    // The squared norm of each piece, 0 for those of other ranks, or None if
+    // one of this rank's is nonfinite.
+    pub(crate) fn squares(
+        &self,
+        d: &mut Dispatch,
+        rank: &Rank,
+        gradient: &TensorHandle,
+    ) -> io::Result<Option<Vec<f64>>> {
+        let own = d.squares(gradient, &self.spans)?;
+        let own = d.read_phase(&[own])?;
+        return Ok(own.map(|own| {
+            let mut squares = vec![0.0; self.shares.pieces.len()];
+            for (i, square) in self.shares.owned(rank.index).into_iter().zip(own) {
+                squares[i] = f64::from(square);
+            }
+            squares
+        }));
+    }
+
+    // Applies step `step` to this rank's share, from its chunk of the gradient
+    // and the squared norm `total` of the whole, then makes the master whole
+    // again. Returns the largest drift of a matrix on any rank. A failure
+    // leaves the state unusable.
     pub(crate) fn update(
         &self,
         d: &mut Dispatch,
         layout: &V2Layout,
         rank: &Rank,
         gradient: &TensorHandle,
-        total: &TensorHandle,
+        total: f32,
         step: u32,
         [hidden, policy, other]: [f32; 3],
-    ) -> io::Result<TensorHandle> {
-        let matrices = layout.hidden_groups().iter().map(|group| group.count);
-        let matrices = matrices.sum::<usize>();
-        let spans = d.view::<u32>(&self.spans, 0, matrices.strict_mul(2))?;
-        let radius = d.squares(&self.master, &spans)?;
+    ) -> io::Result<f32> {
+        let total = d.upload(vec![total])?;
+        let radius = self
+            .matrices
+            .as_ref()
+            .map(|spans| d.squares(&self.master, spans))
+            .transpose()?;
         for group in layout.hidden_groups() {
             let own = share(group.count, rank.index, rank.ranks);
             if own.is_empty() {
@@ -149,37 +286,44 @@ impl State {
             let n = group.i.strict_mul(group.o);
             let start = group.start.strict_add(own.start.strict_mul(n));
             let len = own.len().strict_mul(n);
-            let g = d.view::<f32>(gradient, start, len)?;
+            let at = self.shares.position(rank.index, start)?;
+            let g = d.view::<f32>(gradient, at, len)?;
             let m = d.view::<f32>(&self.first, start, len)?;
             let w = d.view::<f32>(&self.master, start, len)?;
             let shape = (group.i, group.o, own.len());
             // On the sphere decay is a first-order no-op (HyperP, arXiv 2603.28743).
-            d.muon([&g, &m, &w], total, shape, hidden, 0.0)?;
+            d.muon([&g, &m, &w], &total, shape, hidden, 0.0)?;
             // Frees this shape's products before the next shape needs its own.
             d.sync_writes()?;
         }
-        if rank.index == 0 {
-            let tail = layout.tail_range();
-            let g = d.view::<f32>(gradient, tail.start, tail.len())?;
+        let tail = &self.shares.tails[rank.index];
+        if !tail.is_empty() {
+            let first = layout.tail_range().start;
+            let at = self.shares.position(rank.index, tail.start)?;
+            let g = d.view::<f32>(gradient, at, tail.len())?;
             let m = d.view::<f32>(&self.first, tail.start, tail.len())?;
+            let v = d.view::<f32>(&self.second, tail.start.strict_sub(first), tail.len())?;
             let w = d.view::<f32>(&self.master, tail.start, tail.len())?;
-            let width = layout.config.width.strict_mul(policy::WIDTH);
+            let end = first.strict_add(layout.config.width.strict_mul(policy::WIDTH));
+            let n = policy_part(end, tail);
             let rates = [policy, other, other];
-            let values = [&g, &m, &self.second, &w];
-            d.adam(values, total, step, width, [0, 0], rates)?;
+            d.adam([&g, &m, &v, &w], &total, step, n, [0, 0], rates)?;
+            d.sync_writes()?;
         }
-        // Checked before the sum carries a failure to every copy.
-        d.read_totals()?;
-        merge(
-            d,
-            rank,
-            &self.master,
-            &others(layout, rank.index, rank.ranks),
-        )?;
-        // Only the merged master has every matrix's new norm.
-        let drift = d.zeros(matrices)?;
-        d.sphere(&self.master, &spans, &radius, &drift)?;
-        return Ok(drift);
+        let mut drifts = Vec::new();
+        if let Some((spans, radius)) = self.matrices.as_ref().zip(radius) {
+            let drift = d.zeros(radius.shape()[0])?;
+            d.sphere(&self.master, spans, &radius, &drift)?;
+            drifts.push(drift);
+        }
+        // Checked before the exchange carries a failure to every copy.
+        let drifts = d.read_phase(&drifts)?.ok_or(ErrorKind::InvalidData)?;
+        let report = Report {
+            drift: drifts.into_iter().fold(0.0, f32::max),
+            ..Report::default()
+        };
+        let report = unite(d, rank, &self.master, &self.shares.ranges, report)?;
+        return Ok(report.drift);
     }
 
     // Makes the moments whole on every rank, as a save needs them.
@@ -189,14 +333,16 @@ impl State {
         layout: &V2Layout,
         rank: &Rank,
     ) -> io::Result<()> {
-        merge(
-            d,
-            rank,
-            &self.first,
-            &others(layout, rank.index, rank.ranks),
-        )?;
-        let tail = (rank.index != 0).then_some(0..layout.tail_range().len());
-        return merge(d, rank, &self.second, tail.as_slice());
+        unite(d, rank, &self.first, &self.shares.ranges, Report::default())?;
+        let first = layout.tail_range().start;
+        let tails = self.shares.tails.iter().map(|tail| {
+            let [start, end] = [tail.start, tail.end].map(|x| x.strict_sub(first));
+            let own = (start < end).then_some(start..end);
+            own.into_iter().collect()
+        });
+        let tails = tails.collect::<Vec<_>>();
+        unite(d, rank, &self.second, &tails, Report::default())?;
+        return Ok(());
     }
 
     // The gathered state, on the host.
@@ -212,25 +358,106 @@ impl State {
     }
 }
 
-// Every range has one owner, so a sum of zeros and its values is exact in any
-// order. Zeros are written, not multiplied in: a stale NaN must not survive.
-fn merge(
+#[cube(launch, no_contraction)]
+fn copy(input: &[f32], out: &mut [f32]) {
+    let i = ABSOLUTE_POS;
+    if i < out.len() {
+        out[i] = input[i];
+    }
+}
+
+fn copy_range(
+    d: &mut Dispatch,
+    from: (&TensorHandle, usize),
+    to: (&TensorHandle, usize),
+    n: usize,
+) -> io::Result<()> {
+    let input = d.view::<f32>(from.0, from.1, n)?;
+    let out = d.view::<f32>(to.0, to.1, n)?;
+    d.write(&out);
+    copy::launch(
+        &d.client,
+        grid(n.div_ceil(UNITS))?,
+        CubeDim::new_1d(threads(UNITS)),
+        arg(&input),
+        arg(&out),
+    );
+    return Ok(());
+}
+
+// Lays `ranges` of `values` one after another from element `at` of `packed`.
+fn pack(
+    d: &mut Dispatch,
+    values: &TensorHandle,
+    ranges: &[Range<usize>],
+    packed: &TensorHandle,
+    mut at: usize,
+) -> io::Result<()> {
+    for range in ranges {
+        copy_range(d, (values, range.start), (packed, at), range.len())?;
+        at = at.strict_add(range.len());
+    }
+    return Ok(());
+}
+
+// Gives every rank the ranges of `values` that the others own, and joins their
+// reports. What a rank doesn't own is overwritten and never read. Only copies:
+// any number of ranks ends with the same bits. The padding behind a short
+// share stays in the chunks.
+fn unite(
     d: &mut Dispatch,
     rank: &Rank,
     values: &TensorHandle,
-    others: &[Range<usize>],
-) -> io::Result<()> {
-    for range in others {
-        let view = d.view::<f32>(values, range.start, range.len())?;
-        d.write(&view);
-        zero::launch(
-            &d.client,
-            grid(range.len().div_ceil(UNITS))?,
-            CubeDim::new_1d(threads(UNITS)),
-            arg(&view),
-        );
+    ranges: &[Vec<Range<usize>>],
+    report: Report,
+) -> io::Result<Report> {
+    if rank.ranks == 1 {
+        return Ok(report);
     }
-    return rank.all_reduce(d, values);
+    let n = chunk(ranges);
+    let own = d.empty::<f32>(n)?;
+    pack(d, values, &ranges[rank.index], &own, 0)?;
+    let all = d.empty::<f32>(n.strict_mul(rank.ranks))?;
+    let report = rank.exchange(d, Exchange::AllGather, &own, &all, report)?;
+    for (index, (start, ranges)) in (0..).step_by(n).zip(ranges).enumerate() {
+        let mut at = start;
+        for range in ranges.iter().filter(|_| index != rank.index) {
+            copy_range(d, (&all, at), (values, range.start), range.len())?;
+            at = at.strict_add(range.len());
+        }
+    }
+    d.sync_writes()?;
+    return Ok(report);
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+
+    impl State {
+        // NaN in every moment that another rank owns.
+        pub(crate) fn poison(
+            &mut self,
+            d: &mut Dispatch,
+            layout: &V2Layout,
+            rank: &Rank,
+        ) -> io::Result<()> {
+            let mut first = vec![f32::NAN; layout.values];
+            let saved = d.read_values(&self.first)?;
+            for range in &self.shares.ranges[rank.index] {
+                first[range.clone()].copy_from_slice(&saved[range.clone()]);
+            }
+            let start = layout.tail_range().start;
+            let own = &self.shares.tails[rank.index];
+            let own = own.start - start..own.end - start;
+            let mut second = vec![f32::NAN; layout.tail_range().len()];
+            let saved = d.read_values(&self.second)?;
+            second[own.clone()].copy_from_slice(&saved[own]);
+            self.first = d.upload(first)?;
+            self.second = d.upload(second)?;
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -240,25 +467,91 @@ mod tests {
 
     #[test]
     fn every_value_has_one_owner() {
-        let config = V2Config {
+        let main = V2Config::main_1024();
+        let gab = V2Config {
+            use_gab: true,
+            ..main
+        };
+        // Two matrices of the rarer shapes.
+        let small = V2Config {
             width: 128,
             blocks: 2,
             mlp: 256,
             heads: 2,
-            ..V2Config::main_1024()
+            ..main
         };
-        let layout = V2Layout::new(&config).unwrap();
-        for ranks in [1, 2, 4, 6, 8] {
-            let mut owners = vec![0usize; layout.values];
-            for rank in 0..ranks {
-                let mut own = vec![1; layout.values];
-                for range in others(&layout, rank, ranks) {
-                    own[range].fill(0);
+        for config in [main, gab, small] {
+            let layout = V2Layout::new(&config).unwrap();
+            let tail = layout.tail_range();
+            let one = Shares::new(&layout, 1);
+            assert_eq!(one.ranges[0], std::slice::from_ref(&(0..layout.values)));
+            for ranks in [1usize, 2, 4, 6, 8] {
+                let case = format!("{config:?}, {ranks} ranks");
+                let shares = Shares::new(&layout, ranks);
+                assert_eq!(shares.pieces, one.pieces, "{case}");
+                let mut own = shares.ranges.concat();
+                own.sort_unstable_by_key(|range| range.start);
+                let mut end = 0;
+                for range in own {
+                    assert_eq!(range.start, end, "{case}");
+                    assert!(range.start.is_multiple_of(128), "{case}");
+                    end = range.end;
                 }
-                owners.iter_mut().zip(own).for_each(|(sum, x)| *sum += x);
+                assert_eq!(end, layout.values, "{case}");
+                let mut end = tail.start;
+                for part in shares.tails.iter().filter(|part| !part.is_empty()) {
+                    assert_eq!(part.start, end, "{case}");
+                    end = part.end;
+                }
+                assert_eq!(end, tail.end, "{case}");
+                // The padding that whole matrices leave at full size: 7.9% on 6 GPUs
+                // without the dynamic bias, whose tail levels every case.
+                if config.width == 1024 {
+                    let padded = chunk(&shares.ranges).strict_mul(ranks);
+                    assert!(padded * 100 <= layout.values * 108, "{case}: {padded}");
+                }
             }
-            assert!(owners.iter().all(|&n| n == 1), "{ranks} ranks");
         }
+    }
+
+    #[test]
+    fn positions_follow_the_chunk() {
+        let layout = V2Layout::new(&V2Config::main_1024()).unwrap();
+        let shares = Shares::new(&layout, 8);
+        for (rank, ranges) in shares.ranges.iter().enumerate() {
+            let mut at = 0;
+            for range in ranges {
+                assert_eq!(shares.position(rank, range.start).unwrap(), at);
+                let last = shares.position(rank, range.end - 1).unwrap();
+                at += range.len();
+                assert_eq!(last, at - 1);
+            }
+        }
+        assert!(shares.position(1, 0).is_err());
+    }
+
+    #[test]
+    fn policy_parts() {
+        for (end, tail, expected) in [
+            (100, 40..200, 60),
+            (100, 40..80, 40),
+            (100, 80..160, 20),
+            (100, 100..160, 0),
+            (100, 120..160, 0),
+        ] {
+            assert_eq!(policy_part(end, &tail), expected, "{end} {tail:?}");
+        }
+    }
+
+    #[test]
+    fn lowers_copy_to_sm80() {
+        use crate::test_support::{BUFFER, compile, setup};
+        let (settings, device, target) = setup(threads(UNITS));
+        let kernel = copy::Copy::new(settings, device, target, BUFFER, BUFFER);
+        compile(
+            define_kernel(&kernel).unwrap(),
+            &[BufferIOAttr::ReadOnly, BufferIOAttr::WriteOnly],
+        );
     }
 
     #[test]

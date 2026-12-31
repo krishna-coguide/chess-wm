@@ -11,7 +11,6 @@ use crate::pilot::write_file;
 use cubecl::client::{ClientGroup, Exchange, MemberBuffers, MemberPart};
 use cubecl::future::block_on;
 use cubecl::prelude::*;
-use cubecl::server::{ReduceOperation, Reduction};
 use cubecl::std::tensor::TensorHandle;
 use game::v2::{PolicyMode, V2Batch};
 use game_records::lc0::{ReadConfig, ShardPool, read_shards};
@@ -31,19 +30,27 @@ const RESCAN: Duration = Duration::from_mins(1);
 const COLUMNS: &str = "step,boards,loss,policy_ce,value_ce,lr_mult,grad_norm,boards_per_s,step_ms,update_ms,wait_ms,drift";
 
 // What each rank tells the others: summed policy and value cross-entropy in
-// nats, whether a result was nonfinite, and its wait for batches.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Report {
-    policy: f64,
-    value: f64,
-    veto: bool,
-    waited: u64,
+// nats, whether a result was nonfinite, its wait for batches, the squared norm
+// of every piece of the gradient with 0 for those it doesn't own, and its
+// largest drift.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Report {
+    pub(crate) policy: f64,
+    pub(crate) value: f64,
+    pub(crate) veto: bool,
+    pub(crate) waited: u64,
+    pub(crate) squares: Vec<f64>,
+    pub(crate) drift: f32,
 }
 
 impl Report {
-    // Any veto holds, and the longest wait delays everyone.
+    // Any veto holds, and the longest wait delays everyone. Each square has one
+    // owner, so its sum is exact.
     fn join(self, other: Self) -> Self {
+        let squares = self.squares.iter().zip(&other.squares);
         return Self {
+            squares: squares.map(|(x, y)| x + y).collect(),
+            drift: self.drift.max(other.drift),
             policy: self.policy + other.policy,
             value: self.value + other.value,
             veto: self.veto || other.veto,
@@ -138,36 +145,39 @@ pub(crate) struct Rank {
 impl Rank {
     // Every rank's report joined. The caller has read its GPU's status.
     fn agree(&self, report: Report) -> io::Result<Report> {
-        let grants = |total| (0..self.ranks).map(|_| (total, None)).collect();
+        let grants = |total: Report| (0..self.ranks).map(|_| (total.clone(), None)).collect();
         return Ok(self.peers.agree(report, grants)?.0);
     }
 
-    // Sums `values` over the ranks, in place. A rank whose buffer an earlier
-    // failure left stale would never enter the collective and the others would
-    // wait in it forever, so each syncs before it says it is ready.
-    pub(crate) fn all_reduce(&self, d: &mut Dispatch, values: &TensorHandle) -> io::Result<()> {
+    // Runs one collective from `src` to `dst` and joins the ranks' reports. A
+    // rank whose buffer an earlier failure left stale would never enter it and
+    // the others would wait in it forever, so each syncs before it says it is
+    // ready.
+    pub(crate) fn exchange(
+        &self,
+        d: &mut Dispatch,
+        exchange: Exchange,
+        src: &TensorHandle,
+        dst: &TensorHandle,
+        report: Report,
+    ) -> io::Result<Report> {
+        let group = self.group.as_ref().ok_or(ErrorKind::InvalidInput)?;
         d.sync_writes()?;
-        let Some(group) = &self.group else {
-            return Ok(());
-        };
         let buffers = MemberBuffers {
-            src: values.handle.clone(),
-            dst: values.handle.clone(),
+            src: src.handle.clone(),
+            dst: dst.handle.clone(),
         };
-        let sum = Exchange::AllReduce(Reduction {
-            dtype: f32::cube_type(),
-            op: ReduceOperation::Sum,
-        });
-        let bytes = values.handle.size_in_used();
-        let parts = |total| {
-            let parts = group.parts(sum, bytes).into_iter();
-            parts.map(|part| (total, Some(part))).collect()
+        let bytes = src.handle.size_in_used();
+        let parts = |total: Report| {
+            let parts = group.parts(exchange, bytes).into_iter();
+            parts.map(|part| (total.clone(), Some(part))).collect()
         };
-        let (_, part) = self.peers.agree(Report::default(), parts)?;
+        let (total, part) = self.peers.agree(report, parts)?;
         // The peers wait for this part from here on.
         part.ok_or(ErrorKind::InvalidData)?.queue(buffers);
-        d.write(values);
-        return d.sync_writes();
+        d.write(dst);
+        d.sync_writes()?;
+        return Ok(total);
     }
 }
 
@@ -268,7 +278,7 @@ fn train(
     clock: impl Fn() -> u64 + Sync,
 ) -> io::Result<()> {
     on_gpus(clients, queues, |rank, d, queue| {
-        let mut state = State::new(d, layout, saved.clone())?;
+        let mut state = State::new(d, layout, rank, saved.clone())?;
         run(
             rank, d, layout, &mut state, plan, &queue, &keep, &log, &clock,
         )
@@ -328,21 +338,22 @@ fn run(
         } else {
             report.veto = true;
         }
-        let mut report = rank.agree(report)?;
+        let report = rank.agree(report)?;
         let mut applied = None;
         if !report.veto {
-            rank.all_reduce(d, &gradient)?;
-            let total = state.norm(d, &gradient)?;
-            let norm = d.read_phase(std::slice::from_ref(&total))?;
-            let refused = Report {
-                veto: norm.is_none(),
+            let gradient = state.scatter(d, rank, gradient)?;
+            let squares = state.squares(d, rank, &gradient)?;
+            let whole = rank.agree(Report {
+                veto: squares.is_none(),
+                squares: squares.unwrap_or_default(),
                 ..Report::default()
-            };
-            report.veto = rank.agree(refused)?.veto;
-            applied = norm.map(|square| (total, square[0].sqrt()));
+            })?;
+            // The same sum in the same order on every rank.
+            let total = whole.squares.iter().sum::<f64>() as f32;
+            applied = (!whole.veto && total.is_finite()).then_some((gradient, total));
         }
         state.boards = state.boards.strict_add(u64::from(boards));
-        let Some((total, norm)) = applied.filter(|_| !report.veto) else {
+        let Some((gradient, total)) = applied else {
             vetoes = vetoes.strict_add(1);
             if rank.index == 0 {
                 let (step, boards) = (state.step, state.boards);
@@ -359,9 +370,10 @@ fn run(
         let scale = plan.schedule.multiplier(state.boards);
         drop(model);
         let rates = rates(layout.config.width, plan.muon, scale);
-        let drift = state.update(d, layout, rank, &gradient, &total, step, rates)?;
+        let drift = state.update(d, layout, rank, &gradient, total, step, rates)?;
+        drop(gradient);
         model = d.read_v2(layout, &state.master)?;
-        let drift = d.read_phase(&[drift])?.ok_or(ErrorKind::InvalidData)?;
+        d.read_totals()?;
         state.step = step;
         if rank.index == 0 {
             let end = clock();
@@ -369,14 +381,15 @@ fn run(
             let mean = |sum: f64| sum / f64::from(boards);
             let (policy, value) = (mean(report.policy), mean(report.value));
             log(&format!(
-                "{step},{},{:.6},{policy:.6},{value:.6},{scale:.6},{norm:.6e},{:.1},{:.3},{:.3},{:.3},{:.3e}",
+                "{step},{},{:.6},{policy:.6},{value:.6},{scale:.6},{:.6e},{:.1},{:.3},{:.3},{:.3},{:.3e}",
                 state.boards,
                 policy + f64::from(layout.config.value_weight) * value,
+                total.sqrt(),
                 1000.0 * f64::from(boards) / millis(begin),
                 millis(begin),
                 millis(split),
                 report.waited as f64 / 1000.0,
-                drift.into_iter().fold(0.0, f32::max),
+                drift,
             ))?;
         }
         if step.is_multiple_of(plan.save_every) {
@@ -701,7 +714,7 @@ mod tests {
                     let result = spawn(vec![(); ranks], |rank, (), peers: Peers<Report>| {
                         let share = |total| vec![total; ranks];
                         // The first round agrees; the lost rank never reports the second.
-                        let total = peers.agree(one, share)?;
+                        let total = peers.agree(one.clone(), share)?;
                         assert_eq!(total.policy, 2.0 * total.value);
                         if rank == lost {
                             assert!(!panics, "rank {rank} is lost on purpose");
@@ -733,8 +746,10 @@ mod tests {
                 value: 0.5,
                 veto: x == 2,
                 waited: u64::from(x),
+                squares: (0..3).map(|r| if r == rank { 0.1 } else { 0.0 }).collect(),
+                drift: f32::from(x),
             };
-            let part = |total: Report| (0..3usize).map(|r| (r, total)).collect();
+            let part = |total: Report| (0..3usize).map(|r| (r, total.clone())).collect();
             let (part, total) = peers.agree(report, part)?;
             assert_eq!(part, rank);
             Ok(total)
@@ -744,8 +759,10 @@ mod tests {
             value: 1.5,
             veto: true,
             waited: 4,
+            squares: vec![0.1; 3],
+            drift: 4.0,
         };
-        assert_eq!(grants.unwrap(), [total; 3]);
+        assert_eq!(grants.unwrap(), vec![total; 3]);
     }
 
     // Rank r's k-th pass of an update is batch r * passes + k of that update.
@@ -819,24 +836,9 @@ mod live_tests {
         let ranks = clients.len();
         let layout = V2Layout::new(&saved.config).unwrap();
         let states = on_gpus(clients, vec![(); ranks], |rank, d, ()| {
-            let mut saved = saved.clone();
+            let mut state = State::new(d, &layout, rank, saved.clone())?;
             // What a rank doesn't own it must never read.
-            let mut own = vec![rank.index == 0; layout.values];
-            for g in layout.hidden_groups() {
-                let n = g.i * g.o;
-                let owned = [0, 1].map(|x| (rank.index + x) * g.count / ranks);
-                for m in 0..g.count {
-                    let start = g.start + m * n;
-                    own[start..start + n].fill((owned[0]..owned[1]).contains(&m));
-                }
-            }
-            for (x, own) in saved.first.iter_mut().zip(own) {
-                *x = if own { *x } else { f32::NAN };
-            }
-            if rank.index != 0 {
-                saved.second.fill(f32::NAN);
-            }
-            let mut state = State::new(d, &layout, saved)?;
+            state.poison(d, &layout, rank)?;
             for step in state.step + 1..=end {
                 let passes = PASSES / ranks;
                 let first = usize::try_from(step).unwrap() * PASSES + rank.index * passes;
@@ -845,11 +847,15 @@ mod live_tests {
                     let pass = d.upload(values(k, layout.values))?;
                     gradient = d.sum(&gradient, &pass)?;
                 }
-                rank.all_reduce(d, &gradient)?;
-                let total = state.norm(d, &gradient)?;
+                let gradient = state.scatter(d, rank, gradient)?;
+                let squares = state.squares(d, rank, &gradient)?.unwrap();
+                let report = Report {
+                    squares,
+                    ..Report::default()
+                };
+                let total = rank.agree(report)?.squares.iter().sum::<f64>() as f32;
                 let rates = rates(layout.config.width, 0.25, 1.0);
-                state.update(d, &layout, rank, &gradient, &total, step, rates)?;
-                d.read_totals()?;
+                state.update(d, &layout, rank, &gradient, total, step, rates)?;
                 state.step = step;
             }
             state.gather(d, &layout, rank)?;
@@ -866,18 +872,19 @@ mod live_tests {
     #[ignore = "requires 8 SM80 GPUs and NCCL"]
     fn any_number_of_gpus_updates_the_same() {
         on_cuda(8, |clients| {
-            let start = V2Checkpoint::initial(&SMALL, 0).unwrap();
-            let end = updated(&clients[..1], &start, 10);
-            // -0 + 0 is +0, so against one GPU compare values, not bits.
-            let same = |other: &V2Checkpoint| {
-                other.master == end.master && other.first == end.first && other.second == end.second
-            };
-            assert_ne!(end.master[0].to_bits(), start.master[0].to_bits());
-            for (ranks, resumed) in [(2, 1), (4, 2), (6, 8), (8, 6)] {
-                let middle = updated(&clients[..ranks], &start, 5);
-                assert!(same(&updated(&clients[..ranks], &middle, 10)), "{ranks}");
-                let end = updated(&clients[..resumed], &middle, 10);
-                assert!(same(&end), "{ranks} to {resumed}");
+            // With the dynamic bias the tail is spread over several GPUs.
+            for use_gab in [false, true] {
+                let config = V2Config { use_gab, ..SMALL };
+                let start = V2Checkpoint::initial(&config, 0).unwrap();
+                let end = updated(&clients[..1], &start, 10);
+                assert_ne!(end.master[0].to_bits(), start.master[0].to_bits());
+                for (ranks, resumed) in [(2, 1), (4, 2), (6, 8), (8, 6)] {
+                    let middle = updated(&clients[..ranks], &start, 5);
+                    for ranks in [ranks, resumed] {
+                        let other = updated(&clients[..ranks], &middle, 10);
+                        assert!(bits(&other) == bits(&end), "{use_gab} {ranks}");
+                    }
+                }
             }
         });
     }
@@ -929,6 +936,11 @@ mod live_tests {
             train(clients, &layout, saved, plan, queues, keep, log, clock).unwrap();
         });
         drop(rows);
+        // The ended threads' streams keep their memory, and the next run gets new
+        // streams.
+        for client in clients {
+            client.memory_cleanup().unwrap();
+        }
         return (logged.into_iter().collect(), kept.recv().unwrap());
     }
 
@@ -979,7 +991,7 @@ mod live_tests {
             let ends = std::thread::scope(|scope| {
                 scope.spawn(move || batches.into_iter().try_for_each(|b| feed.send(b)));
                 on_gpus(clients, queues, |rank, d, queue| {
-                    let mut state = State::new(d, &layout, start.clone())?;
+                    let mut state = State::new(d, &layout, rank, start.clone())?;
                     let keep = |_: &mut Dispatch, _: &V2Model<Projection>, _| Ok(());
                     let log = |_: &str| Ok(());
                     run(
