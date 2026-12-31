@@ -214,6 +214,7 @@ fn panel(
     k: usize,
     #[comptime] width: usize,
     #[comptime] extent: usize,
+    #[comptime] deep: usize,
     #[comptime] turn: bool,
 ) {
     let (y, x) = if comptime!(turn) {
@@ -221,8 +222,8 @@ fn panel(
     } else {
         (base, k)
     };
-    let stride = comptime!(if turn { extent } else { DEPTH });
-    let lines = comptime!(extent * DEPTH / 8);
+    let stride = comptime!(if turn { extent } else { deep });
+    let lines = comptime!(extent * deep / 8);
     #[unroll]
     for q in 0..comptime!(lines / UNITS) {
         let at = (ABSOLUTE_POS % UNITS + q * UNITS) * 8;
@@ -246,9 +247,8 @@ pub(crate) fn landed() {
 }
 
 const UNITS: usize = 128;
-const DEPTH: usize = 32;
 
-// Square 64 or 128 cube tiles over K32 panels with S >= 2 slots. Rows of
+// Square 64 or 128 cube tiles over K64 panels with two slots. Rows of
 // the forward and dX products may tail; dW needs whole tiles. The FP32
 // sums are the direct kernel's ascending K16 recurrence, bit for bit.
 // A split dW gives each of `splits` equal depth slices its own cubes and
@@ -420,35 +420,37 @@ pub(crate) fn staged(
     let row = plane / 2 * (16 * down);
     let col = plane % 2 * (32 * across);
     let lane = ABSOLUTE_POS % 32;
-    let a_stride = comptime!(if dw { size } else { DEPTH });
-    let b_stride = comptime!(if reverse { size } else { DEPTH });
-    let span = comptime!(2 * size * DEPTH);
+    // A panel K64 deep halves the barriers and fills whole cache lines; a width
+    // of 32 takes one K32 panel.
+    let deep = comptime!(if width.is_multiple_of(64) { 64 } else { 32 });
+    let a_stride = comptime!(if dw { size } else { deep });
+    let b_stride = comptime!(if reverse { size } else { deep });
+    let span = comptime!(2 * size * deep);
     let mut stage = Shared::<[u16]>::new_aligned_slice(stages * span, 16usize);
     let mut sums = Array::<Vector<f32, Const<2>>>::new(8 * down * across);
-    let steps = depth.div_ceil(DEPTH);
+    let steps = depth.div_ceil(deep);
     for next in 0..steps + (stages - 1) {
         if next < steps {
             let dst = next % stages * span;
-            let mid = dst + size * DEPTH;
-            let k = base + next * DEPTH;
+            let mid = dst + size * deep;
+            let k = base + next * deep;
             let a = &mut stage[dst..mid];
-            panel(left, a, top, k, width, size, dw);
+            panel(left, a, top, k, width, size, deep, dw);
             let b = &mut stage[mid..dst + span];
-            panel(right, b, left_col, k, i, size, reverse);
+            panel(right, b, left_col, k, i, size, deep, reverse);
         }
         if next >= stages - 1 {
             let src = (next + 1) % stages * span;
-            #[unroll]
-            for half in 0..comptime!(DEPTH / 16) {
+            for part in 0..deep / 16 {
                 // A dW tail may not need every K16 of the last panel.
-                if (next + 1 - stages) * DEPTH + 16 * half < depth {
+                if (next + 1 - stages) * deep + 16 * part < depth {
                     let mut lhs = Array::<u32>::new(4 * down);
                     let mut rhs = Array::<u32>::new(8 * across);
                     #[unroll]
                     for y in 0..down {
                         let origin = physical(
                             row + y * 16 + lane / 8 % 2 * 8,
-                            half * 16 + lane / 16 * 8,
+                            part * 16 + lane / 16 * 8,
                             a_stride,
                             dw,
                         );
@@ -473,10 +475,9 @@ pub(crate) fn staged(
                             let j = comptime!(2 * x + l);
                             let column = col + 16 * j + lane / 16 * 8;
                             let origin =
-                                physical(column, half * 16 + lane / 8 % 2 * 8, b_stride, reverse);
-                            let b = src
-                                + size * DEPTH
-                                + swizzle(origin + lane % 8 * b_stride, b_stride);
+                                physical(column, part * 16 + lane / 8 % 2 * 8, b_stride, reverse);
+                            let b =
+                                src + size * deep + swizzle(origin + lane % 8 * b_stride, b_stride);
                             let words = def.load_matrix::<u16, Const<2>>(
                                 &stage[b..b + 8],
                                 cmma::MatrixIdent::B,
@@ -745,7 +746,7 @@ mod tests {
 
     // The trainer's staged forms: 128 squares, 64 for a dW they don't divide,
     // split into depth slices when the dW grid is small.
-    const STAGED: [(usize, usize, bool, bool, usize, usize, usize); 8] = [
+    const STAGED: [(usize, usize, bool, bool, usize, usize, usize); 9] = [
         (256, 256, false, false, 128, 2, 1),
         (256, 256, true, false, 128, 2, 1),
         (256, 256, false, true, 128, 2, 1),
@@ -754,6 +755,7 @@ mod tests {
         (1024, 2048, false, true, 128, 2, 8),
         (1024, 1024, false, true, 128, 2, 16),
         (64, 256, false, true, 64, 2, 16),
+        (512, 32, true, false, 128, 2, 1),
     ];
 
     fn staged(case: (usize, usize, bool, bool, usize, usize, usize)) -> KernelDefinition {
