@@ -2,6 +2,9 @@
 
 use game::v2::PolicyMode;
 
+pub(crate) mod probe;
+pub(crate) mod uci;
+
 /// Architectural and loss configuration for a Calypso v2 model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(dead_code)]

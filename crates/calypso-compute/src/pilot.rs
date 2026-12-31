@@ -5,7 +5,7 @@ mod ladder;
 mod learn;
 mod model;
 mod norms;
-mod probe;
+pub(crate) mod probe;
 mod remote;
 mod rl;
 mod run;
@@ -38,6 +38,7 @@ pub use selfplay::read_write_selfplay;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;
+pub(crate) use stockfish::score_cp;
 pub use stockfish::{
     Answer, Job, Limit, Stockfish, TEMPERATURE, open_stockfish, pentanomial_elo, read_jobs,
 };
