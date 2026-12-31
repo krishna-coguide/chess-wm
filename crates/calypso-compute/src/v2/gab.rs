@@ -4,7 +4,7 @@
 
 use super::V2Config;
 use crate::KEYS;
-use crate::expansion::{invalid, rounded};
+use crate::expansion::{UNITS, invalid, rounded};
 use crate::pilot::dispatch::{Dispatch, Projection, Wide, arg, grid, input, threads};
 use crate::rows::{TAIL, cube_sum, curve, gelu, gelu_backward, report, slope};
 use crate::wide;
@@ -17,18 +17,59 @@ const FLAT: usize = KEYS.strict_mul(COMPRESSED);
 const HIDDEN: usize = 256;
 const CELLS: usize = KEYS.strict_mul(KEYS);
 
-// A 32-column result is one plane wide, below the staged product's tile.
+// Rows of X and G per partial compression gradient.
+const SLICE: usize = 1024;
+
+// X Wᵀ, whose 32 columns are one plane wide, below the staged product's tile.
 #[cube(launch, no_contraction)]
-fn compress(
-    left: &[u16],
-    right: &[u16],
-    out: &mut [f32],
+fn compress(x: &[u16], w: &[u16], out: &mut [f32], bad: &mut [u32], #[comptime] width: usize) {
+    wide::tile(x, w, out, bad, CUBE_POS, width, COMPRESSED, false, false);
+}
+
+// Gᵀ X has only 2 x width / 32 planes. Each slice of rows gets its own cubes
+// and partial product, which ff_wide_sum adds in row order.
+#[cube(launch, no_contraction)]
+fn compress_dw(g: &[u16], x: &[u16], parts: &mut [f32], bad: &mut [u32], #[comptime] width: usize) {
+    let planes = comptime!(width / 16);
+    let cells = comptime!(COMPRESSED * width);
+    let slice = CUBE_POS / planes;
+    let first = slice * SLICE;
+    let end = (first + SLICE).min(g.len() / COMPRESSED);
+    wide::tile(
+        &g[first * COMPRESSED..end * COMPRESSED],
+        &x[first * width..end * width],
+        &mut parts[slice * cells..(slice + 1) * cells],
+        bad,
+        CUBE_POS % planes,
+        width,
+        COMPRESSED,
+        false,
+        true,
+    );
+}
+
+// The BF16 sum of Q's dX and G W.
+#[cube(launch, no_contraction)]
+fn compress_dx(
+    g: &[u16],
+    w: &[u16],
+    dq: &[u16],
+    out: &mut [u16],
     bad: &mut [u32],
+    flags: &mut [u32],
     #[comptime] width: usize,
-    #[comptime] dx: bool,
-    #[comptime] dw: bool,
 ) {
-    wide::tile(left, right, out, bad, CUBE_POS, width, COMPRESSED, dx, dw);
+    wide::staged(
+        g,
+        w,
+        bad,
+        CUBE_POS,
+        ComptimeOption::new_None(),
+        ComptimeOption::new_Some((out, flags)),
+        ComptimeOption::new_Some(dq),
+        ComptimeOption::new_None(),
+        comptime!((width, COMPRESSED, true, false, 128, 2, 1, false)),
+    );
 }
 
 // One cube per board. Recompute the non-affine LayerNorm from its FP32
@@ -83,28 +124,39 @@ fn activation(
     return Ok(out);
 }
 
-fn compressed_product(
+// Gᵀ X of all rows.
+fn compression_gradient(
     d: &mut Dispatch,
-    left: &TensorHandle,
-    right: &TensorHandle,
-    out: &TensorHandle,
+    g: &TensorHandle,
+    x: &TensorHandle,
+    dw: &TensorHandle,
     width: usize,
-    dx: bool,
-    dw: bool,
 ) -> io::Result<()> {
-    let planes = out.shape()[0] / (16 * 32);
+    let rows = g.shape()[0] / COMPRESSED;
+    let cells = width.strict_mul(COMPRESSED);
+    let slices = rows.div_ceil(SLICE);
+    let parts = d.empty::<f32>(slices.strict_mul(cells))?;
+    let planes = slices.strict_mul(width / 16);
     let bad = d.bad(planes)?;
-    compress::launch(
+    compress_dw::launch(
         &d.client,
         grid(planes)?,
         CubeDim::new_1d(32),
-        arg(left),
-        arg(right),
-        arg(out),
+        arg(g),
+        arg(x),
+        arg(&parts),
         arg(&bad),
         width,
-        dx,
-        dw,
+    );
+    d.write(dw);
+    let bad = d.bad(cells / UNITS)?;
+    wide::ff_wide_sum::launch(
+        &d.client,
+        grid(cells / UNITS)?,
+        CubeDim::new_1d(threads(UNITS)),
+        arg(&parts),
+        input::<f32>(dw, cells)?,
+        arg(&bad),
     );
     return Ok(());
 }
@@ -141,7 +193,18 @@ pub(crate) fn gab_forward(
     let expand = d.projection(expand.clone(), HIDDEN, cfg.heads.strict_mul(HIDDEN), None)?;
     let shared = d.projection(shared.clone(), HIDDEN, CELLS, None)?;
     let compressed = d.empty::<f32>(boards.strict_mul(FLAT))?;
-    compressed_product(d, x, compression, &compressed, width, false, false)?;
+    let planes = boards.strict_mul(KEYS / 16);
+    let bad = d.bad(planes)?;
+    compress::launch(
+        &d.client,
+        grid(planes)?,
+        CubeDim::new_1d(32),
+        arg(x),
+        arg(compression),
+        arg(&compressed),
+        arg(&bad),
+        width,
+    );
     let flat = d.cast(&compressed)?;
     let z = d.project(&flat, &reduce, boards)?;
     let hidden = activation(d, &z, None)?;
@@ -179,8 +242,9 @@ pub(crate) fn gab_forward(
     });
 }
 
-// Return FP32 dX. Each block writes its own FP32 gradients exactly once;
-// sum the shared projection in reverse block order into a fresh destination.
+// Return dX plus Q's gradient `dq` on the same rows. Each block writes its
+// own FP32 gradients exactly once; sum the shared projection in reverse block
+// order into a fresh destination.
 pub(crate) fn gab_backward(
     d: &mut Dispatch,
     saved: Gab,
@@ -188,6 +252,7 @@ pub(crate) fn gab_backward(
     gradients: &[TensorHandle; 3],
     d_shared: &TensorHandle,
     previous: Option<&TensorHandle>,
+    dq: &TensorHandle,
 ) -> io::Result<TensorHandle> {
     let [compression, reduce, expand] = gradients;
     let width = saved.width;
@@ -197,21 +262,35 @@ pub(crate) fn gab_backward(
     } else {
         d_shared.clone()
     };
-    let dh = d.project_backward(&saved.heads, &saved.shared, &g, &local, 0, 0)?;
+    let dh = d.empty::<u16>(saved.heads.shape()[0])?;
+    d.wide_backward(&saved.heads, &saved.shared, &g, &local, &dh)?;
     if let Some(previous) = previous {
         d.write(d_shared);
         d.add(previous, &local, d_shared)?;
     }
-    let dh = d.cast(&dh)?;
     let da = d.project_backward(&saved.hidden, &saved.expand, &dh, expand, 0, 0)?;
     let dz = activation(d, &saved.z, Some(&da))?;
-    let df = d.project_backward(&saved.flat, &saved.reduce, &dz, reduce, 0, 0)?;
-    let df = d.cast(&df)?;
-    input::<f32>(compression, width.strict_mul(COMPRESSED))?;
-    d.write(compression);
-    compressed_product(d, &df, &saved.x, compression, width, false, true)?;
-    let dx = d.empty::<f32>(saved.x.shape()[0])?;
-    compressed_product(d, &df, &saved.compression, &dx, width, true, false)?;
+    let df = d.empty::<u16>(saved.flat.shape()[0])?;
+    d.wide_backward(&saved.flat, &saved.reduce, &dz, reduce, &df)?;
+    compression_gradient(d, &df, &saved.x, compression, width)?;
+    let rows = df.shape()[0] / COMPRESSED;
+    let n = rows.strict_mul(width);
+    let dx = d.empty::<u16>(n)?;
+    let planes = rows.div_ceil(16).strict_mul(width / 32);
+    let bad = d.bad(planes)?;
+    let flags = d.bad(planes)?;
+    compress_dx::launch(
+        &d.client,
+        grid(rows.div_ceil(128).strict_mul(width / 128))?,
+        CubeDim::new_1d(threads(UNITS)),
+        arg(&df),
+        arg(&saved.compression),
+        input::<u16>(dq, n)?,
+        arg(&dx),
+        arg(&bad),
+        arg(&flags),
+        width,
+    );
     return Ok(dx);
 }
 
@@ -223,16 +302,29 @@ mod tests {
     #[test]
     fn lowers_bias_kernels() {
         use BufferIOAttr::{Dead, ReadOnly, WriteOnly};
-        for (dx, dw) in [(false, false), (true, false), (false, true)] {
-            let (settings, device, target) = test_support::setup(32);
-            let kernel = compress::Compress::new(
-                settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, 512, dx, dw,
-            );
-            test_support::compile(
-                define_kernel(&kernel).unwrap(),
-                &[ReadOnly, ReadOnly, WriteOnly, WriteOnly],
-            );
+        let (settings, device, target) = test_support::setup(32);
+        let kernel = compress::Compress::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, 512,
+        );
+        let forward = define_kernel(&kernel).unwrap();
+        let (settings, device, target) = test_support::setup(32);
+        let kernel = compress_dw::CompressDw::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, 512,
+        );
+        let dw = define_kernel(&kernel).unwrap();
+        for kernel in [forward, dw] {
+            test_support::compile(kernel, &[ReadOnly, ReadOnly, WriteOnly, WriteOnly]);
         }
+        let (settings, device, target) = test_support::setup(128);
+        let kernel = compress_dx::CompressDx::new(
+            settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, BUFFER, 512,
+        );
+        test_support::compile(
+            define_kernel(&kernel).unwrap(),
+            &[
+                ReadOnly, ReadOnly, ReadOnly, WriteOnly, WriteOnly, WriteOnly,
+            ],
+        );
         for reverse in [false, true] {
             let (settings, device, target) = test_support::setup(256);
             let kernel = normalize::Normalize::new(
@@ -308,13 +400,18 @@ mod live_tests {
                     .each_ref()
                     .map(|t| d.empty::<f32>(t.shape()[0]).unwrap());
                 let shared = d.empty::<f32>(CELLS * HIDDEN).unwrap();
-                let dx =
-                    gab_backward(&mut d, saved, &g, &grads, &shared, previous.as_ref()).unwrap();
+                let mut dq = vec![0u16; KEYS * 128];
+                dq[1] = narrow(3.0);
+                let dq = d.upload(dq).unwrap();
+                let dx = gab_backward(&mut d, saved, &g, &grads, &shared, previous.as_ref(), &dq)
+                    .unwrap();
                 d.read_totals().unwrap();
                 let first = |t| trial.read::<f32>(t)[0];
                 assert_eq!(first(&shared), (1.0 + w) * 3.0 * a);
                 assert_eq!(first(&grads[2]), w * a);
-                let gradient = first(&dx);
+                let sum = trial.read::<u16>(&dx);
+                let gradient = widen(sum[0]);
+                assert_eq!(widen(sum[1]), 3.0);
                 assert_eq!(first(&grads[0]), gradient);
                 let reduction = trial.read::<f32>(&grads[1]);
                 assert_eq!(reduction[0], gradient);
@@ -342,6 +439,39 @@ mod live_tests {
                 }
                 previous = Some(shared);
             }
+        });
+    }
+
+    // 17 boards make one full and one short slice. Every sum of these small
+    // integers is exact.
+    #[test]
+    #[ignore = "requires an A100 GPU"]
+    fn sums_sliced_gradients() {
+        test_support::on_cuda(|client| {
+            const ROWS: usize = 17 * KEYS;
+            const WIDTH: usize = 128;
+            let value = |i: usize| f32::from(u8::try_from(i * i % 7).unwrap()) - 3.0;
+            let narrow = |x: f32| u16::try_from(x.to_bits() >> 16).unwrap();
+            let g = (0..ROWS * COMPRESSED).map(value).collect::<Vec<_>>();
+            let x = (0..ROWS * WIDTH)
+                .map(|i| value(i / WIDTH + i % WIDTH))
+                .collect::<Vec<_>>();
+            let mut d = Dispatch::new(&client, Size::Xl).unwrap();
+            let trial = Trial::new(client);
+            let [left, right] = [&g, &x].map(|v| v.iter().map(|&v| narrow(v)).collect());
+            let left = d.upload(left).unwrap();
+            let right = d.upload(right).unwrap();
+            let dw = d.empty::<f32>(COMPRESSED * WIDTH).unwrap();
+            compression_gradient(&mut d, &left, &right, &dw, WIDTH).unwrap();
+            d.read_totals().unwrap();
+            let expected = (0..COMPRESSED * WIDTH)
+                .map(|cell| {
+                    (0..ROWS)
+                        .map(|r| g[r * COMPRESSED + cell / WIDTH] * x[r * WIDTH + cell % WIDTH])
+                        .sum::<f32>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(trial.read::<f32>(&dw), expected);
         });
     }
 }

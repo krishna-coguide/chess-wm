@@ -5,7 +5,7 @@ use crate::attention::{CHANNELS, attn_shift};
 use crate::expansion::{UNITS, invalid};
 use crate::pilot::dispatch::{Dispatch, Projection, Wide, arg, grid, threads};
 use crate::pilot::model::position;
-use crate::rows::{ff_skip, report};
+use crate::rows::report;
 use crate::{KEYS, policy};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
@@ -424,19 +424,7 @@ impl Dispatch {
         if let (Some(gab), Some(dbias), Some(dw), Some((sum, later))) =
             (saved.gab, dbias, &grad.gab, shared)
         {
-            let extra = gab_backward(self, gab, &dbias, dw, sum, later)?;
-            let both = self.empty::<u16>(n)?;
-            let bad = self.bad(n / UNITS)?;
-            ff_skip::launch(
-                &self.client,
-                grid(n / UNITS)?,
-                CubeDim::new_1d(threads(UNITS)),
-                arg(&parts[0]),
-                arg(&extra),
-                arg(&both),
-                arg(&bad),
-            );
-            parts[0] = both;
+            parts[0] = gab_backward(self, gab, &dbias, dw, sum, later, &parts[0])?;
         }
         let g = self.empty::<u16>(n)?;
         let dx = self.join_backward(
