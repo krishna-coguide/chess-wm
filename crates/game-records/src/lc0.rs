@@ -296,8 +296,15 @@ fn bytes<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
 }
 
 // Stream only gz members (the tar also carries a licence). Gzip chains
-// members, so games are delimited by the initial pawn ranks, full castling,
-// White to move and zero clock. No legal sequence can restore these together.
+// members. A clock reset means a pawn moved or a piece was captured:
+// the pawn ranks alone do not exclude 1.Nf3 Nc6 2.Nd4 Nxd4.
+fn game_start(planes: &[u64; 12], initial: &[u64; 12], flags: &[u8]) -> bool {
+    return planes[0] == initial[0]
+        && planes[6] == initial[6]
+        && flags == [1, 1, 1, 1, 0, 0]
+        && planes.iter().copied().map(u64::count_ones).sum::<u32>() == 32;
+}
+
 fn read_raw(
     input: &mut impl BufRead,
     replay: &mut Replay,
@@ -319,10 +326,7 @@ fn read_raw(
         }
         let (words, _) = row[7440..7536].as_chunks::<8>();
         let planes: [u64; 12] = std::array::from_fn(|i| u64::from_le_bytes(words[i]));
-        if planes[0] == initial[0]
-            && planes[6] == initial[6]
-            && row[8272..8278] == [1, 1, 1, 1, 0, 0]
-        {
+        if game_start(&planes, &initial, &row[8272..8278]) {
             replay.start(planes == initial)?;
             first = false;
         }
@@ -575,13 +579,13 @@ pub fn read_shards(
         .collect::<io::Result<Vec<_>>>()?;
     paths.sort_unstable();
     let mut replay = Replay::new(config);
-    paths.into_iter().try_for_each(|path| -> io::Result<()> {
+    let mut read_shard = |path: &Path| -> io::Result<()> {
         match path.extension().and_then(|ext| ext.to_str()) {
-            Some("lgs") => read_lgs(File::open(&path)?, &mut replay, &mut emit)?,
+            Some("lgs") => read_lgs(File::open(path)?, &mut replay, &mut emit)?,
             Some("tar") => {
                 let mut tar = Command::new("tar");
                 tar.args(["-xOf", "-", "--wildcards", "*.gz"])
-                    .stdin(File::open(&path)?);
+                    .stdin(File::open(path)?);
                 read_pipe(tar, "gzip", |input| read_raw(input, &mut replay, &mut emit))?;
             }
             _ => return Ok(()),
@@ -593,6 +597,10 @@ pub fn read_shards(
             fs::remove_file(path)?;
         }
         return Ok(());
+    };
+    paths.into_iter().try_for_each(|path| {
+        read_shard(&path)
+            .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
     })?;
     return Ok(replay.stats);
 }
@@ -632,6 +640,21 @@ mod tests {
             mode,
             delete_consumed: false,
         });
+    }
+
+    #[test]
+    fn knight_capture_does_not_start_a_game() {
+        let mut game = game::initial();
+        let initial = v2::lc0_planes(&game.board);
+        for text in ["g1f3", "b8c6", "f3d4", "c6d4"] {
+            let mv = game::parse_uci(&game, text).unwrap();
+            game::play(&mut game, mv).unwrap();
+        }
+        assert!(!game_start(
+            &v2::lc0_planes(&game.board),
+            &initial,
+            &[1, 1, 1, 1, 0, 0]
+        ));
     }
 
     #[test]
@@ -745,7 +768,9 @@ mod tests {
             delete_consumed: true,
         };
         let failed = read_shards(&dir, config, |_| Err(ErrorKind::BrokenPipe.into()));
-        assert_eq!(failed.unwrap_err().kind(), ErrorKind::BrokenPipe);
+        let error = failed.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+        assert!(error.to_string().contains(&tar.display().to_string()));
         assert!(tar.try_exists().unwrap());
         let mut delivered = 0usize;
         let stats = read_shards(&dir, config, |records| {
