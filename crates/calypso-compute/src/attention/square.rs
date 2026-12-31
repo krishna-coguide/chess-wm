@@ -164,10 +164,7 @@ pub(crate) fn tile_held(values: &Array<f32>, right: &[u16], out: &mut Array<f32>
             // (g, 2t), (g+8, 2t), (g, 2t+8), (g+8, 2t+8) of sixteen keys.
             #[unroll]
             for p in 0..4usize {
-                let i = p % 2 * 16 + step * 4 + p / 2 * 2;
-                let low = u32::cast_from(narrow(values[i]));
-                let high = u32::cast_from(narrow(values[i + 1]));
-                words[p] = low | (high << 16);
+                words[p] = word(values, p % 2 * 16 + step * 4 + p / 2 * 2);
             }
             operand_b(right, &mut words, part, step, true);
             lean(&words, &mut sums);
@@ -187,6 +184,23 @@ pub(crate) fn row_base(first: usize, width: usize) -> usize {
 #[cube]
 pub(crate) fn rest(width: usize, #[comptime] i: usize) -> usize {
     return i / 16 * 8 * width + i % 16 / 2 * 8 + i % 2;
+}
+
+// Cells i and i + 1, for even i, are one aligned pair: the index of that pair.
+#[cube]
+fn pair(base: usize, width: usize, #[comptime] i: usize) -> usize {
+    return base / 2 + i / 16 * 4 * width + i % 16 / 2 * 4;
+}
+
+// Cells i and i + 1 as BF16 halves. Finite values round exactly as `narrow`
+// rounds them; the bits of nonfinite ones may differ.
+#[cube]
+fn word(values: &Array<f32>, #[comptime] i: usize) -> u32 {
+    let define!(Bf) = comptime!(ElemType::Float(cubecl::ir::FloatKind::BF16));
+    let mut wide = Vector::<f32, Const<2>>::empty();
+    wide.insert(0usize, values[i]);
+    wide.insert(1usize, values[i + 1]);
+    return u32::reinterpret(Vector::<Bf, Const<2>>::cast_from(wide));
 }
 
 #[cube]
@@ -218,9 +232,14 @@ fn shift_rows(a: &mut Array<f32>, slots: &[f32]) -> f32 {
 
 #[cube]
 fn dense_rows(a: &mut Array<f32>, bias: &[u16], target: usize) {
+    let pairs = bias.as_vectorized().with_vector_size::<Const<2>>();
     #[unroll]
-    for i in 0..32usize {
-        a[i] += widen(bias[target + rest(KEYS, i)]);
+    for q in 0..16usize {
+        let values = pairs[pair(target, KEYS, 2 * q)];
+        #[unroll]
+        for e in 0..2usize {
+            a[2 * q + e] += widen(values.extract(e));
+        }
     }
 }
 
@@ -569,11 +588,13 @@ fn softmax_rows(a: &mut Array<f32>) -> f32 {
 #[cube]
 pub(crate) fn store_bf16(result: &Array<f32>, out: &mut [u16], base: usize, width: usize) -> f32 {
     let mut probe = 0.0f32;
+    let pairs = out.as_vectorized_mut().with_vector_size_mut::<Const<2>>();
     #[unroll]
-    for i in 0..32usize {
-        let bits = narrow(result[i]);
-        out[base + rest(width, i)] = bits;
-        probe += widen(bits) * 0.0;
+    for q in 0..16usize {
+        let bits = word(result, 2 * q);
+        pairs[pair(base, width, 2 * q)] = Vector::<u16, Const<2>>::reinterpret(bits);
+        probe += f32::from_bits(bits << 16) * 0.0;
+        probe += f32::from_bits(bits & 0xffff_0000) * 0.0;
     }
     return probe;
 }
@@ -582,9 +603,10 @@ pub(crate) fn store_bf16(result: &Array<f32>, out: &mut [u16], base: usize, widt
 #[cube]
 pub(crate) fn publish_rows(values: &Array<f32>, panel: &mut [u16]) {
     let base = row_base(0usize, PITCH);
+    let pairs = panel.as_vectorized_mut().with_vector_size_mut::<Const<2>>();
     #[unroll]
-    for i in 0..32usize {
-        panel[base + rest(PITCH, i)] = narrow(values[i]);
+    for q in 0..16usize {
+        pairs[pair(base, PITCH, 2 * q)] = Vector::<u16, Const<2>>::reinterpret(word(values, 2 * q));
     }
 }
 
