@@ -8,7 +8,6 @@ use cubecl::std::tensor::TensorHandle;
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn attention_on_sm120() {
     test_support::on_cuda(|client| {
-        assert_eq!(client.properties().identity.fingerprint, "ptx_sm120");
         pilot_board(client.clone());
         pilot_square(client.clone());
         flash_scans(client.clone());

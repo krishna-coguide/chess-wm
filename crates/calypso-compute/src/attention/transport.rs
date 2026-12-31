@@ -6,7 +6,7 @@ use crate::KEYS;
 use crate::expansion::invalid;
 use crate::maps::WIDTH;
 use crate::rows::report;
-use cubecl::prelude::barrier::Barrier;
+use crate::wide::landed;
 use cubecl::prelude::*;
 
 // Map transport products of one [board, bank head] in the compact bank
@@ -69,13 +69,11 @@ pub(crate) fn attn_transport(
     let first = origin();
     let base = row_base(first, WIDTH);
     let mut stage = Shared::<[u16]>::new_aligned_slice(3 * PADDED, 16usize);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     fill(f, first, WIDTH, &mut stage[0..PADDED]);
     fill(partner, first, WIDTH, &mut stage[PADDED..2 * PADDED]);
-    landed.commit_copy_async();
     let mut routes = Array::<f32>::new(32usize);
     let mut probe = held(r, base, &mut routes);
-    landed.arrive_and_wait();
+    landed();
     let mut result = Array::<f32>::new(32usize);
     tile_held(&routes, &stage[0..PADDED], &mut result);
     probe += store_bf16(&result, u, base, WIDTH);
@@ -109,16 +107,14 @@ pub(crate) fn attn_transport_backward(
     let first = origin();
     let base = row_base(first, WIDTH);
     let mut stage = Shared::<[u16]>::new_aligned_slice(4 * PADDED, 16usize);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     fill(partner, first, WIDTH, &mut stage[0..PADDED]);
     fill(f, first, WIDTH, &mut stage[PADDED..2 * PADDED]);
     fill(u, first, WIDTH, &mut stage[2 * PADDED..3 * PADDED]);
-    landed.commit_copy_async();
     let mut feedback = Array::<f32>::new(32usize);
     let mut routes = Array::<f32>::new(32usize);
     let mut probe = held(l, base, &mut feedback);
     probe += held(r, base, &mut routes);
-    landed.arrive_and_wait();
+    landed();
     let mut result = Array::<f32>::new(32usize);
     tile_held(&feedback, &stage[0..PADDED], &mut result);
     #[unroll]

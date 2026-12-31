@@ -240,6 +240,14 @@ fn panel(
     }
 }
 
+// Every copy this cube issued has landed and every plane has seen it.
+// sm_80 has no scoped mbarrier waits; cp.async.wait_all serves every arch.
+#[cube]
+pub(crate) fn landed() {
+    Barrier::local().commit_copy_async();
+    sync_cube();
+}
+
 const UNITS: usize = 128;
 const DEPTH: usize = 32;
 
@@ -296,7 +304,7 @@ pub(crate) fn ff_wide_cast(
         ComptimeOption::new_Some((out, flags)),
         ComptimeOption::new_None(),
         ComptimeOption::new_None(),
-        comptime!((i, o, dx, false, 128, 3, 1, false)),
+        comptime!((i, o, dx, false, 128, 2, 1, false)),
     );
 }
 
@@ -319,7 +327,7 @@ pub(crate) fn ff_wide_skip(
         ComptimeOption::new_Some((out, flags)),
         ComptimeOption::new_Some(x),
         ComptimeOption::new_None(),
-        comptime!((i, o, false, false, 128, 3, 1, false)),
+        comptime!((i, o, false, false, 128, 2, 1, false)),
     );
 }
 
@@ -343,7 +351,7 @@ pub(crate) fn ff_wide_gelu(
         ComptimeOption::new_Some((activation, flags)),
         ComptimeOption::new_None(),
         ComptimeOption::new_None(),
-        comptime!((i, o, false, false, 128, 3, 1, true)),
+        comptime!((i, o, false, false, 128, 2, 1, true)),
     );
 }
 
@@ -368,7 +376,7 @@ pub(crate) fn ff_wide_reverse(
         ComptimeOption::new_Some((dz, flags)),
         ComptimeOption::new_None(),
         ComptimeOption::new_Some((z, activation)),
-        comptime!((i, o, true, false, 128, 3, 1, false)),
+        comptime!((i, o, true, false, 128, 2, 1, false)),
     );
 }
 
@@ -384,6 +392,10 @@ fn staged(
     #[comptime] shape: (usize, usize, bool, bool, usize, usize, usize, bool),
 ) {
     let (i, o, dx, dw, size, stages, splits, activate) = comptime!(shape);
+    comptime!(assert_eq!(
+        stages, 2,
+        "landed() barrier requires 2-slot double buffering"
+    ));
     let define!(Bf) = comptime!(ElemType::Float(cubecl::ir::FloatKind::BF16));
     let def = cmma::MmaDefinition::<Bf, Bf, f32>::new(16usize, 8usize, 16usize);
     let reverse = comptime!(dx || dw);
@@ -409,14 +421,6 @@ fn staged(
     let b_stride = comptime!(if reverse { size } else { DEPTH });
     let span = comptime!(2 * size * DEPTH);
     let mut stage = Shared::<[u16]>::new_aligned_slice(stages * span, 16usize);
-    // Wait one iteration before consumption: S-1 fills can be outstanding.
-    let lag = comptime!(stages - 2);
-    let pending = comptime!(stages - 1);
-    let mut landed = Sequence::<Shared<Barrier>>::new();
-    #[unroll]
-    for _ in 0..pending {
-        landed.push(Barrier::shared(CUBE_DIM, UNIT_POS == 0));
-    }
     let mut sums = Array::<Vector<f32, Const<2>>>::new(8 * down * across);
     let steps = depth.div_ceil(DEPTH);
     for next in 0..steps + (stages - 1) {
@@ -428,12 +432,6 @@ fn staged(
             panel(left, a, top, k, width, size, dw);
             let b = &mut stage[mid..dst + span];
             panel(right, b, left_col, k, i, size, reverse);
-            #[unroll]
-            for b in 0..pending {
-                if next % pending == b {
-                    landed.index(b).commit_copy_async();
-                }
-            }
         }
         if next >= stages - 1 {
             let src = (next + 1) % stages * span;
@@ -495,16 +493,8 @@ fn staged(
                 }
             }
         }
-        if next >= lag && next < steps + lag {
-            // Publish j and retire the readers of j-1 together. The next
-            // fill reuses the data slot of j-1 and the barrier of j.
-            let j = next - lag;
-            #[unroll]
-            for b in 0..pending {
-                if j % pending == b {
-                    landed.index(b).arrive_and_wait();
-                }
-            }
+        if next < steps + (stages - 2) {
+            landed();
         }
     }
     let first = (top + row) / 16 * (n / 32) + (left_col + col) / 32;
@@ -723,11 +713,11 @@ mod tests {
     // The trainer's staged forms: 128 squares forward and dX, 64 squares dW,
     // split into eight depth slices when the dW grid is small.
     const STAGED: [(usize, usize, bool, bool, usize, usize, usize); 7] = [
-        (256, 256, false, false, 128, 3, 1),
-        (256, 256, true, false, 128, 3, 1),
+        (256, 256, false, false, 128, 2, 1),
+        (256, 256, true, false, 128, 2, 1),
         (256, 256, false, true, 64, 2, 1),
-        (1024, 2048, false, false, 128, 3, 1),
-        (2048, 1024, true, false, 128, 3, 1),
+        (1024, 2048, false, false, 128, 2, 1),
+        (2048, 1024, true, false, 128, 2, 1),
         (1024, 2048, false, true, 64, 2, 1),
         (1024, 1024, false, true, 64, 2, 8),
     ];

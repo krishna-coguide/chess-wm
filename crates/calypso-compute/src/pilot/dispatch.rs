@@ -27,6 +27,9 @@ use std::io::{self, ErrorKind};
 pub(crate) struct Dispatch {
     pub(crate) client: Client,
     pub(crate) size: Size,
+    // Whether the card multiplies NVFP4 codes. Without it every board
+    // projection takes the BF16 products.
+    native: bool,
     pub(super) first_root: u32,
     // Logging only: while Some, middle attention launches also keep each
     // cube's largest |Q·K|/8 here, in launch order.
@@ -104,9 +107,7 @@ impl Dispatch {
             k: 64,
             scales_factor: 4,
         };
-        if properties.identity.fingerprint != "ptx_sm120"
-            || !client.features().matmul.mma.contains(&wide)
-            || !client.features().matmul.scaled_mma.contains(&native)
+        if !client.features().matmul.mma.contains(&wide)
             || (hw.plane_size_min, hw.plane_size_max) != (32, 32)
             || hw.max_shared_memory_size < REDUCE * (size_of::<f32>() + size_of::<u32>())
             || hw.max_bindings < 10
@@ -121,6 +122,7 @@ impl Dispatch {
         return Ok(Self {
             client: client.clone(),
             size,
+            native: client.features().matmul.scaled_mma.contains(&native),
             first_root: 0,
             peaks: None,
             writes: Vec::new(),
@@ -650,7 +652,7 @@ impl Dispatch {
         }
         let n = i.strict_mul(o);
         let source = input::<u16>(&weight, n)?;
-        let packed = if let Some(matrix) = native {
+        let packed = if let Some(matrix) = native.filter(|_| self.native) {
             let (outer, bad) = self.scan_matrix(&weight)?;
             let forward = self.pack(n)?;
             let transpose = self.pack(n)?;
@@ -1036,7 +1038,7 @@ impl Dispatch {
         let (tiles, size, stages) = if dw && rows.is_multiple_of(64) && cols.is_multiple_of(64) {
             ((rows / 64).strict_mul(cols / 64), 64, 2)
         } else if !dw && cols.is_multiple_of(128) {
-            (rows.div_ceil(128).strict_mul(cols / 128), 128, 3)
+            (rows.div_ceil(128).strict_mul(cols / 128), 128, 2)
         } else {
             return Err(ErrorKind::InvalidInput.into());
         };

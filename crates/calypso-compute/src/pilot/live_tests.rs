@@ -1008,7 +1008,7 @@ fn uci() {
 #[test]
 #[ignore = "requires an SM120 GPU"]
 fn xl_update_timing() {
-    time_xl_updates(1024, false, None);
+    time_xl_updates(384, false, None);
 }
 
 #[test]

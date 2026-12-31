@@ -2,6 +2,8 @@
 //! and docs/calypso/learning.md, Rules and exceptions.
 
 use owlchess::{Board, Color, Coord, MoveKind, Piece, RawBoard, movegen, types::OutcomeFilter};
+pub mod v2;
+
 pub use owlchess::{DrawReason, Move, MoveList, Outcome};
 
 const SQUARES: usize = 64;

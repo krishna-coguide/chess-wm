@@ -60,7 +60,7 @@ pub(crate) fn compile(definition: KernelDefinition, expected: &[BufferIOAttr]) {
     use cubecl::ir::nvidia::SmArch;
 
     let mut options = CudaCompilationOptions {
-        arch: Some(SmArch::new(120, true)),
+        arch: Some(SmArch::new(80, true)),
         ..Default::default()
     };
     // SM120 passes the buffer length by value, including on the LLVM path.

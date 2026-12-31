@@ -1169,7 +1169,7 @@ fn wide_epilogues_on_sm120() {
                     dx,
                     false,
                     128usize,
-                    3usize,
+                    2usize,
                     1usize,
                 );
             };
@@ -2139,7 +2139,7 @@ fn staged_wide_on_sm120() {
                     (grid((rows / 64).strict_mul(cols / 64)), 64usize, 2usize)
                 } else {
                     assert!(cols.is_multiple_of(128), "{cols}");
-                    (grid(rows.div_ceil(128).strict_mul(cols / 128)), 128, 3)
+                    (grid(rows.div_ceil(128).strict_mul(cols / 128)), 128, 2)
                 };
                 ff_wide_staged::launch(
                     &client,

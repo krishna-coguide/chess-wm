@@ -3,7 +3,7 @@ use crate::attention::CHANNELS;
 use crate::attention::square::{PADDED, PITCH, UNITS, fill, tile};
 use crate::expansion::{invalid, narrow, widen};
 use crate::rows::{cube_sum, report};
-use cubecl::prelude::barrier::Barrier;
+use crate::wide::landed;
 use cubecl::prelude::*;
 use game::MOVE_COUNT;
 
@@ -26,10 +26,9 @@ fn square(i: usize) -> usize {
 }
 
 #[cube]
-fn load(uw: &[u16], first: usize, panel: &mut [u16], landed: &Barrier) {
+fn load(uw: &[u16], first: usize, panel: &mut [u16]) {
     fill(uw, first, WIDTH, panel);
-    landed.commit_copy_async();
-    landed.arrive_and_wait();
+    landed();
 }
 
 // Each square stores its origin query followed by the five destination keys.
@@ -39,8 +38,7 @@ pub(crate) fn scores(uw: &[u16], logits: &mut [f32], bad: &mut [u32]) {
     let first = CUBE_POS * KEYS * WIDTH;
     let row = CUBE_POS * MOVE_COUNT;
     let mut stage = Shared::<[u16]>::new_aligned_slice(2 * PADDED, 16usize);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
-    load(uw, first, &mut stage[0..PADDED], &landed);
+    load(uw, first, &mut stage[0..PADDED]);
     let mut probe = 0.0f32;
     #[unroll]
     for s in 0..SUFFIXES {
@@ -50,7 +48,6 @@ pub(crate) fn scores(uw: &[u16], logits: &mut [f32], bad: &mut [u32]) {
             uw,
             first + (1 + s) * CHANNELS,
             &mut stage[PADDED..2 * PADDED],
-            &landed,
         );
         let mut a = Array::<f32>::new(32usize);
         tile(
@@ -203,8 +200,7 @@ pub(crate) fn policy_backward(
         1.0f32.runtime()
     };
     let mut stage = Shared::<[u16]>::new_aligned_slice(3 * PADDED, 16usize);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
-    load(uw, first, &mut stage[0..PADDED], &landed);
+    load(uw, first, &mut stage[0..PADDED]);
     let mut du = Array::<f32>::new(32usize);
     #[unroll]
     for i in 0..32usize {
@@ -234,7 +230,6 @@ pub(crate) fn policy_backward(
             uw,
             first + (1 + s) * CHANNELS,
             &mut stage[PADDED..2 * PADDED],
-            &landed,
         );
         sync_cube();
         let mut part = Array::<f32>::new(32usize);

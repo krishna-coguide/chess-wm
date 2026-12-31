@@ -3,7 +3,8 @@ use crate::KEYS;
 use crate::expansion::{invalid, narrow, share, widen};
 use crate::maps::WIDTH;
 use crate::rows::report;
-use cubecl::prelude::barrier::{Barrier, copy_async};
+use crate::wide::landed;
+use cubecl::prelude::barrier::copy_async;
 use cubecl::prelude::*;
 
 // Flash board attention: one cube of four planes walks the boards of one
@@ -321,14 +322,12 @@ fn load_reverse(
     first: usize,
     width: usize,
     stage: &mut [u16],
-    landed: &Barrier,
 ) {
     fill(q, first, width, &mut stage[0..PADDED]);
     fill(k, first, width, &mut stage[PADDED..2 * PADDED]);
     fill(dy, first, width, &mut stage[2 * PADDED..3 * PADDED]);
     fill(v, first, width, &mut stage[3 * PADDED..4 * PADDED]);
-    landed.commit_copy_async();
-    landed.arrive_and_wait();
+    landed();
 }
 
 // Fresh centered scores before any map bias, as maps::fresh.
@@ -579,20 +578,18 @@ pub(crate) fn attn_square(
     let boards = y.len() / (KEYS * width);
     let mut stage = Shared::<[u16]>::new_aligned_slice(3 * PADDED, 16usize);
     let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     table(shift, head, slots.as_mut_slice());
     let mut probe = 0.0f32;
     let mut board = CUBE_POS / heads;
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
         let mut a = Array::<f32>::new(32usize);
-        scores(q, k, v, first, width, stage.as_mut_slice(), &landed, &mut a);
+        scores(q, k, v, first, width, stage.as_mut_slice(), &mut a);
         probe += shift_rows(&mut a, slots.as_slice());
         probe += softmax_rows(&mut a);
         probe += read(
             &a,
             stage.as_slice(),
-            &landed,
             y,
             row_base(first, width),
             width,
@@ -632,7 +629,6 @@ pub(crate) fn attn_square_map(
     let boards = y.len() / (KEYS * width);
     let mut stage = Shared::<[u16]>::new_aligned_slice(3 * PADDED, 16usize);
     let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     table(shift, head, slots.as_mut_slice());
     let mut probe = 0.0f32;
     let mut top = 0.0f32;
@@ -641,7 +637,7 @@ pub(crate) fn attn_square_map(
         let first = board * KEYS * width + head * CHANNELS;
         let base = row_base(first, width);
         let mut a = Array::<f32>::new(32usize);
-        scores(q, k, v, first, width, stage.as_mut_slice(), &landed, &mut a);
+        scores(q, k, v, first, width, stage.as_mut_slice(), &mut a);
         if comptime!(peak) {
             top = qk_top(&a, top);
         }
@@ -653,17 +649,7 @@ pub(crate) fn attn_square_map(
         }
         probe += softmax_rows(&mut a);
         let part = board * heads + head;
-        probe += read(
-            &a,
-            stage.as_slice(),
-            &landed,
-            y,
-            base,
-            width,
-            peaks,
-            failures,
-            part,
-        );
+        probe += read(&a, stage.as_slice(), y, base, width, peaks, failures, part);
         board += stripes;
     }
     if comptime!(peak) {
@@ -701,7 +687,6 @@ pub(crate) fn attn_square_route(
     let boards = y.len() / (KEYS * width);
     let mut stage = Shared::<[u16]>::new_aligned_slice(3 * PADDED, 16usize);
     let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     table(shift, head, slots.as_mut_slice());
     let mut probe = 0.0f32;
     let mut top = 0.0f32;
@@ -711,7 +696,7 @@ pub(crate) fn attn_square_route(
         let base = row_base(first, width);
         let target = row_base(board * KEYS * WIDTH + head * CHANNELS % WIDTH, WIDTH);
         let mut a = Array::<f32>::new(32usize);
-        scores(q, k, v, first, width, stage.as_mut_slice(), &landed, &mut a);
+        scores(q, k, v, first, width, stage.as_mut_slice(), &mut a);
         if comptime!(peak) {
             top = qk_top(&a, top);
         }
@@ -726,17 +711,7 @@ pub(crate) fn attn_square_route(
             store_f32(&a, a_bank, target);
         }
         let part = board * heads + head;
-        probe += read(
-            &a,
-            stage.as_slice(),
-            &landed,
-            y,
-            base,
-            width,
-            peaks,
-            failures,
-            part,
-        );
+        probe += read(&a, stage.as_slice(), y, base, width, peaks, failures, part);
         board += stripes;
     }
     if comptime!(peak) {
@@ -766,7 +741,6 @@ pub(crate) fn attn_square_prepare(
     let boards = y.len() / (KEYS * width);
     let mut stage = Shared::<[u16]>::new_aligned_slice(3 * PADDED, 16usize);
     let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     table(shift, head, slots.as_mut_slice());
     let mut probe = 0.0f32;
     let mut board = CUBE_POS / heads;
@@ -774,24 +748,14 @@ pub(crate) fn attn_square_prepare(
         let first = board * KEYS * width + head * CHANNELS;
         let base = row_base(first, width);
         let mut a = Array::<f32>::new(32usize);
-        scores(q, k, v, first, width, stage.as_mut_slice(), &landed, &mut a);
+        scores(q, k, v, first, width, stage.as_mut_slice(), &mut a);
         probe += shift_rows(&mut a, slots.as_slice());
         let mut t = Array::<f32>::new(32usize);
         probe += centered_tanh(&a, &mut t);
         probe += store_bf16(&t, map, base, width);
         probe += softmax_rows(&mut a);
         let part = board * heads + head;
-        probe += read(
-            &a,
-            stage.as_slice(),
-            &landed,
-            y,
-            base,
-            width,
-            peaks,
-            failures,
-            part,
-        );
+        probe += read(&a, stage.as_slice(), y, base, width, peaks, failures, part);
         board += stripes;
     }
     report(invalid(probe), bad, UNITS);
@@ -806,15 +770,12 @@ fn scores(
     first: usize,
     width: usize,
     stage: &mut [u16],
-    landed: &Barrier,
     a: &mut Array<f32>,
 ) {
     fill(q, first, width, &mut stage[0..PADDED]);
     fill(k, first, width, &mut stage[PADDED..2 * PADDED]);
-    landed.commit_copy_async();
-    landed.arrive_and_wait();
+    landed();
     fill(v, first, width, &mut stage[2 * PADDED..3 * PADDED]);
-    landed.commit_copy_async();
     tile(
         &stage[0..PADDED],
         &stage[PADDED..2 * PADDED],
@@ -848,7 +809,6 @@ fn store_top(top: f32, qk: &mut [f32]) {
 fn read(
     a: &Array<f32>,
     stage: &[u16],
-    landed: &Barrier,
     y: &mut [u16],
     base: usize,
     width: usize,
@@ -856,7 +816,7 @@ fn read(
     failures: &mut [u32],
     part: usize,
 ) -> f32 {
-    landed.arrive_and_wait();
+    landed();
     let mut result = Array::<f32>::new(32usize);
     tile_held(a, &stage[2 * PADDED..3 * PADDED], &mut result);
     let probe = store_bf16(&result, y, base, width);
@@ -891,7 +851,6 @@ pub(crate) fn attn_square_backward(
     let boards = dq.len() / (KEYS * width);
     let mut stage = Shared::<[u16]>::new_aligned_slice(4 * PADDED, 16usize);
     let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     table(shift, head, slots.as_mut_slice());
     let mut probe = 0.0f32;
     let mut total = Array::<f32>::new(32usize);
@@ -902,7 +861,7 @@ pub(crate) fn attn_square_backward(
     let mut board = stripe;
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
-        load_reverse(q, k, dy, v, first, width, stage.as_mut_slice(), &landed);
+        load_reverse(q, k, dy, v, first, width, stage.as_mut_slice());
         let mut a = Array::<f32>::new(32usize);
         tile(
             &stage[0..PADDED],
@@ -972,7 +931,6 @@ pub(crate) fn attn_square_prepare_backward(
     let boards = dq.len() / (KEYS * width);
     let mut stage = Shared::<[u16]>::new_aligned_slice(4 * PADDED, 16usize);
     let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     table(shift, head, slots.as_mut_slice());
     let mut probe = 0.0f32;
     let mut total = Array::<f32>::new(32usize);
@@ -983,7 +941,7 @@ pub(crate) fn attn_square_prepare_backward(
     let mut board = stripe;
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
-        load_reverse(q, k, dy, v, first, width, stage.as_mut_slice(), &landed);
+        load_reverse(q, k, dy, v, first, width, stage.as_mut_slice());
         let mut z = Array::<f32>::new(32usize);
         tile(
             &stage[2 * PADDED..3 * PADDED],
@@ -1063,7 +1021,6 @@ pub(crate) fn attn_square_map_backward(
     let boards = dq.len() / (KEYS * width);
     let mut stage = Shared::<[u16]>::new_aligned_slice(4 * PADDED, 16usize);
     let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     table(shift, head, slots.as_mut_slice());
     let mut probe = 0.0f32;
     let mut total = Array::<f32>::new(32usize);
@@ -1075,7 +1032,7 @@ pub(crate) fn attn_square_map_backward(
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
         let target = row_base(board * KEYS * WIDTH + head * CHANNELS % WIDTH, WIDTH);
-        load_reverse(q, k, dy, v, first, width, stage.as_mut_slice(), &landed);
+        load_reverse(q, k, dy, v, first, width, stage.as_mut_slice());
         let mut a = Array::<f32>::new(32usize);
         tile(
             &stage[0..PADDED],
@@ -1157,7 +1114,6 @@ pub(crate) fn attn_square_route_backward(
     let boards = dq.len() / (KEYS * width);
     let mut stage = Shared::<[u16]>::new_aligned_slice(4 * PADDED, 16usize);
     let mut slots = Shared::<[f32]>::new_slice(OFFSETS);
-    let landed = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     table(shift, head, slots.as_mut_slice());
     let mut probe = 0.0f32;
     let mut total = Array::<f32>::new(32usize);
@@ -1169,7 +1125,7 @@ pub(crate) fn attn_square_route_backward(
     while board < boards {
         let first = board * KEYS * width + head * CHANNELS;
         let target = row_base(board * KEYS * WIDTH + head * CHANNELS % WIDTH, WIDTH);
-        load_reverse(q, k, dy, v, first, width, stage.as_mut_slice(), &landed);
+        load_reverse(q, k, dy, v, first, width, stage.as_mut_slice());
         let mut a = Array::<f32>::new(32usize);
         tile(
             &stage[0..PADDED],
