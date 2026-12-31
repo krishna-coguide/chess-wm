@@ -274,6 +274,7 @@ pub(crate) fn ff_wide_staged(
         left,
         right,
         bad,
+        CUBE_POS,
         ComptimeOption::new_Some(out),
         ComptimeOption::new_None(),
         ComptimeOption::new_None(),
@@ -300,6 +301,7 @@ pub(crate) fn ff_wide_cast(
         left,
         right,
         bad,
+        CUBE_POS,
         ComptimeOption::new_None(),
         ComptimeOption::new_Some((out, flags)),
         ComptimeOption::new_None(),
@@ -323,6 +325,7 @@ pub(crate) fn ff_wide_skip(
         left,
         right,
         bad,
+        CUBE_POS,
         ComptimeOption::new_None(),
         ComptimeOption::new_Some((out, flags)),
         ComptimeOption::new_Some(x),
@@ -347,6 +350,7 @@ pub(crate) fn ff_wide_gelu(
         left,
         right,
         bad,
+        CUBE_POS,
         ComptimeOption::new_Some(z),
         ComptimeOption::new_Some((activation, flags)),
         ComptimeOption::new_None(),
@@ -372,6 +376,7 @@ pub(crate) fn ff_wide_reverse(
         left,
         right,
         bad,
+        CUBE_POS,
         ComptimeOption::new_None(),
         ComptimeOption::new_Some((dz, flags)),
         ComptimeOption::new_None(),
@@ -381,10 +386,11 @@ pub(crate) fn ff_wide_reverse(
 }
 
 #[cube]
-fn staged(
+pub(crate) fn staged(
     left: &[u16],
     right: &[u16],
     bad: &mut [u32],
+    cube: usize,
     mut fp32: ComptimeOption<&mut [f32]>,
     mut bf16: ComptimeOption<(&mut [u16], &mut [u32])>,
     skip: ComptimeOption<&[u16]>,
@@ -408,10 +414,10 @@ fn staged(
         width.runtime()
     };
     let tiles = rows.div_ceil(size) * (n / size);
-    let slice = CUBE_POS / tiles;
+    let slice = cube / tiles;
     let base = slice * depth;
-    let top = CUBE_POS % tiles / (n / size) * size;
-    let left_col = CUBE_POS % (n / size) * size;
+    let top = cube % tiles / (n / size) * size;
+    let left_col = cube % (n / size) * size;
     let (down, across) = comptime!(blocking(size));
     let plane = ABSOLUTE_POS % UNITS / 32;
     let row = plane / 2 * (16 * down);

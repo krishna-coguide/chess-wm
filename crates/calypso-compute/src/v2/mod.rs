@@ -3,6 +3,8 @@
 pub(crate) mod body;
 pub(crate) mod loss;
 pub(crate) mod model;
+pub(crate) mod train;
+pub(crate) mod update;
 
 #[cfg(test)]
 mod live_tests;

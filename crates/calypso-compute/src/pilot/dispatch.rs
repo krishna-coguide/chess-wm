@@ -551,7 +551,7 @@ fn flag(values: &mut [u32]) {
 }
 
 #[cube(launch, no_contraction)]
-fn zero(values: &mut [f32]) {
+pub(crate) fn zero(values: &mut [f32]) {
     let i = ABSOLUTE_POS;
     if i < values.len() {
         values[i] = 0.0;

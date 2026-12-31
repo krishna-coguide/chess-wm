@@ -377,9 +377,7 @@ fn check_update(d: &mut Dispatch) {
         (2, 0.0285, 0.072, 0.0304, -0.063_195_73, -0.001_678_647_7),
     ] {
         let values = d.upload(g).unwrap();
-        let (_, total) = d
-            .gradient_norm(&state.layout, &state.offsets, &values)
-            .unwrap();
+        let (_, total) = d.gradient_norm(&state.offsets, &values).unwrap();
         d.read_totals().unwrap();
         d.read_update(
             &mut state,
@@ -420,8 +418,7 @@ fn check_update(d: &mut Dispatch) {
     }
     g[tail] = f32::NAN;
     let gradient = d.upload(g).unwrap();
-    d.gradient_norm(&state.layout, &state.offsets, &gradient)
-        .unwrap();
+    d.gradient_norm(&state.offsets, &gradient).unwrap();
     let error = d.read_totals().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
     assert_eq!(state.step, 2);
@@ -889,9 +886,7 @@ fn sphere() {
                 step: 0,
             };
             let values = d.upload(g.clone()).unwrap();
-            let (_, total) = d
-                .gradient_norm(&state.layout, &state.offsets, &values)
-                .unwrap();
+            let (_, total) = d.gradient_norm(&state.offsets, &values).unwrap();
             d.read_totals().unwrap();
             let gradient = Gradient { values, total };
             d.read_update(&mut state, gradient, 1.0, 1.0, &[], sphere, 1.0)

@@ -434,7 +434,7 @@ fn read_missing(data: &Path, list: &List, cursors: &[Cursor]) -> io::Result<(Vec
     return Ok((missing, bad));
 }
 
-pub(super) fn write_file(
+pub(crate) fn write_file(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> io::Result<()> {

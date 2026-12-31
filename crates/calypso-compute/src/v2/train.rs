@@ -1,0 +1,943 @@
+//! The v2 trainer: one process, one thread per GPU. Every collective needs all
+//! ranks, so none starts before each has said that its GPU is ready.
+
+use super::V2Config;
+use super::model::{V2Checkpoint, V2Layout, V2Model};
+use super::update::{Schedule, State, rates};
+use crate::pilot::dispatch::{Dispatch, Projection};
+use crate::pilot::model::Size;
+use crate::pilot::write_file;
+use cubecl::client::{ClientGroup, Exchange, MemberBuffers, MemberPart};
+use cubecl::future::block_on;
+use cubecl::prelude::*;
+use cubecl::server::{ReduceOperation, Reduction};
+use cubecl::std::tensor::TensorHandle;
+use game::v2::{PolicyMode, V2Batch};
+use game_records::lc0::{ReadConfig, ShardPool, read_shards};
+use std::fs::{self, File};
+use std::io::{self, BufReader, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+// Updates vetoed in a row that end a run.
+const VETOES: u32 = 3;
+
+// Between two looks for shards while the pool is too small to train on.
+const RESCAN: Duration = Duration::from_mins(1);
+
+const COLUMNS: &str = "step,boards,loss,policy_ce,value_ce,lr_mult,grad_norm,boards_per_s,step_ms,update_ms,wait_ms,drift";
+
+// What each rank tells the others: summed policy and value cross-entropy in
+// nats, and 1 for a nonfinite result.
+type Report = [f64; 3];
+
+// One rank's ends of its own channels to rank 0. A rank that fails or panics
+// drops them, which fails every other rank at its next exchange.
+enum Peers<G> {
+    Hub(Vec<(mpsc::Sender<G>, mpsc::Receiver<Report>)>),
+    Member(mpsc::Sender<Report>, mpsc::Receiver<G>),
+}
+
+impl<G> Peers<G> {
+    // Rank 0 grants one G per rank, in rank order, once all have reported.
+    fn agree(&self, report: Report, grants: impl FnOnce(Report) -> Vec<G>) -> io::Result<G> {
+        let lost = ErrorKind::BrokenPipe;
+        let members = match self {
+            Self::Member(sender, receiver) => {
+                sender.send(report).ok().ok_or(lost)?;
+                return Ok(receiver.recv().ok().ok_or(lost)?);
+            }
+            Self::Hub(members) => members,
+        };
+        let mut total = report;
+        for (_, receiver) in members {
+            let report = receiver.recv().ok().ok_or(lost)?;
+            total.iter_mut().zip(report).for_each(|(sum, x)| *sum += x);
+        }
+        let mut grants = grants(total).into_iter();
+        let own = grants.next().ok_or(lost)?;
+        for ((sender, _), grant) in members.iter().zip(grants) {
+            sender.send(grant).ok().ok_or(lost)?;
+        }
+        return Ok(own);
+    }
+}
+
+// Runs `body` on one thread per item with that rank's ends, and joins all.
+fn spawn<I: Send, G: Send, T: Send>(
+    items: Vec<I>,
+    body: impl Fn(usize, I, Peers<G>) -> io::Result<T> + Sync,
+) -> io::Result<Vec<T>> {
+    let mut hub = Vec::new();
+    let mut members = Vec::new();
+    for _ in 1..items.len() {
+        let (report, reports) = mpsc::channel();
+        let (grant, grants) = mpsc::channel();
+        hub.push((grant, reports));
+        members.push(Peers::Member(report, grants));
+    }
+    let peers = std::iter::once(Peers::Hub(hub)).chain(members);
+    let body = &body;
+    return std::thread::scope(|scope| {
+        let mut threads = Vec::new();
+        for ((rank, item), peers) in (0..).zip(items).zip(peers) {
+            threads.push(scope.spawn(move || body(rank, item, peers)));
+        }
+        let mut results = Vec::new();
+        let mut failed = None::<io::Error>;
+        for thread in threads {
+            match thread
+                .join()
+                .unwrap_or_else(|_| Err(ErrorKind::Other.into()))
+            {
+                Ok(result) => results.push(result),
+                // The first cause, not a rank that only lost its peer.
+                Err(error) => {
+                    if failed
+                        .as_ref()
+                        .is_none_or(|e| e.kind() == ErrorKind::BrokenPipe)
+                    {
+                        failed = Some(error);
+                    }
+                }
+            }
+        }
+        failed.map_or(Ok(results), Err)
+    });
+}
+
+// One GPU of the run, on its own thread.
+pub(crate) struct Rank {
+    pub(crate) index: usize,
+    pub(crate) ranks: usize,
+    group: Option<ClientGroup>,
+    peers: Peers<(Report, Option<MemberPart>)>,
+}
+
+impl Rank {
+    // The sum of every rank's report. The caller has read its GPU's status.
+    fn agree(&self, report: Report) -> io::Result<Report> {
+        let grants = |total| (0..self.ranks).map(|_| (total, None)).collect();
+        return Ok(self.peers.agree(report, grants)?.0);
+    }
+
+    // Sums `values` over the ranks, in place. A rank whose buffer an earlier
+    // failure left stale would never enter the collective and the others would
+    // wait in it forever, so each syncs before it says it is ready.
+    pub(crate) fn all_reduce(&self, d: &mut Dispatch, values: &TensorHandle) -> io::Result<()> {
+        d.sync_writes()?;
+        let Some(group) = &self.group else {
+            return Ok(());
+        };
+        let buffers = MemberBuffers {
+            src: values.handle.clone(),
+            dst: values.handle.clone(),
+        };
+        let sum = Exchange::AllReduce(Reduction {
+            dtype: f32::cube_type(),
+            op: ReduceOperation::Sum,
+        });
+        let bytes = values.handle.size_in_used();
+        let parts = |total| {
+            let parts = group.parts(sum, bytes).into_iter();
+            parts.map(|part| (total, Some(part))).collect()
+        };
+        let (_, part) = self.peers.agree([0.0; 3], parts)?;
+        // The peers wait for this part from here on.
+        part.ok_or(ErrorKind::InvalidData)?.queue(buffers);
+        d.write(values);
+        return d.sync_writes();
+    }
+}
+
+// One GPU needs no group. Without NCCL CubeCL only logs a warning, and more
+// than one GPU is an error here.
+fn group(clients: &[Client]) -> io::Result<Option<ClientGroup>> {
+    if clients.len() == 1 {
+        return Ok(None);
+    }
+    let group = ClientGroup::new(clients.to_vec()).map_err(io::Error::other)?;
+    if !group.reduces(f32::cube_type()) {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    return Ok(Some(group));
+}
+
+// Runs `body` on every GPU, one item each, and drains each stream whatever
+// the outcome.
+fn on_gpus<I: Send, T: Send>(
+    clients: &[Client],
+    items: Vec<I>,
+    body: impl Fn(&Rank, &mut Dispatch, I) -> io::Result<T> + Sync,
+) -> io::Result<Vec<T>> {
+    let ranks = clients.len();
+    if items.len() != ranks {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let group = group(clients)?;
+    return spawn(items, |index, item, peers| {
+        let rank = Rank {
+            index,
+            ranks,
+            group: group.clone(),
+            peers,
+        };
+        let client = &clients[index];
+        let result = Dispatch::new(client, Size::Xl).and_then(|mut d| body(&rank, &mut d, item));
+        let drained = block_on(client.sync()).map_err(io::Error::other);
+        let result = result?;
+        drained?;
+        return Ok(result);
+    });
+}
+
+#[derive(Clone, Copy)]
+struct Plan {
+    // Passes per GPU and update, and boards per pass.
+    passes: usize,
+    boards: usize,
+    schedule: Schedule,
+    // Multiplies the Muon rate.
+    muon: f64,
+    save_every: u32,
+}
+
+// The loader's end of every rank's queue. Batches go out in blocks of one
+// update's passes, so the ranks together see the same boards per update
+// whatever their number.
+struct Feed<B> {
+    queues: Vec<mpsc::SyncSender<B>>,
+    passes: usize,
+    sent: usize,
+}
+
+impl<B> Feed<B> {
+    // Each queue holds one update's passes ahead.
+    fn new(ranks: usize, passes: usize) -> (Self, Vec<mpsc::Receiver<B>>) {
+        let (queues, receivers) = (0..ranks).map(|_| mpsc::sync_channel(passes)).unzip();
+        let feed = Self {
+            queues,
+            passes,
+            sent: 0,
+        };
+        return (feed, receivers);
+    }
+
+    // Waits while the rank's queue is full. A closed queue is a rank that
+    // finished or failed.
+    fn send(&mut self, batch: B) -> io::Result<()> {
+        let queue = &self.queues[self.sent / self.passes];
+        queue.send(batch).ok().ok_or(ErrorKind::BrokenPipe)?;
+        self.sent = self.sent.strict_add(1) % self.queues.len().strict_mul(self.passes);
+        return Ok(());
+    }
+}
+
+// Trains from `saved` to the schedule's end. Rank 0 hands each save to `keep`,
+// with its GPU and working weights for a probe, and each CSV row to `log`.
+// `clock` counts microseconds.
+fn train(
+    clients: &[Client],
+    layout: &V2Layout,
+    saved: &V2Checkpoint,
+    plan: Plan,
+    queues: Vec<mpsc::Receiver<V2Batch>>,
+    keep: impl Fn(&mut Dispatch, &V2Model<Projection>, V2Checkpoint) -> io::Result<()> + Sync,
+    log: impl Fn(&str) -> io::Result<()> + Sync,
+    clock: impl Fn() -> u64 + Sync,
+) -> io::Result<()> {
+    on_gpus(clients, queues, |rank, d, queue| {
+        let mut state = State::new(d, layout, saved.clone())?;
+        run(
+            rank, d, layout, &mut state, plan, &queue, &keep, &log, &clock,
+        )
+    })?;
+    return Ok(());
+}
+
+fn run(
+    rank: &Rank,
+    d: &mut Dispatch,
+    layout: &V2Layout,
+    state: &mut State,
+    plan: Plan,
+    queue: &mpsc::Receiver<V2Batch>,
+    keep: &impl Fn(&mut Dispatch, &V2Model<Projection>, V2Checkpoint) -> io::Result<()>,
+    log: &impl Fn(&str) -> io::Result<()>,
+    clock: &impl Fn() -> u64,
+) -> io::Result<()> {
+    let own = plan.passes.strict_mul(plan.boards);
+    let boards = u32::try_from(own.strict_mul(rank.ranks)).map_err(io::Error::other)?;
+    let mut model = d.read_v2(layout, &state.master)?;
+    let mut kept = state.step;
+    let mut vetoes = 0u32;
+    while state.boards < plan.schedule.total {
+        let begin = clock();
+        let mut waited = 0u64;
+        let mut gradient = None;
+        let mut losses = Vec::new();
+        let mut values = Vec::new();
+        for _ in 0..plan.passes {
+            let asked = clock();
+            let batch = queue.recv().ok().ok_or(ErrorKind::BrokenPipe)?;
+            waited = waited.strict_add(clock().saturating_sub(asked));
+            // The divisor and the split of the losses rest on it.
+            if batch.boards != plan.boards {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let done = d.v2_pass(layout, &model, batch, boards as f32)?;
+            gradient = Some(match gradient {
+                Some(sum) => d.sum(&sum, &done.gradient)?,
+                None => done.gradient,
+            });
+            losses.push(done.policy);
+            values.extend(done.value);
+            d.sync_writes()?;
+        }
+        let gradient = gradient.ok_or(ErrorKind::InvalidInput)?;
+        losses.extend(values);
+        let report = d.read_phase(&losses)?.map_or([0.0, 0.0, 1.0], |losses| {
+            let (policy, value) = losses.split_at(own);
+            let sum = |x: &[f32]| x.iter().map(|&x| f64::from(x)).sum::<f64>();
+            [sum(policy), sum(value), 0.0]
+        });
+        let [policy, value, mut veto] = rank.agree(report)?;
+        let mut applied = None;
+        if veto == 0.0 {
+            rank.all_reduce(d, &gradient)?;
+            let total = state.norm(d, &gradient)?;
+            let norm = d.read_phase(std::slice::from_ref(&total))?;
+            let refused = f64::from(u8::from(norm.is_none()));
+            [.., veto] = rank.agree([0.0, 0.0, refused])?;
+            applied = norm.map(|square| (total, square[0].sqrt()));
+        }
+        state.boards = state.boards.strict_add(u64::from(boards));
+        let Some((total, norm)) = applied.filter(|_| veto == 0.0) else {
+            vetoes = vetoes.strict_add(1);
+            if rank.index == 0 {
+                let (step, boards) = (state.step, state.boards);
+                log(&format!("{step},{boards},nan,nan,nan,0,nan,0,0,0,0,nan"))?;
+            }
+            if vetoes == VETOES {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            continue;
+        };
+        vetoes = 0;
+        let split = clock();
+        let step = state.step.strict_add(1);
+        let scale = plan.schedule.multiplier(state.boards);
+        drop(model);
+        let rates = rates(layout.config.width, plan.muon, scale);
+        let drift = state.update(d, layout, rank, &gradient, &total, step, rates)?;
+        model = d.read_v2(layout, &state.master)?;
+        let drift = d.read_phase(&[drift])?.ok_or(ErrorKind::InvalidData)?;
+        state.step = step;
+        if rank.index == 0 {
+            let end = clock();
+            let millis = |from: u64| end.saturating_sub(from) as f64 / 1000.0;
+            let mean = |sum: f64| sum / f64::from(boards);
+            let (policy, value) = (mean(policy), mean(value));
+            log(&format!(
+                "{step},{},{:.6},{policy:.6},{value:.6},{scale:.6},{norm:.6e},{:.1},{:.3},{:.3},{:.3},{:.3e}",
+                state.boards,
+                policy + f64::from(layout.config.value_weight) * value,
+                1000.0 * f64::from(boards) / millis(begin),
+                millis(begin),
+                millis(split),
+                waited as f64 / 1000.0,
+                drift.into_iter().fold(0.0, f32::max),
+            ))?;
+        }
+        if step.is_multiple_of(plan.save_every) {
+            save(rank, d, layout, state, &model, keep)?;
+            kept = step;
+        }
+    }
+    if state.step != kept {
+        save(rank, d, layout, state, &model, keep)?;
+    }
+    return Ok(());
+}
+
+fn save(
+    rank: &Rank,
+    d: &mut Dispatch,
+    layout: &V2Layout,
+    state: &State,
+    model: &V2Model<Projection>,
+    keep: &impl Fn(&mut Dispatch, &V2Model<Projection>, V2Checkpoint) -> io::Result<()>,
+) -> io::Result<()> {
+    state.gather(d, layout, rank)?;
+    if rank.index == 0 {
+        let saved = state.read(d, layout)?;
+        keep(d, model, saved)?;
+    }
+    return Ok(());
+}
+
+/// The three v2 sizes, by width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V2Size {
+    Main,
+    Fallback,
+    Pilot,
+}
+
+impl V2Size {
+    pub const ALL: [Self; 3] = [Self::Main, Self::Fallback, Self::Pilot];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "1024",
+            Self::Fallback => "768",
+            Self::Pilot => "512",
+        }
+    }
+
+    pub fn from_str_value(value: &str) -> Option<Self> {
+        return Self::ALL.into_iter().find(|size| size.as_str() == value);
+    }
+}
+
+/// Where a v2 run begins.
+#[derive(Debug, Clone)]
+pub enum V2Start {
+    /// A new net and its loss.
+    Fresh {
+        size: V2Size,
+        value_weight: f32,
+        policy: PolicyMode,
+    },
+    /// A save of any run, made on any number of GPUs.
+    Resume(PathBuf),
+}
+
+/// Knobs of `read_write_v2`. The schedule counts boards, not updates, so it
+/// holds when the number of GPUs changes.
+#[derive(Debug, Clone)]
+pub struct V2Knobs {
+    pub start: V2Start,
+    /// Passes per GPU and update.
+    pub passes: usize,
+    /// Boards per pass.
+    pub boards: usize,
+    pub warmup_boards: u64,
+    /// The cosine starts here and ends at `total_boards`.
+    pub cooldown_at_boards: u64,
+    pub total_boards: u64,
+    /// The learning-rate multiplier at the end.
+    pub min_lr_mult: f64,
+    /// Relative Muon step: 1 moves a hidden matrix by 3.2% of its norm.
+    pub muon: f64,
+    /// Updates between saves.
+    pub save_every: u32,
+    /// Positions in the shuffle pool, and how many it holds before training.
+    pub pool: usize,
+    pub pool_min: usize,
+    /// Keep one in so many positions of a game.
+    pub stride: usize,
+    /// Remove each shard once all of it is in the pool.
+    pub delete_consumed: bool,
+    pub seed: u32,
+}
+
+// Reads the shards over and over and sends one board for each new one. The
+// wait in `send` holds the reader back, so no row leaves the pool, and no
+// shard is deleted, faster than the GPUs train. Only returns an error.
+fn read_batches(
+    data: &Path,
+    knobs: &V2Knobs,
+    policy: PolicyMode,
+    first: u64,
+    mut feed: Feed<V2Batch>,
+    stopped: &mpsc::Receiver<()>,
+    report: impl Fn(&str),
+) -> io::Result<()> {
+    // A resumed run draws other positions than the run it continues.
+    let mut seed = u64::from(knobs.seed).wrapping_add(first);
+    let mut pool = ShardPool::new(knobs.pool, seed)?;
+    let mut due = 0usize;
+    let mut repeated = 0u64;
+    loop {
+        let config = ReadConfig {
+            stride: knobs.stride,
+            mode: policy,
+            seed,
+            delete_consumed: knobs.delete_consumed,
+        };
+        let stats = read_shards(data, config, |records| {
+            due = due.strict_add(records.len());
+            pool.extend(records);
+            if pool.len() < knobs.pool_min {
+                due = 0;
+            }
+            while due >= knobs.boards {
+                due = due.strict_sub(knobs.boards);
+                feed.send(pool.sample(knobs.boards)?)?;
+            }
+            Ok(())
+        })?;
+        let n = pool.len();
+        if stats.retained > 0 {
+            report(&format!(
+                "read the shards once: {stats:?}, {n} rows in the pool, {repeated} batches of repeated rows"
+            ));
+        } else if n < knobs.pool_min {
+            // Read shards may be gone from the disk, so keep their rows and wait
+            // for more, but not for ranks that have failed.
+            report(&format!(
+                "{n} of {} rows, waiting for shards",
+                knobs.pool_min
+            ));
+            if stopped.recv_timeout(RESCAN) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+        } else {
+            // The download is behind: train on the pool rather than stand still.
+            if repeated.is_multiple_of(1000) {
+                report(&format!(
+                    "no new shard after {repeated} batches of repeated rows"
+                ));
+            }
+            repeated = repeated.strict_add(1);
+            feed.send(pool.sample(knobs.boards)?)?;
+        }
+        seed = seed.wrapping_add(1);
+    }
+}
+
+/// Trains the v2 net on the Lc0 shards in `data`, one GPU per client, until
+/// `total_boards`. `rundir` gets `train.csv` and a save named by its update,
+/// ten digits, every `save_every` updates and at the end. A fresh run needs
+/// an empty `rundir`; a resumed one appends. `clock` counts microseconds,
+/// `report` takes one line per pass over the shards. The caller owns the
+/// clients and must drop and stop them on every exit.
+pub fn read_write_v2(
+    clients: &[Client],
+    data: &Path,
+    rundir: &Path,
+    knobs: &V2Knobs,
+    clock: impl Fn() -> u64 + Sync,
+    report: impl Fn(&str) + Send,
+) -> io::Result<String> {
+    let schedule = Schedule {
+        warmup: knobs.warmup_boards,
+        cooldown: knobs.cooldown_at_boards,
+        total: knobs.total_boards,
+        floor: knobs.min_lr_mult,
+    };
+    if clients.is_empty()
+        || knobs.passes == 0
+        || knobs.boards == 0
+        || knobs.save_every == 0
+        || !(1..=knobs.pool).contains(&knobs.pool_min)
+        || !knobs.muon.is_finite()
+        || knobs.muon <= 0.0
+        || !schedule.valid()
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    // Before a file is made or a shard read.
+    group(clients)?;
+    let table = rundir.join("train.csv");
+    let (saved, mut table) = match &knobs.start {
+        V2Start::Fresh {
+            size,
+            value_weight,
+            policy,
+        } => {
+            let config = V2Config {
+                value_weight: *value_weight,
+                policy_mode: *policy,
+                ..match size {
+                    V2Size::Main => V2Config::main_1024(),
+                    V2Size::Fallback => V2Config::fallback_768(),
+                    V2Size::Pilot => V2Config::pilot_512(),
+                }
+            };
+            let saved = V2Checkpoint::initial(&config, knobs.seed)?;
+            (saved, File::create_new(table)?)
+        }
+        V2Start::Resume(path) => {
+            let saved = V2Checkpoint::read(&mut BufReader::new(File::open(path)?))?;
+            let table = File::options().append(true).create(true).open(table)?;
+            (saved, table)
+        }
+    };
+    if table.metadata()?.len() == 0 {
+        writeln!(table, "{COLUMNS}")?;
+    }
+    let layout = V2Layout::new(&saved.config)?;
+    let plan = Plan {
+        passes: knobs.passes,
+        boards: knobs.boards,
+        schedule,
+        muon: knobs.muon,
+        save_every: knobs.save_every,
+    };
+    let (feed, queues) = Feed::new(clients.len(), plan.passes);
+    std::thread::scope(|scope| {
+        let (policy, first) = (saved.config.policy_mode, saved.boards);
+        let (running, stopped) = mpsc::channel::<()>();
+        let loader =
+            scope.spawn(move || read_batches(data, knobs, policy, first, feed, &stopped, report));
+        // A probe of the save goes in here: rank 0's GPU and weights are free.
+        let keep = |_: &mut Dispatch, _: &V2Model<Projection>, saved: V2Checkpoint| {
+            let staging = rundir.join("save.new");
+            if staging.try_exists()? {
+                fs::remove_file(&staging)?;
+            }
+            write_file(&staging, |out| saved.write(out))?;
+            fs::rename(staging, rundir.join(format!("{:010}", saved.step)))?;
+            File::open(rundir)?.sync_all()
+        };
+        let log = |row: &str| writeln!(&table, "{row}");
+        let trained = train(clients, &layout, &saved, plan, queues, keep, log, clock);
+        drop(running);
+        let read = loader
+            .join()
+            .unwrap_or_else(|_| Err(ErrorKind::Other.into()));
+        // The ranks close their queues when they stop, and a loader that fails
+        // closes them first: only then is its error the cause.
+        match (trained, read) {
+            (Err(lost), Err(cause)) if lost.kind() == ErrorKind::BrokenPipe => Err(cause),
+            (trained, _) => trained,
+        }
+    })?;
+    return Ok(format!(
+        "gpus={} boards={}",
+        clients.len(),
+        knobs.total_boards
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_rank_stops_every_rank() {
+        for ranks in [1usize, 2, 4, 6, 8] {
+            for lost in 0..ranks {
+                for panics in [false, true] {
+                    let (survive, survivors) = mpsc::channel();
+                    let result = spawn(vec![(); ranks], |rank, (), peers: Peers<Report>| {
+                        let share = |total| vec![total; ranks];
+                        // The first round agrees; the lost rank never reports the second.
+                        let total = peers.agree([1.0, 0.5, 0.0], share)?;
+                        assert_eq!(total[0], 2.0 * total[1]);
+                        if rank == lost {
+                            assert!(!panics, "rank {rank} is lost on purpose");
+                            return Err(ErrorKind::OutOfMemory.into());
+                        }
+                        peers.agree([0.0; 3], share)?;
+                        survive.send(rank).map_err(io::Error::other)
+                    });
+                    drop(survive);
+                    // The lost rank's own error must not hide one that went on.
+                    let survivors = survivors.into_iter().collect::<Vec<_>>();
+                    assert!(survivors.is_empty(), "{lost} of {ranks}: {survivors:?}");
+                    let cause = if panics {
+                        ErrorKind::Other
+                    } else {
+                        ErrorKind::OutOfMemory
+                    };
+                    assert_eq!(result.unwrap_err().kind(), cause, "{lost} of {ranks}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grants_follow_every_report() {
+        let grants = spawn(vec![1.0, 2.0, 4.0], |rank, x, peers| {
+            let part = |total: Report| (0..3usize).map(|r| (r, total)).collect();
+            let (part, total) = peers.agree([x, 0.0, f64::from(u8::from(rank == 2))], part)?;
+            assert_eq!(part, rank);
+            Ok(total)
+        });
+        assert_eq!(grants.unwrap(), [[7.0, 0.0, 1.0]; 3]);
+    }
+
+    // Rank r's k-th pass of an update is batch r * passes + k of that update.
+    #[test]
+    fn ranks_share_an_updates_batches() {
+        for (ranks, passes) in [(1usize, 8usize), (2, 4), (8, 1)] {
+            let (mut feed, queues) = Feed::new(ranks, passes);
+            (0..8usize).for_each(|k| feed.send(k).unwrap());
+            drop(feed);
+            let seen = queues.into_iter().flatten().collect::<Vec<_>>();
+            assert_eq!(seen, (0..8).collect::<Vec<_>>(), "{ranks} ranks");
+        }
+        let (mut feed, queues) = Feed::new(2, 1);
+        drop(queues);
+        assert_eq!(feed.send(0).unwrap_err().kind(), ErrorKind::BrokenPipe);
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::v2::live_tests::boards;
+    use cubecl::Device;
+    use cubecl::device_handle::DeviceHandle;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::time::SystemTime;
+
+    const PASSES: usize = 24;
+
+    // Fewer matrices of two shapes than GPUs.
+    const SMALL: V2Config = V2Config {
+        width: 256,
+        blocks: 3,
+        mlp: 384,
+        heads: 4,
+        ..V2Config::main_1024()
+    };
+
+    fn on_cuda(ranks: usize, test: impl FnOnce(&[Client])) {
+        let devices = (0..ranks).map(|i| Device::cuda(i).unwrap());
+        let devices = devices.collect::<Vec<_>>();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            test(&devices.iter().map(Device::client).collect::<Vec<_>>());
+        }));
+        for device in devices {
+            DeviceHandle::<Device>::shutdown(cubecl::RuntimeId::strip(device.to_id()));
+        }
+        if let Err(payload) = outcome {
+            resume_unwind(payload);
+        }
+    }
+
+    fn bits(saved: &V2Checkpoint) -> Vec<u32> {
+        let slabs = [&saved.master, &saved.first, &saved.second];
+        return slabs.into_iter().flatten().map(|x| x.to_bits()).collect();
+    }
+
+    // Odd multiples of 2^-12 below 2^-7: any 24 of them sum exactly.
+    fn values(seed: usize, n: usize) -> Vec<f32> {
+        let mut x = u32::try_from(seed).unwrap().wrapping_mul(2_654_435_769);
+        let next = |_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (f32::from(u8::try_from(x >> 27).unwrap()) - 15.5) / 2048.0
+        };
+        return (0..n).map(next).collect();
+    }
+
+    // Updates to step `end`, each on the sum of the same 24 gradients however
+    // they are spread. Every rank must end with the same bits.
+    fn updated(clients: &[Client], saved: &V2Checkpoint, end: u32) -> V2Checkpoint {
+        let ranks = clients.len();
+        let layout = V2Layout::new(&saved.config).unwrap();
+        let states = on_gpus(clients, vec![(); ranks], |rank, d, ()| {
+            let mut saved = saved.clone();
+            // What a rank doesn't own it must never read.
+            let mut own = vec![rank.index == 0; layout.values];
+            for g in layout.hidden_groups() {
+                let n = g.i * g.o;
+                let owned = [0, 1].map(|x| (rank.index + x) * g.count / ranks);
+                for m in 0..g.count {
+                    let start = g.start + m * n;
+                    own[start..start + n].fill((owned[0]..owned[1]).contains(&m));
+                }
+            }
+            for (x, own) in saved.first.iter_mut().zip(own) {
+                *x = if own { *x } else { f32::NAN };
+            }
+            if rank.index != 0 {
+                saved.second.fill(f32::NAN);
+            }
+            let mut state = State::new(d, &layout, saved)?;
+            for step in state.step + 1..=end {
+                let passes = PASSES / ranks;
+                let first = usize::try_from(step).unwrap() * PASSES + rank.index * passes;
+                let mut gradient = d.zeros(layout.values)?;
+                for k in first..first + passes {
+                    let pass = d.upload(values(k, layout.values))?;
+                    gradient = d.sum(&gradient, &pass)?;
+                }
+                rank.all_reduce(d, &gradient)?;
+                let total = state.norm(d, &gradient)?;
+                let rates = rates(layout.config.width, 0.25, 1.0);
+                state.update(d, &layout, rank, &gradient, &total, step, rates)?;
+                d.read_totals()?;
+                state.step = step;
+            }
+            state.gather(d, &layout, rank)?;
+            state.read(d, &layout)
+        })
+        .unwrap();
+        for state in &states {
+            assert!(bits(state) == bits(&states[0]), "{ranks} GPUs differ");
+        }
+        return states[0].clone();
+    }
+
+    #[test]
+    #[ignore = "requires 8 SM80 GPUs and NCCL"]
+    fn any_number_of_gpus_updates_the_same() {
+        on_cuda(8, |clients| {
+            let start = V2Checkpoint::initial(&SMALL, 0).unwrap();
+            let end = updated(&clients[..1], &start, 10);
+            // -0 + 0 is +0, so against one GPU compare values, not bits.
+            let same = |other: &V2Checkpoint| {
+                other.master == end.master && other.first == end.first && other.second == end.second
+            };
+            assert_ne!(end.master[0].to_bits(), start.master[0].to_bits());
+            for (ranks, resumed) in [(2, 1), (4, 2), (6, 8), (8, 6)] {
+                let middle = updated(&clients[..ranks], &start, 5);
+                assert!(same(&updated(&clients[..ranks], &middle, 10)), "{ranks}");
+                let end = updated(&clients[..resumed], &middle, 10);
+                assert!(same(&end), "{ranks} to {resumed}");
+            }
+        });
+    }
+
+    // Trains on `batches`, one update's worth again and again, and returns
+    // the CSV rows and the last save.
+    fn trained(
+        clients: &[Client],
+        saved: &V2Checkpoint,
+        passes: usize,
+        updates: usize,
+        batches: &[V2Batch],
+    ) -> (Vec<Vec<f64>>, V2Checkpoint) {
+        let layout = V2Layout::new(&saved.config).unwrap();
+        let sent = passes.strict_mul(clients.len());
+        let boards = u64::try_from(sent * batches[0].boards * updates).unwrap();
+        let plan = Plan {
+            passes,
+            boards: batches[0].boards,
+            schedule: Schedule {
+                warmup: 0,
+                cooldown: 0,
+                total: boards,
+                floor: 1.0,
+            },
+            muon: 0.25,
+            save_every: u32::try_from(updates).unwrap(),
+        };
+        let (mut feed, queues) = Feed::new(clients.len(), passes);
+        let (rows, logged) = mpsc::channel();
+        let (keep, kept) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let batches = batches.iter().cycle().cloned();
+                batches.map(|batch| feed.send(batch)).find(Result::is_err)
+            });
+            let log = |row: &str| {
+                println!("{} GPUs: {row}", clients.len());
+                let row = row.split(',').map(|x| x.parse::<f64>().unwrap());
+                rows.send(row.collect()).map_err(io::Error::other)
+            };
+            let keep = |_: &mut Dispatch, _: &V2Model<Projection>, saved: V2Checkpoint| {
+                keep.send(saved).map_err(io::Error::other)
+            };
+            let clock = || {
+                let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+                u64::try_from(now.unwrap().as_micros()).unwrap()
+            };
+            train(clients, &layout, saved, plan, queues, keep, log, clock).unwrap();
+        });
+        drop(rows);
+        return (logged.into_iter().collect(), kept.recv().unwrap());
+    }
+
+    // One GPU with eight passes against eight GPUs with one, on the real net.
+    #[test]
+    #[ignore = "requires 8 SM80 GPUs and NCCL"]
+    fn eight_gpus_train_like_one() {
+        on_cuda(8, |clients| {
+            let start = V2Checkpoint::initial(&SMALL, 0).unwrap();
+            let batches = (1..=8).map(|seed| boards(16, seed)).collect::<Vec<_>>();
+            let (one, a) = trained(&clients[..1], &start, 8, 10, &batches);
+            let (eight, b) = trained(clients, &start, 1, 10, &batches);
+            // The first losses come from the same weights and boards. The
+            // gradients differ by the order of eight FP32 additions, at most
+            // 7 * 2^-24 of the sum of magnitudes, some tens of times the sum.
+            assert_eq!(one[0][2..5], eight[0][2..5]);
+            assert!((one[0][6] / eight[0][6] - 1.0).abs() < 1e-5);
+            // Later the BF16 rounding of a weight may flip on such a bit.
+            for (x, y) in one.iter().zip(&eight) {
+                assert!((x[2] / y[2] - 1.0).abs() < 1e-2, "{x:?} {y:?}");
+            }
+            let gap = a.master.iter().zip(&b.master).map(|(x, y)| (x - y).abs());
+            println!("largest weight difference {:e}", gap.fold(0.0, f32::max));
+        });
+    }
+
+    #[test]
+    #[ignore = "requires 8 SM80 GPUs and NCCL"]
+    fn a_bad_batch_skips_every_gpu() {
+        on_cuda(8, |clients| {
+            let start = V2Checkpoint::initial(&SMALL, 0).unwrap();
+            let layout = V2Layout::new(&SMALL).unwrap();
+            let mut batches = (1..=16).map(|seed| boards(16, seed)).collect::<Vec<_>>();
+            batches[3].legal_targets[0] = f32::NAN;
+            let plan = Plan {
+                passes: 1,
+                boards: 16,
+                schedule: Schedule {
+                    warmup: 0,
+                    cooldown: 0,
+                    total: 256,
+                    floor: 1.0,
+                },
+                muon: 0.25,
+                save_every: 100,
+            };
+            let (mut feed, queues) = Feed::new(8, 1);
+            let ends = std::thread::scope(|scope| {
+                scope.spawn(move || batches.into_iter().try_for_each(|b| feed.send(b)));
+                on_gpus(clients, queues, |rank, d, queue| {
+                    let mut state = State::new(d, &layout, start.clone())?;
+                    let keep = |_: &mut Dispatch, _: &V2Model<Projection>, _| Ok(());
+                    let log = |_: &str| Ok(());
+                    run(
+                        rank,
+                        d,
+                        &layout,
+                        &mut state,
+                        plan,
+                        &queue,
+                        &keep,
+                        &log,
+                        &|| 0,
+                    )?;
+                    assert_eq!((state.step, state.boards), (1, 256));
+                    state.read(d, &layout)
+                })
+            })
+            .unwrap();
+            // Inexact gradients, and still the same bits on every GPU.
+            for end in &ends {
+                assert!(bits(end) == bits(&ends[0]), "GPUs differ");
+            }
+            assert_ne!(ends[0].master[0].to_bits(), start.master[0].to_bits());
+        });
+    }
+
+    // The same boards per GPU on 1, 4 and 8 GPUs.
+    #[test]
+    #[ignore = "requires 8 SM80 GPUs and NCCL"]
+    fn scaling() {
+        on_cuda(8, |clients| {
+            let start = V2Checkpoint::initial(&V2Config::main_1024(), 0).unwrap();
+            let batches = [boards(1024, 1)];
+            let rates = [1usize, 4, 8].map(|ranks| {
+                let (rows, _) = trained(&clients[..ranks], &start, 1, 12, &batches);
+                // The first two updates compile the kernels.
+                let ms = rows[2..].iter().map(|row| row[8]).sum::<f64>() / 10.0;
+                let update = rows[2..].iter().map(|row| row[9]).sum::<f64>() / 10.0;
+                let rate = (1024 * ranks) as f64 * 1000.0 / ms;
+                println!("{ranks} GPUs: {rate:.0} boards/s, {ms:.1} ms, update {update:.1} ms");
+                rate / ranks as f64
+            });
+            for rate in rates {
+                assert!(rate >= 0.85 * rates[0], "{rates:?}");
+            }
+        });
+    }
+}

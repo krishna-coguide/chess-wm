@@ -42,7 +42,7 @@ fn next(state: &mut u32, n: u32) -> usize {
 
 // Random boards of 0 and 1 planes with 20 to 39 legal moves each and soft
 // targets, some of them zero.
-fn boards(count: usize, seed: u32) -> V2Batch {
+pub(super) fn boards(count: usize, seed: u32) -> V2Batch {
     let mut state = seed;
     let mut batch = V2Batch {
         boards: count,

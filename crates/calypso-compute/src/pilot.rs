@@ -33,6 +33,7 @@ pub use norms::read_norms;
 pub use probe::read_probe;
 pub use remote::serve_leaves;
 pub use rl::{Leaf, RlKnobs, read_write_rl};
+pub(crate) use run::write_file;
 pub use run::{RunLimit, read_heldout, read_write_run};
 pub use selfplay::read_write_selfplay;
 use std::fs::File;
@@ -627,7 +628,7 @@ impl Dispatch {
         return Ok(out);
     }
 
-    fn read_values(&self, tensor: &TensorHandle) -> io::Result<Vec<f32>> {
+    pub(crate) fn read_values(&self, tensor: &TensorHandle) -> io::Result<Vec<f32>> {
         let bytes = self
             .client
             .read_one(tensor.handle.clone())
@@ -1486,7 +1487,7 @@ impl Dispatch {
         }
         let slab = accumulated.ok_or(ErrorKind::InvalidInput)?;
         let values = self.view::<f32>(&slab, 0, layout.values)?;
-        let (partials, total) = self.gradient_norm(layout, &state.offsets, &values)?;
+        let (partials, total) = self.gradient_norm(&state.offsets, &values)?;
         // A diagnostic is nonfinite only if a checked status already vetoes.
         let lengths = peaks.iter().map(|p| p.shape()[0]).collect::<Vec<_>>();
         let mut losses = losses.concat();

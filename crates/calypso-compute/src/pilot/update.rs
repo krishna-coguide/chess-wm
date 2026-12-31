@@ -1,9 +1,9 @@
 use super::dispatch::{Dispatch, arg, grid, input, threads};
-use super::model::{Layout, Size};
+use super::model::Size;
 use super::{Gradient, Training};
 use crate::expansion::{REDUCE, UNITS, invalid, narrow, widen};
 use crate::rows::{cube_sum, report, store};
-use crate::wide::tile;
+use crate::wide::staged;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use std::f64::consts::FRAC_1_SQRT_2;
@@ -177,7 +177,7 @@ fn muon_start(
     report(failed, bad, REDUCE);
 }
 
-// One 16x32 tile per cube, matrices in order. Forward: X Xᵀ (rows x rows).
+// One 128x128 tile per cube, matrices in order. Forward: X Xᵀ (rows x rows).
 // Turned: P X with P symmetric (rows x width). Every hidden shape tiles exactly.
 #[cube(launch, no_contraction)]
 fn muon_product(
@@ -191,24 +191,21 @@ fn muon_product(
 ) {
     let square = comptime!(rows * rows);
     let wide = comptime!(rows * width);
-    let tiles = if comptime!(turn) {
-        wide / 512
-    } else {
-        square / 512
-    };
+    let n = if comptime!(turn) { wide } else { square };
+    let tiles = n / 16_384;
+    let planes = n / 512;
     let matrix = CUBE_POS / tiles;
     let l = if comptime!(turn) { square } else { wide };
-    let n = if comptime!(turn) { wide } else { square };
-    tile(
+    staged(
         &left[matrix * l..matrix * l + l],
         &right[matrix * wide..matrix * wide + wide],
-        &mut out[matrix * n..matrix * n + n],
-        bad,
+        &mut bad[matrix * planes..matrix * planes + planes],
         CUBE_POS % tiles,
-        width,
-        rows,
-        turn,
-        false,
+        ComptimeOption::new_Some(&mut out[matrix * n..matrix * n + n]),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        comptime!((width, rows, turn, false, 128, 2, 1, false)),
     );
 }
 
@@ -329,8 +326,8 @@ impl Dispatch {
         let bad = self.bad(n / 512)?;
         muon_product::launch(
             &self.client,
-            grid(n / 512)?,
-            CubeDim::new_1d(32),
+            grid(n / (128 * 128))?,
+            CubeDim::new_1d(threads(UNITS)),
             arg(left),
             arg(right),
             arg(&out),
@@ -342,25 +339,34 @@ impl Dispatch {
         return Ok(out);
     }
 
-    // The group partials (logical order) and their ordered total.
-    pub(super) fn gradient_norm(
+    // The squared norm of each [start, length] pair of `spans`.
+    pub(crate) fn squares(
         &mut self,
-        layout: &Layout,
+        values: &TensorHandle,
+        spans: &TensorHandle,
+    ) -> io::Result<TensorHandle> {
+        let count = spans.shape()[0] / 2;
+        let squares = self.empty::<f32>(count)?;
+        let bad = self.bad(count)?;
+        norm_sum::launch(
+            &self.client,
+            grid(count)?,
+            CubeDim::new_1d(threads(REDUCE)),
+            arg(values),
+            arg(spans),
+            arg(&squares),
+            arg(&bad),
+        );
+        return Ok(squares);
+    }
+
+    // The group partials (logical order) and their ordered total.
+    pub(crate) fn gradient_norm(
+        &mut self,
         offsets: &TensorHandle,
         gradient: &TensorHandle,
     ) -> io::Result<(TensorHandle, TensorHandle)> {
-        let groups = layout.offsets.len() / 2;
-        let partials = self.empty::<f32>(groups)?;
-        let bad = self.bad(groups)?;
-        norm_sum::launch(
-            &self.client,
-            grid(groups)?,
-            CubeDim::new_1d(threads(REDUCE)),
-            input::<f32>(gradient, layout.values)?,
-            input::<u32>(offsets, layout.offsets.len())?,
-            arg(&partials),
-            arg(&bad),
-        );
+        let partials = self.squares(gradient, offsets)?;
         let total = self.empty::<f32>(1)?;
         let bad = self.bad(1)?;
         norm_total::launch(
@@ -372,6 +378,154 @@ impl Dispatch {
             arg(&bad),
         );
         return Ok((partials, total));
+    }
+
+    // One Muon step of `matrices` equal i x o matrices, stored one after
+    // another in each of the three views.
+    pub(crate) fn muon(
+        &mut self,
+        [g, m, w]: [&TensorHandle; 3],
+        total: &TensorHandle,
+        (i, o, matrices): (usize, usize, usize),
+        eta: f32,
+        decay: f32,
+    ) -> io::Result<()> {
+        // The staged products take whole tiles.
+        if !i.is_multiple_of(128) || !o.is_multiple_of(128) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let units = CubeDim::new_1d(threads(UNITS));
+        let (a, b) = (i.min(o), i.max(o));
+        let len = matrices.strict_mul(a).strict_mul(b);
+        let cells = matrices.strict_mul(a).strict_mul(a);
+        self.write(m);
+        let mut x = self.empty::<u16>(len)?;
+        let bad = self.bad(matrices)?;
+        muon_start::launch(
+            &self.client,
+            grid(matrices)?,
+            CubeDim::new_1d(threads(REDUCE)),
+            input::<f32>(g, len)?,
+            arg(total),
+            input::<f32>(m, len)?,
+            arg(&x),
+            arg(&bad),
+            b,
+            o > i,
+        );
+        for iteration in 1..=MUON_STEPS {
+            let square = self.muon_product(&x, &x, cells, a, b, false)?;
+            let bits = self.cast(&square)?;
+            let squared = self.muon_product(&bits, &bits, cells, a, a, false)?;
+            let polynomial = self.empty::<u16>(cells)?;
+            let bad = self.bad(cells / UNITS)?;
+            muon_polynomial::launch(
+                &self.client,
+                grid(cells / UNITS)?,
+                units,
+                arg(&square),
+                arg(&squared),
+                arg(&polynomial),
+                arg(&bad),
+            );
+            let product = self.muon_product(&polynomial, &x, len, a, b, true)?;
+            let bad = self.bad(len / UNITS)?;
+            if iteration < MUON_STEPS {
+                let next = self.empty::<u16>(len)?;
+                muon_step::launch(
+                    &self.client,
+                    grid(len / UNITS)?,
+                    units,
+                    arg(&x),
+                    arg(&product),
+                    arg(&next),
+                    arg(&bad),
+                );
+                x = next;
+            } else {
+                self.write(w);
+                muon_finish::launch(
+                    &self.client,
+                    grid(len / UNITS)?,
+                    units,
+                    arg(&x),
+                    arg(&product),
+                    input::<f32>(w, len)?,
+                    arg(&bad),
+                    eta,
+                    decay,
+                    a,
+                    b,
+                    o > i,
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    // Puts each matrix of `spans` back to its squared norm in `radius` and
+    // adds |scale - 1| to its drift slot.
+    pub(crate) fn sphere(
+        &mut self,
+        weights: &TensorHandle,
+        spans: &TensorHandle,
+        radius: &TensorHandle,
+        drift: &TensorHandle,
+    ) -> io::Result<()> {
+        let count = radius.shape()[0];
+        let bad = self.bad(count)?;
+        self.write(weights);
+        self.write(drift);
+        muon_sphere::launch(
+            &self.client,
+            grid(count)?,
+            CubeDim::new_1d(threads(REDUCE)),
+            arg(weights),
+            input::<u32>(spans, count.strict_mul(2))?,
+            arg(radius),
+            input::<f32>(drift, count)?,
+            arg(&bad),
+        );
+        return Ok(());
+    }
+
+    // One AdamW step without decay. The first `policy` values take the first
+    // rate, those from visits[0] to visits[1] the third, all others the second.
+    pub(crate) fn adam(
+        &mut self,
+        [g, m, v, w]: [&TensorHandle; 4],
+        total: &TensorHandle,
+        step: u32,
+        policy: usize,
+        visits: [usize; 2],
+        [first, other, later]: [f32; 3],
+    ) -> io::Result<()> {
+        let n = w.shape()[0];
+        let cubes = n.div_ceil(UNITS);
+        self.write(w);
+        self.write(m);
+        self.write(v);
+        let bad = self.bad(cubes)?;
+        let word = |x: usize| u32::try_from(x).map_err(io::Error::other);
+        adamw::launch(
+            &self.client,
+            grid(cubes)?,
+            CubeDim::new_1d(threads(UNITS)),
+            input::<f32>(g, n)?,
+            arg(total),
+            arg(w),
+            input::<f32>(m, n)?,
+            input::<f32>(v, n)?,
+            arg(&bad),
+            i32::try_from(step).map_err(io::Error::other)?,
+            word(policy)?,
+            first,
+            other,
+            word(visits[0])?,
+            word(visits[1])?,
+            later,
+        );
+        return Ok(());
     }
 
     // Mutations are disposable until the caller checks read_totals after refresh.
@@ -393,13 +547,10 @@ impl Dispatch {
         let first = &state.first;
         let second = &state.second;
         let gradient = &accumulated.values;
-        let total = accumulated.total;
+        let total = &accumulated.total;
         if step == 0 || weights.shape()[0] != layout.values || first.shape()[0] != layout.values {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let step = i32::try_from(step).map_err(io::Error::other)?;
-        let reduce = CubeDim::new_1d(threads(REDUCE));
-        let units = CubeDim::new_1d(threads(UNITS));
         let sphere = match sphere {
             Some(drift) => {
                 let spans = layout.hidden.iter().flat_map(|&(i, o, matrices, start)| {
@@ -408,18 +559,7 @@ impl Dispatch {
                 });
                 let spans = spans.map(|x| u32::try_from(x).expect("model offsets fit in u32"));
                 let spans = self.upload(spans.collect::<Vec<_>>())?;
-                let count = spans.shape()[0] / 2;
-                let radius = self.empty::<f32>(count)?;
-                let bad = self.bad(count)?;
-                norm_sum::launch(
-                    &self.client,
-                    grid(count)?,
-                    reduce,
-                    arg(weights),
-                    arg(&spans),
-                    arg(&radius),
-                    arg(&bad),
-                );
+                let radius = self.squares(weights, &spans)?;
                 Some((drift, spans, radius))
             }
             None => None,
@@ -431,101 +571,20 @@ impl Dispatch {
         };
         for &(i, o, matrices, start) in &layout.hidden {
             let eta = rate(self.size, &Group::Hidden(i, o), scale);
-            let (a, b) = (i.min(o), i.max(o));
-            let n = a.strict_mul(b);
-            let len = matrices.strict_mul(n);
-            let cells = matrices.strict_mul(a).strict_mul(a);
+            let len = matrices.strict_mul(i).strict_mul(o);
             let g = self.view::<f32>(gradient, start, len)?;
             let m = self.view::<f32>(first, start, len)?;
             let w = self.view::<f32>(weights, start, len)?;
-            self.write(&m);
-            let mut x = self.empty::<u16>(len)?;
-            let bad = self.bad(matrices)?;
-            muon_start::launch(
-                &self.client,
-                grid(matrices)?,
-                reduce,
-                arg(&g),
-                arg(&total),
-                arg(&m),
-                arg(&x),
-                arg(&bad),
-                b,
-                o > i,
-            );
-            for iteration in 1..=MUON_STEPS {
-                let square = self.muon_product(&x, &x, cells, a, b, false)?;
-                let bits = self.cast(&square)?;
-                let squared = self.muon_product(&bits, &bits, cells, a, a, false)?;
-                let polynomial = self.empty::<u16>(cells)?;
-                let bad = self.bad(cells / UNITS)?;
-                muon_polynomial::launch(
-                    &self.client,
-                    grid(cells / UNITS)?,
-                    units,
-                    arg(&square),
-                    arg(&squared),
-                    arg(&polynomial),
-                    arg(&bad),
-                );
-                let product = self.muon_product(&polynomial, &x, len, a, b, true)?;
-                let bad = self.bad(len / UNITS)?;
-                if iteration < MUON_STEPS {
-                    let next = self.empty::<u16>(len)?;
-                    muon_step::launch(
-                        &self.client,
-                        grid(len / UNITS)?,
-                        units,
-                        arg(&x),
-                        arg(&product),
-                        arg(&next),
-                        arg(&bad),
-                    );
-                    x = next;
-                } else {
-                    self.write(&w);
-                    muon_finish::launch(
-                        &self.client,
-                        grid(len / UNITS)?,
-                        units,
-                        arg(&x),
-                        arg(&product),
-                        arg(&w),
-                        arg(&bad),
-                        eta,
-                        decay,
-                        a,
-                        b,
-                        o > i,
-                    );
-                }
-            }
+            self.muon([&g, &m, &w], total, (i, o, matrices), eta, decay)?;
         }
         if let Some((drift, spans, radius)) = sphere {
-            let count = radius.shape()[0];
-            let bad = self.bad(count)?;
-            self.write(drift);
-            muon_sphere::launch(
-                &self.client,
-                grid(count)?,
-                reduce,
-                arg(weights),
-                arg(&spans),
-                arg(&radius),
-                input::<f32>(drift, count)?,
-                arg(&bad),
-            );
+            self.sphere(weights, &spans, &radius, drift)?;
         }
 
         let n = layout.values.strict_sub(layout.adam);
-        let cubes = n.div_ceil(UNITS);
-        let w = self.view::<f32>(weights, layout.adam, n)?;
         let g = self.view::<f32>(gradient, layout.adam, n)?;
         let m = self.view::<f32>(first, layout.adam, n)?;
-        self.write(&w);
-        self.write(&m);
-        self.write(second);
-        let bad = self.bad(cubes)?;
+        let w = self.view::<f32>(weights, layout.adam, n)?;
         // The policy matrix comes first in the Adam tail, next to the hidden matrices.
         let (d, ..) = self.size.shape();
         let policy = d.strict_mul(crate::policy::WIDTH);
@@ -539,26 +598,9 @@ impl Dispatch {
             }
             _ => [0, 0],
         };
-        let [visits, visits_end] = visits.map(|x| u32::try_from(x).expect("tail fits in u32"));
         let other = rate(self.size, &Group::Other, scale);
-        adamw::launch(
-            &self.client,
-            grid(cubes)?,
-            units,
-            arg(&g),
-            arg(&total),
-            arg(&w),
-            arg(&m),
-            input::<f32>(second, n)?,
-            arg(&bad),
-            step,
-            u32::try_from(policy).expect("policy size fits in u32"),
-            rate(self.size, &Group::Policy, scale),
-            other,
-            visits,
-            visits_end,
-            other * lg,
-        );
+        let rates = [rate(self.size, &Group::Policy, scale), other, other * lg];
+        self.adam([&g, &m, second, &w], total, step, policy, visits, rates)?;
         return self.sync_writes();
     }
 }
@@ -682,7 +724,7 @@ mod tests {
             }
             for (depth, turn) in [(width, false), (rows, false), (width, true)] {
                 println!("muon_product rows={rows} width={depth} turn={turn}");
-                let (settings, device, target) = setup(32);
+                let (settings, device, target) = setup(threads(UNITS));
                 let kernel = muon_product::MuonProduct::new(
                     settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, rows, depth, turn,
                 );
