@@ -1,5 +1,5 @@
 use crate::expansion::{count, invalid, widen};
-use crate::rows::{TAIL, add, curve, gelu, gelu_backward, report, slope};
+use crate::rows::{add, report};
 use cubecl::prelude::barrier::{Barrier, copy_async, copy_async_checked};
 use cubecl::prelude::*;
 
@@ -134,6 +134,55 @@ fn halves(values: Vector<f32, Const<2>>) -> (Vector<u16, Const<2>>, bool) {
     let failed = bits & 0x7f80 == 0x7f80 || bits & 0x7f80_0000 == 0x7f80_0000;
     let stored = Vector::<u16, Const<2>>::reinterpret(select(failed, 0u32, bits));
     (stored, failed)
+}
+
+// The normal distribution P(t) and the GELU's slope P(t) + t P'(t) for t in
+// [-BOUND, BOUND], as 0.5 + t p(s) with s = 2 t² / BOUND² - 1. Minimax fits,
+// highest power first, pinned to 0 and 1 at the ends so the tails are exact.
+// In FP32 z P(z) is within 2.2e-6 and the slope within 1.3e-5, both far below
+// BF16 rounding near one. ff_gelu and ff_gelu_backward keep the erf and
+// exponential as the reference.
+const BOUND: f32 = 5.0;
+const NORMAL: [f32; 12] = [
+    -0.001_045_637_2,
+    0.003_173_421_6,
+    -0.004_005_816,
+    0.005_156_513_3,
+    -0.010_065_329,
+    0.016_879_52,
+    -0.023_661_219,
+    0.031_365_44,
+    -0.040_386_755,
+    0.051_524_535,
+    -0.070_298_426,
+    0.141_363_75,
+];
+const SLOPE: [f32; 12] = [
+    -0.020_557_75,
+    0.046_532_16,
+    -0.028_129_583,
+    0.021_189_488,
+    -0.068_079_114,
+    0.095_149_174,
+    -0.085_499_45,
+    0.077_080_58,
+    -0.071_519_434,
+    0.066_827_1,
+    -0.075_123_74,
+    0.142_130_57,
+];
+
+#[cube]
+fn fitted(z: f32, #[comptime] backward: bool) -> f32 {
+    let t = z.clamp(-BOUND, BOUND);
+    let s = fma(t * t, 2.0 / (BOUND * BOUND), -1.0);
+    let mut p = comptime!(if backward { SLOPE[0] } else { NORMAL[0] }).runtime();
+    #[unroll]
+    for k in 1..12usize {
+        let c = comptime!(if backward { SLOPE[k] } else { NORMAL[k] });
+        p = fma(p, s, c);
+    }
+    return t * p + 0.5;
 }
 
 // Lane 4h+t owns columns 2t and 2t+1 on rows h and h+8. The slot
@@ -280,9 +329,9 @@ pub(crate) fn ff_wide_staged(
     );
 }
 
-// What becomes of the forward or dX values runs in the epilogue with the
-// arithmetic of ff_cast, ff_skip, ff_gelu and ff_gelu_backward. Their
-// failures go to `flags`, laid out as `bad`.
+// What becomes of the forward or dX values runs in the epilogue: the cast and
+// skip with the arithmetic of ff_cast and ff_skip, the GELU and its reverse
+// with the fits above. Failures go to `flags`, laid out as `bad`.
 #[cube(launch, no_contraction)]
 pub(crate) fn ff_wide_cast(
     left: &[u16],
@@ -567,7 +616,7 @@ pub(crate) fn staged(
                             #[unroll]
                             for e in 0..2usize {
                                 let v = values.extract(e);
-                                results.insert(e, gelu(v, curve(v.clamp(-TAIL, TAIL))));
+                                results.insert(e, v * fitted(v, false));
                             }
                         }
                         #[comptime]
@@ -577,11 +626,8 @@ pub(crate) fn staged(
                                 #[unroll]
                                 for e in 0..2usize {
                                     let x = inner[q].extract(e);
-                                    let t = x.clamp(-TAIL, TAIL);
-                                    let curved = curve(t);
-                                    forward.insert(e, gelu(x, curved));
-                                    let g = values.extract(e);
-                                    results.insert(e, gelu_backward(x, g, curved, slope(t)));
+                                    forward.insert(e, x * fitted(x, false));
+                                    results.insert(e, values.extract(e) * fitted(x, true));
                                 }
                                 let (bits, failed) = halves(forward);
                                 let pairs = activation
@@ -718,6 +764,33 @@ mod tests {
         }
         assert_eq!(operand(&x, 17, 15, 128, false), 0);
         assert_eq!(operand(&g, 31, 17, 256, true), 0);
+    }
+
+    #[test]
+    fn fits_gelu() {
+        // As `fitted` on the device: Horner with fused steps in FP32.
+        let fit = |z: f32, c: [f32; 12]| {
+            let t = z.clamp(-BOUND, BOUND);
+            let s = (t * t).mul_add(2.0 / (BOUND * BOUND), -1.0);
+            return t * c.into_iter().reduce(|p, c| p.mul_add(s, c)).unwrap() + 0.5;
+        };
+        // P(z) and P(z) + z P'(z) of the standard normal, in FP32.
+        for (z, p, slope) in [
+            (0.5, 0.691_462_5, 0.867_495_1),
+            (1.0, 0.841_344_8, 1.083_315_5),
+            (2.0, 0.977_249_9, 1.085_231_8),
+            (3.0, 0.998_650_1, 1.011_945_6),
+            (4.0, 0.999_968_35, 1.000_503_7),
+        ] {
+            assert!(((fit(z, NORMAL) - p) * z).abs() < 3e-6, "{z}");
+            assert!(((fit(-z, NORMAL) - (1.0 - p)) * z).abs() < 3e-6, "-{z}");
+            assert!((fit(z, SLOPE) - slope).abs() < 1.5e-5, "{z}");
+            assert!((fit(-z, SLOPE) - (1.0 - slope)).abs() < 1.5e-5, "-{z}");
+        }
+        for c in [NORMAL, SLOPE] {
+            let ends = [-1e30, -5.0, 0.0, 5.0, 1e30].map(|z| fit(z, c));
+            assert_eq!(ends, [0.0, 0.0, 0.5, 1.0, 1.0]);
+        }
     }
 
     #[test]

@@ -1112,9 +1112,10 @@ fn split_wide_on_sm120() {
     });
 }
 
-// The fused epilogues store what ff_cast, ff_skip, ff_gelu and
-// ff_gelu_backward make of the staged FP32 product, bit for bit, with
-// matching vetoes. M=200 tails the row tile; one poisoned row overflows.
+// The fused epilogues store what ff_cast and ff_skip make of the staged FP32
+// product, bit for bit, and what ff_gelu and ff_gelu_backward make of it
+// within the fits' error, with matching vetoes. M=200 tails the row tile;
+// one poisoned row overflows.
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn wide_epilogues_on_sm120() {
@@ -1292,9 +1293,25 @@ fn wide_epilogues_on_sm120() {
             };
             same16(&f_cast, &cast, "cast");
             same16(&f_skip, &skipped, "skip");
-            same16(&f_act, &act, "gelu");
-            same16(&f_act_r, &act_r, "rebuilt activation");
-            same16(&f_dz, &dz, "dz");
+            // The fitted GELU: its error (2.2e-6 and 1.3e-5 |G|) and one BF16
+            // unit, at most 1/128 of the value. A veto discards the pass.
+            if !poison {
+                let widen = |b: u16| f32::from_bits(u32::from(b) << 16);
+                let near = |a: &TensorHandle, b: &TensorHandle, g: &[f32], what: &str| {
+                    let pairs = trial.read::<u16>(a).into_iter().zip(trial.read::<u16>(b));
+                    for (j, (a, b)) in pairs.enumerate() {
+                        let (a, b) = (widen(a), widen(b));
+                        let scale = g.get(j).map_or(1.0, |g| g.abs().max(1.0));
+                        assert!(
+                            (a - b).abs() <= 2e-5 * scale + b.abs() / 128.0,
+                            "{what} {j}: {a} vs {b}"
+                        );
+                    }
+                };
+                near(&f_act, &act, &[], "gelu");
+                near(&f_act_r, &act_r, &[], "rebuilt activation");
+                near(&f_dz, &dz, &trial.read::<f32>(&da), "dz");
+            }
             let zf: Vec<u32> = trial
                 .read::<f32>(&f_z)
                 .iter()
