@@ -1112,9 +1112,10 @@ fn split_wide_on_sm120() {
     });
 }
 
-// The fused epilogues store what ff_cast, ff_skip, ff_gelu and
-// ff_gelu_backward make of the staged FP32 product, bit for bit, with
-// matching vetoes. M=200 tails the row tile; one poisoned row overflows.
+// The fused epilogues store what ff_cast and ff_skip make of the staged FP32
+// product, bit for bit, and what ff_gelu and ff_gelu_backward make of it
+// within the fits' error, with matching vetoes. M=200 tails the row tile;
+// one poisoned row overflows.
 #[test]
 #[ignore = "requires a full RTX PRO 6000 Blackwell Server Edition GPU"]
 fn wide_epilogues_on_sm120() {
@@ -1292,9 +1293,25 @@ fn wide_epilogues_on_sm120() {
             };
             same16(&f_cast, &cast, "cast");
             same16(&f_skip, &skipped, "skip");
-            same16(&f_act, &act, "gelu");
-            same16(&f_act_r, &act_r, "rebuilt activation");
-            same16(&f_dz, &dz, "dz");
+            // The fitted GELU: its error (2.2e-6 and 1.3e-5 |G|) and one BF16
+            // unit, at most 1/128 of the value. A veto discards the pass.
+            if !poison {
+                let widen = |b: u16| f32::from_bits(u32::from(b) << 16);
+                let near = |a: &TensorHandle, b: &TensorHandle, g: &[f32], what: &str| {
+                    let pairs = trial.read::<u16>(a).into_iter().zip(trial.read::<u16>(b));
+                    for (j, (a, b)) in pairs.enumerate() {
+                        let (a, b) = (widen(a), widen(b));
+                        let scale = g.get(j).map_or(1.0, |g| g.abs().max(1.0));
+                        assert!(
+                            (a - b).abs() <= 2e-5 * scale + b.abs() / 128.0,
+                            "{what} {j}: {a} vs {b}"
+                        );
+                    }
+                };
+                near(&f_act, &act, &[], "gelu");
+                near(&f_act_r, &act_r, &[], "rebuilt activation");
+                near(&f_dz, &dz, &trial.read::<f32>(&da), "dz");
+            }
             let zf: Vec<u32> = trial
                 .read::<f32>(&f_z)
                 .iter()
@@ -1657,12 +1674,7 @@ fn pilot_time(client: Client) {
         let out = trial.upload(vec![f32::NAN; rows.strict_mul(cols)]);
         let bad = trial.status(cubes, 1, 0);
         trial.wait();
-        // As Dispatch::wide: 64 squares for dW, 128 squares otherwise.
-        let (tiles, size, stages) = if dw {
-            ((rows / 64).strict_mul(cols / 64), 64, 2)
-        } else {
-            (rows.div_ceil(128).strict_mul(cols / 128), 128, 3)
-        };
+        let tiles = rows.div_ceil(128).strict_mul(cols / 128);
         ff_wide_staged::launch(
             &client,
             grid(tiles),
@@ -1675,8 +1687,8 @@ fn pilot_time(client: Client) {
             o,
             dx,
             dw,
-            size,
-            stages,
+            128usize,
+            2usize,
             1usize,
         );
         out
@@ -2134,16 +2146,13 @@ fn staged_wide_on_sm120() {
                     dx,
                     dw,
                 );
-                let staged = if dw {
-                    assert!(rows.is_multiple_of(64) && cols.is_multiple_of(64));
-                    (grid((rows / 64).strict_mul(cols / 64)), 64usize, 2usize)
-                } else {
-                    assert!(cols.is_multiple_of(128), "{cols}");
-                    (grid(rows.div_ceil(128).strict_mul(cols / 128)), 128, 2)
-                };
+                // As Dispatch::wide: 128 squares, 64 for a dW they don't divide.
+                let whole = rows.is_multiple_of(128) && cols.is_multiple_of(128);
+                let size = if !dw || whole { 128usize } else { 64 };
+                assert!(cols.is_multiple_of(size) && (!dw || rows.is_multiple_of(size)));
                 ff_wide_staged::launch(
                     &client,
-                    staged.0,
+                    grid(rows.div_ceil(size).strict_mul(cols / size)),
                     CubeDim::new_1d(128),
                     arg(&l),
                     arg(&rt),
@@ -2153,8 +2162,8 @@ fn staged_wide_on_sm120() {
                     o,
                     dx,
                     dw,
-                    staged.1,
-                    staged.2,
+                    size,
+                    2usize,
                     1usize,
                 );
                 trial.wait();

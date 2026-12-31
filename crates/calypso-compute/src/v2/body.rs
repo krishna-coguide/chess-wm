@@ -5,7 +5,7 @@ use crate::attention::{CHANNELS, attn_shift};
 use crate::expansion::{UNITS, invalid};
 use crate::pilot::dispatch::{Dispatch, Projection, Wide, arg, grid, threads};
 use crate::pilot::model::position;
-use crate::rows::{ff_skip, report};
+use crate::rows::report;
 use crate::{KEYS, policy};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
@@ -13,8 +13,8 @@ use game::MOVE_COUNT;
 use game::v2::{BOARD_BF16_LEN, V2Batch};
 use std::io::{self, ErrorKind};
 
-// What one block keeps for its reverse. The normalized rows and the BF16
-// activation are rebuilt; Z stays in FP32.
+// What one block keeps for its reverse. The BF16 activation is rebuilt, as
+// are the normalized rows, except those the bias kept. Z stays in FP32.
 struct Saved {
     x: TensorHandle,
     inv: TensorHandle,
@@ -99,7 +99,7 @@ impl Dispatch {
         return Ok(y);
     }
 
-    // dQ, dK and dV, and the FP32 gradient on a bias. The displacement
+    // dQ, dK and dV, and the BF16 gradient on a bias. The displacement
     // gradient sums whole boards by stripe, then squares.
     fn v2_attention_backward(
         &mut self,
@@ -120,7 +120,7 @@ impl Dispatch {
         let sums = self.empty::<f32>(stripes(boards).strict_mul(span))?;
         let bias = saved.gab.as_ref().map(|gab| &gab.bias);
         let dbias = bias
-            .map(|bias| self.empty::<f32>(bias.shape()[0]))
+            .map(|bias| self.empty::<u16>(bias.shape()[0]))
             .transpose()?;
         let bad = self.bad(cubes)?;
         // Without a bias both bindings repeat an input and stay unused.
@@ -138,7 +138,7 @@ impl Dispatch {
             arg(&dk),
             arg(&dv),
             arg(&sums),
-            arg(dbias.as_ref().unwrap_or(shift)),
+            arg(dbias.as_ref().unwrap_or(&saved.q)),
             arg(&bad),
             bias.is_some(),
         );
@@ -409,7 +409,10 @@ impl Dispatch {
         let width = w.read_gain.shape()[0];
         let ([dq, dk, dv], dbias) =
             self.v2_attention_backward(&saved, &dy, &w.shift, &grad.shift, width)?;
-        let (norm, _) = self.norm(&saved.x, &w.read_gain, rows)?;
+        let norm = match &saved.gab {
+            Some(gab) => gab.x.clone(),
+            None => self.norm(&saved.x, &w.read_gain, rows)?.0,
+        };
         let mut parts = Vec::new();
         for (w, g, dw) in [
             (&w.q, &dq, &grad.q),
@@ -424,19 +427,7 @@ impl Dispatch {
         if let (Some(gab), Some(dbias), Some(dw), Some((sum, later))) =
             (saved.gab, dbias, &grad.gab, shared)
         {
-            let extra = gab_backward(self, gab, &dbias, dw, sum, later)?;
-            let both = self.empty::<u16>(n)?;
-            let bad = self.bad(n / UNITS)?;
-            ff_skip::launch(
-                &self.client,
-                grid(n / UNITS)?,
-                CubeDim::new_1d(threads(UNITS)),
-                arg(&parts[0]),
-                arg(&extra),
-                arg(&both),
-                arg(&bad),
-            );
-            parts[0] = both;
+            parts[0] = gab_backward(self, gab, &dbias, dw, sum, later, &parts[0])?;
         }
         let g = self.empty::<u16>(n)?;
         let dx = self.join_backward(
