@@ -1,41 +1,122 @@
 //! Frozen Stockfish probe. Only the offline grading of an unlisted move
 //! uses search; the model sees the board once and chooses before grading.
 
-use crate::pilot::probe::{BLUNDER, read_positions};
+use super::model::{V2Model, read_net};
+use crate::pilot::dispatch::{Dispatch, Projection};
+use crate::pilot::probe::{BLUNDER, Position, read_positions};
 use crate::pilot::score_cp;
-use crate::{Answer, Job};
+use crate::{Answer, Job, TEMPERATURE, open_stockfish, read_jobs};
+use cubecl::prelude::*;
 use game::MOVE_COUNT;
-use game::v2::encode_game;
+use game::v2::{BOARD_BF16_LEN, encode_game};
+use std::fs;
 use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 
-/// Means over the probe. Agreement and blunder rates are fractions.
-pub struct Probe {
-    /// Fraction matching the first stored move.
-    pub top1: f64,
-    /// Legal-policy cross-entropy against the first move, in nats.
-    pub ce: f64,
-    /// Nonnegative centipawn loss.
-    pub cpl: f64,
-    /// Centipawn loss after capping each position at 300 cp.
-    pub cpl_cap300: f64,
-    /// Fraction losing at least 100 cp.
-    pub blunder_100: f64,
+// Boards per forward pass, and MB of hash per Stockfish process as in v1.
+const BATCH: usize = 512;
+const HASH: u32 = 1;
+
+// Means over the probe. Agreement and blunder rates are fractions.
+pub(crate) struct Probe {
+    // Fraction matching the first stored move.
+    top1: f64,
+    // Legal-policy cross-entropy against the first move, in nats.
+    ce: f64,
+    // Nonnegative centipawn loss.
+    cpl: f64,
+    // Centipawn loss after capping each position at 300 cp.
+    cpl_cap300: f64,
+    // Fraction losing at least 100 cp.
+    blunder_100: f64,
 }
 
-/// Evaluate v1 probe TSV. Score BF16 boards in file order, returning
-/// `MOVE_COUNT` finite logits per board. Only unlisted picks need the
-/// restricted Stockfish searches; return one answer per job in order.
-pub fn evaluate(
-    text: &str,
-    mut score: impl FnMut(&[u16], usize) -> io::Result<Vec<f32>>,
-    mut search: impl FnMut(&[Job]) -> io::Result<Vec<Answer>>,
-) -> io::Result<Probe> {
+impl Probe {
+    pub(crate) const COLUMNS: &str = "top1,ce,cpl,cpl_cap300,blunder_100";
+
+    // The values of COLUMNS.
+    pub(crate) fn values(&self) -> String {
+        return format!(
+            "{:.4},{:.4},{:.2},{:.2},{:.4}",
+            self.top1, self.ce, self.cpl, self.cpl_cap300, self.blunder_100
+        );
+    }
+
+    pub(crate) fn pairs(&self) -> String {
+        let values = self.values();
+        let pairs = Self::COLUMNS.split(',').zip(values.split(','));
+        let pairs = pairs.map(|(name, value)| format!("{name}={value}"));
+        return pairs.collect::<Vec<_>>().join(" ");
+    }
+}
+
+/// The frozen probe file and the Stockfish that grades picks it doesn't list.
+#[derive(Debug, Clone)]
+pub struct V2Grader {
+    pub probe: PathBuf,
+    /// A bare name searches PATH.
+    pub stockfish: PathBuf,
+    /// Stockfish processes.
+    pub pool: usize,
+}
+
+impl V2Grader {
+    // Fails now rather than at the first save.
+    pub(crate) fn check(&self) -> io::Result<()> {
+        read(&fs::read_to_string(&self.probe)?)?;
+        if self.pool == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        open_stockfish(&self.stockfish, HASH)?;
+        return Ok(());
+    }
+
+    // The probe of a net, in batches that fit beside a training state.
+    pub(crate) fn read(&self, d: &mut Dispatch, model: &V2Model<Projection>) -> io::Result<Probe> {
+        let score = |planes: &[u16], _| {
+            let batches = planes.chunks(BATCH.strict_mul(BOARD_BF16_LEN));
+            let logits = batches.map(|batch| {
+                d.forward_policy_logits(model, batch.to_vec(), batch.len() / BOARD_BF16_LEN)
+            });
+            Ok(logits.collect::<io::Result<Vec<_>>>()?.concat())
+        };
+        let search = |jobs: &[Job]| {
+            let mut processes = (0..self.pool)
+                .map(|_| open_stockfish(&self.stockfish, HASH))
+                .collect::<io::Result<Vec<_>>>()?;
+            read_jobs(&mut processes, jobs, TEMPERATURE)
+        };
+        return evaluate(&fs::read_to_string(&self.probe)?, score, search);
+    }
+}
+
+/// Grades the net of a save and returns one line of `name=value` pairs. The
+/// caller owns and drains the client.
+pub fn read_v2_probe(client: &Client, state: &Path, grader: &V2Grader) -> io::Result<String> {
+    grader.check()?;
+    let (mut d, model) = read_net(client, state)?;
+    return Ok(grader.read(&mut d, &model)?.pairs());
+}
+
+fn read(text: &str) -> io::Result<Vec<Position>> {
     let positions = read_positions(text).map_err(|line| {
         io::Error::new(ErrorKind::InvalidData, format!("invalid probe line {line}"))
     })?;
     if positions.is_empty() {
         return Err(ErrorKind::InvalidInput.into());
     }
+    return Ok(positions);
+}
+
+// Evaluate v1 probe TSV. Score BF16 boards in file order, returning
+// `MOVE_COUNT` finite logits per board. Only unlisted picks need the
+// restricted Stockfish searches; return one answer per job in order.
+fn evaluate(
+    text: &str,
+    mut score: impl FnMut(&[u16], usize) -> io::Result<Vec<f32>>,
+    mut search: impl FnMut(&[Job]) -> io::Result<Vec<Answer>>,
+) -> io::Result<Probe> {
+    let positions = read(text)?;
     let boards = positions.len();
     let planes = positions
         .iter()

@@ -1,8 +1,11 @@
 //! One legal argmax per UCI request. The caller owns the model and stream.
 
+use super::model::read_net;
+use cubecl::prelude::*;
 use game::Game;
 use game::v2::encode_game;
 use std::io::{self, BufRead, ErrorKind, Write};
+use std::path::Path;
 
 // A canonical six-field FEN and up to 6 bytes per ply, including separators.
 const LINE: usize = 128usize.strict_add(8_192usize.strict_mul(6));
@@ -25,9 +28,25 @@ fn position(words: &[&str]) -> Option<Game> {
     return Some(game);
 }
 
-/// Play one search-free move per `go`. Score one BF16 board in mover frame
-/// and return `MOVE_COUNT` finite raw logits. Clocks and other options are ignored.
-pub fn read_write_uci(
+/// Plays the net of a save over UCI, one search-free pass per move. The
+/// caller owns and drains the client.
+pub fn read_write_v2_uci(
+    client: &Client,
+    state: &Path,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let (mut d, model) = read_net(client, state)?;
+    let mut score =
+        |planes: &[u16], boards| d.forward_policy_logits(&model, planes.to_vec(), boards);
+    // Compiles the kernels off the clock.
+    score(&encode_game(&game::initial()), 1)?;
+    return read_write_uci(input, output, score);
+}
+
+// Play one search-free move per `go`. Score one BF16 board in mover frame
+// and return `MOVE_COUNT` finite raw logits. Clocks and other options are ignored.
+fn read_write_uci(
     input: &mut impl BufRead,
     output: &mut impl Write,
     mut score: impl FnMut(&[u16], usize) -> io::Result<Vec<f32>>,

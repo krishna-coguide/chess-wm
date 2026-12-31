@@ -3,11 +3,12 @@
 
 use game::v2::{self, Board, PolicyMode, RawBoard, RepeatMark, V2Batch};
 use game::{Game, Move};
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek};
-use std::path::Path;
-use std::process::{ChildStdout, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 const POLICY: usize = 1858;
 const CHUNK: usize = 4096;
@@ -22,11 +23,9 @@ pub struct PackedRecord {
     wdl: [f32; 3],
 }
 
-/// FIFO replacement, uniform sampling with replacement. Capacity is in positions.
+/// A shuffle pool: rows leave it in uniform random order.
 pub struct ShardPool {
     records: Vec<PackedRecord>,
-    capacity: usize,
-    next: usize,
     seed: u64,
 }
 
@@ -41,89 +40,95 @@ fn draw(seed: &mut u64, choices: usize) -> io::Result<usize> {
     return usize::try_from(random.strict_mul(range) >> 64).map_err(io::Error::other);
 }
 
-impl ShardPool {
-    /// Reserve space for `capacity` positions; `seed` controls sampling only.
-    pub fn new(capacity: usize, seed: u64) -> io::Result<Self> {
-        if capacity == 0 {
-            return Err(ErrorKind::InvalidInput.into());
+// BF16 rows and sparse FP32 targets of `records`.
+fn expand(records: &[&PackedRecord]) -> io::Result<V2Batch> {
+    let boards = records.len();
+    let mut batch = V2Batch {
+        boards,
+        row_offsets: vec![0],
+        ..V2Batch::default()
+    };
+    let elements = boards
+        .checked_mul(v2::BOARD_BF16_LEN)
+        .ok_or(ErrorKind::InvalidInput)?;
+    batch
+        .planes_bf16
+        .try_reserve_exact(elements)
+        .map_err(io::Error::other)?;
+    for record in records {
+        let game = Game {
+            board: Board::try_from(record.board).map_err(io::Error::other)?,
+            events: Vec::new(),
+            past: Vec::new(),
+        };
+        batch.planes_bf16.extend_from_slice(&v2::encode_position(
+            &game.board,
+            record.seen,
+            &record.marks,
+        ));
+        batch.wdl_targets.extend(record.wdl);
+        let total: f32 = record.counts.iter().copied().map(f32::from).sum();
+        for ((_, cell), &count) in game::legal_cells(&game).into_iter().zip(&record.counts) {
+            batch
+                .legal_cells
+                .push(u32::try_from(cell).map_err(io::Error::other)?);
+            batch.legal_targets.push(f32::from(count) / total);
         }
-        let mut records = Vec::new();
-        records
-            .try_reserve_exact(capacity)
-            .map_err(io::Error::other)?;
-        return Ok(Self {
-            records,
-            capacity,
-            next: 0,
+        batch
+            .row_offsets
+            .push(u32::try_from(batch.legal_cells.len()).map_err(io::Error::other)?);
+    }
+    return Ok(batch);
+}
+
+impl ShardPool {
+    /// `seed` controls the drawing only.
+    pub fn new(seed: u64) -> Self {
+        return Self {
+            records: Vec::new(),
             seed,
-        });
+        };
     }
 
-    /// Positions available to sample.
+    /// Positions available to draw.
     pub fn len(&self) -> usize {
         return self.records.len();
     }
 
-    /// Sampling requires at least one record.
+    /// Drawing requires at least one record.
     pub fn is_empty(&self) -> bool {
         return self.records.is_empty();
     }
 
-    /// Accept one reader chunk, evicting the oldest records first.
+    /// Add one reader chunk.
     pub fn extend(&mut self, records: Vec<PackedRecord>) {
-        for record in records {
-            if self.len() < self.capacity {
-                self.records.push(record);
-            } else {
-                self.records[self.next] = record;
-                self.next = self.next.strict_add(1) % self.capacity;
-            }
-        }
+        self.records.extend(records);
     }
 
-    /// Draw `boards` positions and expand to BF16 rows and sparse FP32 targets.
+    /// Remove `boards` random positions: every row is drawn once.
+    pub fn take(&mut self, boards: usize) -> io::Result<V2Batch> {
+        if boards == 0 || boards > self.len() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let records = (0..boards)
+            .map(|_| {
+                Ok(self
+                    .records
+                    .swap_remove(draw(&mut self.seed, self.records.len())?))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        return expand(&records.iter().collect::<Vec<_>>());
+    }
+
+    /// Draw `boards` positions with replacement and leave them in the pool.
     pub fn sample(&mut self, boards: usize) -> io::Result<V2Batch> {
         if self.is_empty() || boards == 0 {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let mut batch = V2Batch {
-            boards,
-            row_offsets: vec![0],
-            ..V2Batch::default()
-        };
-        let elements = boards
-            .checked_mul(v2::BOARD_BF16_LEN)
-            .ok_or(ErrorKind::InvalidInput)?;
-        batch
-            .planes_bf16
-            .try_reserve_exact(elements)
-            .map_err(io::Error::other)?;
-        for _ in 0..boards {
-            let index = draw(&mut self.seed, self.records.len())?;
-            let record = &self.records[index];
-            let game = Game {
-                board: Board::try_from(record.board).map_err(io::Error::other)?,
-                events: Vec::new(),
-                past: Vec::new(),
-            };
-            batch.planes_bf16.extend_from_slice(&v2::encode_position(
-                &game.board,
-                record.seen,
-                &record.marks,
-            ));
-            batch.wdl_targets.extend(record.wdl);
-            let total: f32 = record.counts.iter().copied().map(f32::from).sum();
-            for ((_, cell), &count) in game::legal_cells(&game).into_iter().zip(&record.counts) {
-                batch
-                    .legal_cells
-                    .push(u32::try_from(cell).map_err(io::Error::other)?);
-                batch.legal_targets.push(f32::from(count) / total);
-            }
-            batch
-                .row_offsets
-                .push(u32::try_from(batch.legal_cells.len()).map_err(io::Error::other)?);
-        }
-        return Ok(batch);
+        let records = (0..boards)
+            .map(|_| Ok(&self.records[draw(&mut self.seed, self.records.len())?]))
+            .collect::<io::Result<Vec<_>>>()?;
+        return expand(&records);
     }
 }
 
@@ -364,6 +369,13 @@ fn read_raw(
     return Ok(());
 }
 
+fn spawn(command: &mut Command) -> io::Result<Child> {
+    return command.spawn().map_err(|error| {
+        let program = command.get_program().display();
+        io::Error::new(error.kind(), format!("cannot start {program}: {error}"))
+    });
+}
+
 // Close the downstream pipe before waiting, even on a decode or delivery error.
 // This lets both children exit on a broken pipe rather than blocking on writes.
 fn read_pipe(
@@ -371,14 +383,12 @@ fn read_pipe(
     filter: &str,
     read: impl FnOnce(&mut BufReader<ChildStdout>) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut producer = source.stdout(Stdio::piped()).spawn()?;
+    let mut producer = spawn(source.stdout(Stdio::piped()))?;
     let result = (|| {
         let stdout = producer.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
-        let mut decoder = Command::new(filter)
-            .arg("-dc")
-            .stdin(stdout)
-            .stdout(Stdio::piped())
-            .spawn()?;
+        let mut decoder = Command::new(filter);
+        decoder.arg("-dc").stdin(stdout).stdout(Stdio::piped());
+        let mut decoder = spawn(&mut decoder)?;
         let decoded = decoder
             .stdout
             .take()
@@ -557,15 +567,28 @@ fn read_lgs(
     }
 }
 
-/// Read one sorted snapshot of published `.tar` and `.lgs` shards. Emit chunks of up to
-/// 4,096 retained positions. Return a delivery error to stop; discard the pass
-/// on failure (chunks can precede a trailing checksum or producer failure).
-/// Requires GNU tar + gzip (raw) or head + zstd (LGS) on PATH.
-/// Publish by rename; one consumer only.
+// Whether a shard's error is its own fault. A missing file or program, or a
+// failed read of the disk, would condemn every other shard as well.
+fn undecodable(kind: ErrorKind) -> bool {
+    return matches!(
+        kind,
+        ErrorKind::InvalidData | ErrorKind::UnexpectedEof | ErrorKind::Other
+    );
+}
+
+/// Read one sorted snapshot of published `.tar` and `.lgs` shards. Emit chunks
+/// of up to 4,096 retained positions; a delivery error stops the pass. A shard
+/// that doesn't decode goes to `reject` with its cause and into `bad`, whose
+/// files are never opened; its rows before the fault were checked and stay. A
+/// file or program that can't be opened is an error. Requires GNU tar + gzip
+/// (raw) or head + zstd (LGS) on PATH. Publish by rename. With
+/// `delete_consumed` a directory has one consumer only.
 pub fn read_shards(
     dir: &Path,
     config: ReadConfig,
+    bad: &mut HashSet<PathBuf>,
     mut emit: impl FnMut(Vec<PackedRecord>) -> io::Result<()>,
+    mut reject: impl FnMut(&Path, &io::Error),
 ) -> io::Result<ReadStats> {
     if config.stride == 0 {
         return Err(ErrorKind::InvalidInput.into());
@@ -578,30 +601,40 @@ pub fn read_shards(
         .filter_map(Result::transpose)
         .collect::<io::Result<Vec<_>>>()?;
     paths.sort_unstable();
+    paths.retain(|path| !bad.contains(path));
     let mut replay = Replay::new(config);
+    let refused = Cell::new(false);
+    let mut emit = |records| emit(records).inspect_err(|_| refused.set(true));
     let mut read_shard = |path: &Path| -> io::Result<()> {
-        match path.extension().and_then(|ext| ext.to_str()) {
-            Some("lgs") => read_lgs(File::open(path)?, &mut replay, &mut emit)?,
-            Some("tar") => {
+        let decoded = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("lgs") => File::open(path).and_then(|file| read_lgs(file, &mut replay, &mut emit)),
+            Some("tar") => File::open(path).and_then(|file| {
                 let mut tar = Command::new("tar");
-                tar.args(["-xOf", "-", "--wildcards", "*.gz"])
-                    .stdin(File::open(path)?);
-                read_pipe(tar, "gzip", |input| read_raw(input, &mut replay, &mut emit))?;
-            }
+                tar.args(["-xOf", "-", "--wildcards", "*.gz"]).stdin(file);
+                read_pipe(tar, "gzip", |input| read_raw(input, &mut replay, &mut emit))
+            }),
             _ => return Ok(()),
-        }
-        if !replay.chunk.is_empty() {
+        };
+        if !refused.get() && !replay.chunk.is_empty() {
             emit(std::mem::take(&mut replay.chunk))?;
         }
+        decoded?;
         if config.delete_consumed {
             fs::remove_file(path)?;
         }
         return Ok(());
     };
-    paths.into_iter().try_for_each(|path| {
-        read_shard(&path)
-            .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
-    })?;
+    for path in paths {
+        let Err(error) = read_shard(&path) else {
+            continue;
+        };
+        let kind = error.kind();
+        if refused.get() || !undecodable(kind) {
+            return Err(io::Error::new(kind, format!("{}: {error}", path.display())));
+        }
+        reject(&path, &error);
+        bad.insert(path);
+    }
     return Ok(replay.stats);
 }
 
@@ -671,11 +704,9 @@ mod tests {
             rows.extend(initial_row());
             read_raw(&mut &rows[..], &mut replay, &mut |_| Ok(())).unwrap();
             assert_eq!(replay.stats.checked, 2, "{mode:?}");
-            let mut pool = ShardPool::new(1, 1).unwrap();
+            let mut pool = ShardPool::new(1);
             assert!(pool.sample(1).is_err());
-            replay.chunk[0].wdl = [0.0, 1.0, 0.0];
-            pool.extend(replay.chunk);
-            assert_eq!(pool.len(), 1);
+            pool.extend(replay.chunk.split_off(1));
             let batch = pool.sample(2).unwrap();
             let mut game = game::initial();
             assert_eq!(batch.planes_bf16, v2::encode_game(&game).repeat(2));
@@ -741,12 +772,10 @@ mod tests {
         assert_eq!(run.chunk[0].wdl, [0.625, 0.25, 0.125]);
     }
 
-    #[test]
-    fn delete_only_after_delivery() {
-        let dir = std::env::temp_dir().join(format!("lc0_delivery-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let raw = dir.join("game");
-        let tar = dir.join("one.tar");
+    // A tar of one game of one row.
+    fn shard(dir: &Path, name: &str) -> PathBuf {
+        let raw = dir.join(name);
+        let tar = dir.join(name).with_added_extension("tar");
         std::fs::write(&raw, initial_row()).unwrap();
         assert!(Command::new("gzip").arg(raw).status().unwrap().success());
         assert!(
@@ -754,33 +783,113 @@ mod tests {
                 .arg("-cf")
                 .arg(&tar)
                 .arg("-C")
-                .arg(&dir)
-                .arg("game.gz")
+                .arg(dir)
+                .arg(format!("{name}.gz"))
                 .status()
                 .unwrap()
                 .success()
         );
+        return tar;
+    }
 
+    #[test]
+    fn delete_only_after_delivery() {
+        let dir = std::env::temp_dir().join(format!("lc0_delivery-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let tar = shard(&dir, "one");
         let config = ReadConfig {
             stride: 1,
             mode: PolicyMode::Visits,
             seed: 3,
             delete_consumed: true,
         };
-        let failed = read_shards(&dir, config, |_| Err(ErrorKind::BrokenPipe.into()));
-        let error = failed.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
-        assert!(error.to_string().contains(&tar.display().to_string()));
-        assert!(tar.try_exists().unwrap());
+        let mut bad = HashSet::new();
+        let unread = |path: &Path, error: &io::Error| panic!("{}: {error}", path.display());
+        // Even an error that a bad shard could also give.
+        for kind in [ErrorKind::BrokenPipe, ErrorKind::InvalidData] {
+            let failed = read_shards(&dir, config, &mut bad, |_| Err(kind.into()), unread);
+            let error = failed.unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert!(error.to_string().contains(&tar.display().to_string()));
+            assert!(tar.try_exists().unwrap());
+        }
         let mut delivered = 0usize;
-        let stats = read_shards(&dir, config, |records| {
+        let emit = |records: Vec<PackedRecord>| {
             assert!(tar.try_exists()?);
             delivered = delivered.strict_add(records.len());
             Ok(())
-        })
-        .unwrap();
+        };
+        let stats = read_shards(&dir, config, &mut bad, emit, unread).unwrap();
         assert_eq!((delivered, stats.checked), (1, 1));
         assert!(!tar.try_exists().unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bad_shard_is_set_aside() {
+        let dir = std::env::temp_dir().join(format!("lc0_bad-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let [_, two, _] = ["one", "two", "zero"].map(|name| shard(&dir, name));
+        let whole = std::fs::read(&two).unwrap();
+        std::fs::write(&two, &whole[..600]).unwrap();
+        let config = ReadConfig {
+            stride: 1,
+            mode: PolicyMode::Visits,
+            seed: 3,
+            delete_consumed: true,
+        };
+        let mut bad = HashSet::new();
+        let mut rejected = Vec::new();
+        // The good shards on both sides arrive, once; the bad one stays on disk.
+        for expected in [2, 0] {
+            let mut delivered = 0usize;
+            let emit = |records: Vec<PackedRecord>| {
+                delivered = delivered.strict_add(records.len());
+                Ok(())
+            };
+            let reject = |path: &Path, _: &io::Error| rejected.push(path.to_path_buf());
+            read_shards(&dir, config, &mut bad, emit, reject).unwrap();
+            assert_eq!(delivered, expected);
+        }
+        assert_eq!(rejected, std::slice::from_ref(&two));
+        assert_eq!(bad, HashSet::from([two.clone()]));
+        assert!(two.try_exists().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_shards_own_fault_condemns_it() {
+        for (kind, own) in [
+            (ErrorKind::InvalidData, true),
+            (ErrorKind::UnexpectedEof, true),
+            (ErrorKind::Other, true),
+            (ErrorKind::NotFound, false),
+            (ErrorKind::PermissionDenied, false),
+            (ErrorKind::OutOfMemory, false),
+            (ErrorKind::BrokenPipe, false),
+        ] {
+            assert_eq!(undecodable(kind), own, "{kind}");
+        }
+    }
+
+    #[test]
+    fn takes_every_row_once() {
+        let mut pool = ShardPool::new(1);
+        for row in 0..5u8 {
+            let mut replay = replay(PolicyMode::Visits);
+            read_raw(&mut &initial_row()[..], &mut replay, &mut |_| Ok(())).unwrap();
+            replay.chunk[0].wdl = [f32::from(row), 0.0, 0.0];
+            pool.extend(replay.chunk);
+        }
+        assert!(pool.take(6).is_err());
+        let mut rows = [2, 3].map(|n| pool.take(n).unwrap().wdl_targets).concat();
+        rows.retain(|&x| x > 0.0);
+        assert!(
+            !rows.is_sorted() && !rows.is_sorted_by(|a, b| a >= b),
+            "{rows:?}"
+        );
+        rows.sort_unstable_by(f32::total_cmp);
+        assert_eq!(rows, [1.0, 2.0, 3.0, 4.0]);
+        assert!(pool.is_empty());
     }
 }
