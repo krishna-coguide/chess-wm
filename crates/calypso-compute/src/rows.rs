@@ -401,8 +401,8 @@ fn norm_gain(
     }
     let mut failed = false;
     // DEPTH rows at a time keep more loads in flight: their dots meet in one
-    // exchange, and unit zero folds each row's slots as cube_sum does, so the
-    // means are bit-identical. Barriers order every slot and total reuse.
+    // exchange, and unit k folds row k's slots as cube_sum does, so the means
+    // are bit-identical. Barriers order every slot and total reuse.
     let mut slots = Shared::<[f32]>::new_slice(DEPTH * UNITS);
     let mut totals = Shared::<[f32]>::new_slice(DEPTH);
     let lanes = CUBE_COUNT;
@@ -430,11 +430,8 @@ fn norm_gain(
             slots[k * UNITS + unit] = dot;
         }
         sync_cube();
-        if UNIT_POS == 0 {
-            #[unroll]
-            for k in 0..DEPTH {
-                totals[k] = sum(&slots.as_slice()[k * UNITS..(k + 1) * UNITS]);
-            }
+        if unit < DEPTH {
+            totals[unit] = sum(&slots.as_slice()[unit * UNITS..(unit + 1) * UNITS]);
         }
         sync_cube();
         #[unroll]
