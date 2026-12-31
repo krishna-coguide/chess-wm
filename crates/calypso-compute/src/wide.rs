@@ -743,16 +743,17 @@ mod tests {
         }
     }
 
-    // The trainer's staged forms: 128 squares forward and dX, 64 squares dW,
-    // split into eight depth slices when the dW grid is small.
-    const STAGED: [(usize, usize, bool, bool, usize, usize, usize); 7] = [
+    // The trainer's staged forms: 128 squares, 64 for a dW they don't divide,
+    // split into depth slices when the dW grid is small.
+    const STAGED: [(usize, usize, bool, bool, usize, usize, usize); 8] = [
         (256, 256, false, false, 128, 2, 1),
         (256, 256, true, false, 128, 2, 1),
-        (256, 256, false, true, 64, 2, 1),
+        (256, 256, false, true, 128, 2, 1),
         (1024, 2048, false, false, 128, 2, 1),
         (2048, 1024, true, false, 128, 2, 1),
-        (1024, 2048, false, true, 64, 2, 1),
-        (1024, 1024, false, true, 64, 2, 8),
+        (1024, 2048, false, true, 128, 2, 8),
+        (1024, 1024, false, true, 128, 2, 16),
+        (64, 256, false, true, 64, 2, 16),
     ];
 
     fn staged(case: (usize, usize, bool, bool, usize, usize, usize)) -> KernelDefinition {

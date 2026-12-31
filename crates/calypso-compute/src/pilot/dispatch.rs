@@ -1006,9 +1006,10 @@ impl Dispatch {
     }
 
     // Whole 128-column tiles take the staged product (rows may tail); dW
-    // takes whole 64x64 tiles. Every Pilot and XL projection qualifies.
-    // A dW with less than about 2048 cubes of 64x64 tiles splits its depth
-    // into up to sixteen slices, added in slice order by ff_wide_sum.
+    // takes whole square tiles, 128 where both sides allow it: a tile reads
+    // half the panel bytes per product of a 64 one. Every Pilot and XL
+    // projection qualifies. A dW of less than about 2048 cubes splits its
+    // depth into up to sixteen slices, added in slice order by ff_wide_sum.
     pub(crate) fn wide(
         &mut self,
         w: &Projection,
@@ -1025,13 +1026,12 @@ impl Dispatch {
         };
         let cells = target.shape()[0];
         let rows = cells / cols;
-        let (tiles, size, stages) = if dw && rows.is_multiple_of(64) && cols.is_multiple_of(64) {
-            ((rows / 64).strict_mul(cols / 64), 64, 2)
-        } else if !dw && cols.is_multiple_of(128) {
-            (rows.div_ceil(128).strict_mul(cols / 128), 128, 2)
-        } else {
+        let whole = rows.is_multiple_of(128) && cols.is_multiple_of(128);
+        let size = if !dw || whole { 128 } else { 64 };
+        if !cols.is_multiple_of(size) || (dw && !rows.is_multiple_of(size)) {
             return Err(ErrorKind::InvalidInput.into());
-        };
+        }
+        let tiles = rows.div_ceil(size).strict_mul(cols / size);
         let planes = rows.div_ceil(16).strict_mul(cols / 32);
         let units = CubeDim::new_1d(128);
         let [a, b] = [left, right].map(arg);
@@ -1124,7 +1124,7 @@ impl Dispatch {
             dx,
             dw,
             size,
-            stages,
+            2,
             splits,
         );
         if splits > 1 {
