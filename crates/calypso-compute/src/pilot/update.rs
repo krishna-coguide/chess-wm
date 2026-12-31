@@ -3,7 +3,7 @@ use super::model::{Layout, Size};
 use super::{Gradient, Training};
 use crate::expansion::{REDUCE, UNITS, invalid, narrow, widen};
 use crate::rows::{cube_sum, report, store};
-use crate::wide::tile;
+use crate::wide::staged;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use std::f64::consts::FRAC_1_SQRT_2;
@@ -177,7 +177,7 @@ fn muon_start(
     report(failed, bad, REDUCE);
 }
 
-// One 16x32 tile per cube, matrices in order. Forward: X Xᵀ (rows x rows).
+// One 128x128 tile per cube, matrices in order. Forward: X Xᵀ (rows x rows).
 // Turned: P X with P symmetric (rows x width). Every hidden shape tiles exactly.
 #[cube(launch, no_contraction)]
 fn muon_product(
@@ -191,24 +191,21 @@ fn muon_product(
 ) {
     let square = comptime!(rows * rows);
     let wide = comptime!(rows * width);
-    let tiles = if comptime!(turn) {
-        wide / 512
-    } else {
-        square / 512
-    };
+    let n = if comptime!(turn) { wide } else { square };
+    let tiles = n / 16_384;
+    let planes = n / 512;
     let matrix = CUBE_POS / tiles;
     let l = if comptime!(turn) { square } else { wide };
-    let n = if comptime!(turn) { wide } else { square };
-    tile(
+    staged(
         &left[matrix * l..matrix * l + l],
         &right[matrix * wide..matrix * wide + wide],
-        &mut out[matrix * n..matrix * n + n],
-        bad,
+        &mut bad[matrix * planes..matrix * planes + planes],
         CUBE_POS % tiles,
-        width,
-        rows,
-        turn,
-        false,
+        ComptimeOption::new_Some(&mut out[matrix * n..matrix * n + n]),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        ComptimeOption::new_None(),
+        comptime!((width, rows, turn, false, 128, 2, 1, false)),
     );
 }
 
@@ -329,8 +326,8 @@ impl Dispatch {
         let bad = self.bad(n / 512)?;
         muon_product::launch(
             &self.client,
-            grid(n / 512)?,
-            CubeDim::new_1d(32),
+            grid(n / (128 * 128))?,
+            CubeDim::new_1d(threads(UNITS)),
             arg(left),
             arg(right),
             arg(&out),
@@ -682,7 +679,7 @@ mod tests {
             }
             for (depth, turn) in [(width, false), (rows, false), (width, true)] {
                 println!("muon_product rows={rows} width={depth} turn={turn}");
-                let (settings, device, target) = setup(32);
+                let (settings, device, target) = setup(threads(UNITS));
                 let kernel = muon_product::MuonProduct::new(
                     settings, device, target, BUFFER, BUFFER, BUFFER, BUFFER, rows, depth, turn,
                 );
